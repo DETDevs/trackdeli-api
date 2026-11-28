@@ -2331,6 +2331,7 @@ WHERE a."customerId" = c."id"
       await this.ensureTipsSchema();
       await this.ensureTipsControlSchema();
       await this.ensurePreventaBaseSchema();
+      await this.ensurePreventaRoutesAndVisitsSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
       await this.ensureQuotesSchema();
       await this.ensureQuoteReceiptLinksSchema();
@@ -4705,6 +4706,158 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 320a - Advertencia sincronizando esquema base de preventa: ${err.message}`);
+    }
+  }
+
+  /**
+   * 321a - Preventa parte 2: tabla pos_routes, columnas de ruta/preventa en customers y tabla pos_route_visits.
+   * DDL idempotente con advisory lock 321001.
+   */
+  private async ensurePreventaRoutesAndVisitsSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(321001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_routes" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "name" VARCHAR(120) NOT NULL,
+            "sellerId" TEXT NOT NULL,
+            "visitDays" INTEGER[] NOT NULL DEFAULT ARRAY[]::INTEGER[],
+            "visitFrequency" VARCHAR(20) NOT NULL DEFAULT 'WEEKLY',
+            "biweeklyAnchorDate" VARCHAR(10),
+            "isActive" BOOLEAN NOT NULL DEFAULT true,
+            "notes" TEXT,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_routes_pkey" PRIMARY KEY ("id")
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_routes_businessId_isActive_idx" ON "pos_routes"("businessId", "isActive");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_routes_businessId_sellerId_idx" ON "pos_routes"("businessId", "sellerId");
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_routes_businessId_fkey') THEN
+              ALTER TABLE "pos_routes"
+                ADD CONSTRAINT "pos_routes_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_routes_sellerId_fkey') THEN
+              ALTER TABLE "pos_routes"
+                ADD CONSTRAINT "pos_routes_sellerId_fkey"
+                FOREIGN KEY ("sellerId") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "customers"
+            ADD COLUMN IF NOT EXISTS "contactName" VARCHAR(120),
+            ADD COLUMN IF NOT EXISTS "whatsapp" VARCHAR(30),
+            ADD COLUMN IF NOT EXISTS "municipality" VARCHAR(100),
+            ADD COLUMN IF NOT EXISTS "department" VARCHAR(100),
+            ADD COLUMN IF NOT EXISTS "routeId" TEXT,
+            ADD COLUMN IF NOT EXISTS "visitOrder" INTEGER,
+            ADD COLUMN IF NOT EXISTS "assignedSellerId" TEXT,
+            ADD COLUMN IF NOT EXISTS "priceTier" VARCHAR(20) NOT NULL DEFAULT 'RETAIL',
+            ADD COLUMN IF NOT EXISTS "paymentCondition" VARCHAR(20) NOT NULL DEFAULT 'CONTADO',
+            ADD COLUMN IF NOT EXISTS "creditTermDays" INTEGER,
+            ADD COLUMN IF NOT EXISTS "isPendingReview" BOOLEAN NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS "createdById" TEXT;
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "customers_businessId_routeId_idx" ON "customers"("businessId", "routeId");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "customers_businessId_assignedSellerId_idx" ON "customers"("businessId", "assignedSellerId");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "customers_businessId_isPendingReview_idx" ON "customers"("businessId", "isPendingReview");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "customers_businessId_ruc_idx" ON "customers"("businessId", "ruc");
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'customers_routeId_fkey') THEN
+              ALTER TABLE "customers"
+                ADD CONSTRAINT "customers_routeId_fkey"
+                FOREIGN KEY ("routeId") REFERENCES "pos_routes"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'customers_assignedSellerId_fkey') THEN
+              ALTER TABLE "customers"
+                ADD CONSTRAINT "customers_assignedSellerId_fkey"
+                FOREIGN KEY ("assignedSellerId") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_route_visits" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "routeId" TEXT,
+            "customerId" TEXT NOT NULL,
+            "sellerId" TEXT NOT NULL,
+            "visitDate" VARCHAR(10) NOT NULL,
+            "outcome" VARCHAR(20) NOT NULL DEFAULT 'NO_ORDER',
+            "noOrderReason" VARCHAR(30),
+            "noOrderNotes" VARCHAR(500),
+            "latitude" DOUBLE PRECISION,
+            "longitude" DOUBLE PRECISION,
+            "visitedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "clientRequestId" VARCHAR(100) NOT NULL,
+            CONSTRAINT "pos_route_visits_pkey" PRIMARY KEY ("id")
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_route_visits_businessId_clientRequestId_key"
+            ON "pos_route_visits"("businessId", "clientRequestId");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_route_visits_businessId_sellerId_visitDate_idx"
+            ON "pos_route_visits"("businessId", "sellerId", "visitDate");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_route_visits_businessId_customerId_visitDate_idx"
+            ON "pos_route_visits"("businessId", "customerId", "visitDate");
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_route_visits_businessId_fkey') THEN
+              ALTER TABLE "pos_route_visits"
+                ADD CONSTRAINT "pos_route_visits_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_route_visits_routeId_fkey') THEN
+              ALTER TABLE "pos_route_visits"
+                ADD CONSTRAINT "pos_route_visits_routeId_fkey"
+                FOREIGN KEY ("routeId") REFERENCES "pos_routes"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_route_visits_customerId_fkey') THEN
+              ALTER TABLE "pos_route_visits"
+                ADD CONSTRAINT "pos_route_visits_customerId_fkey"
+                FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_route_visits_sellerId_fkey') THEN
+              ALTER TABLE "pos_route_visits"
+                ADD CONSTRAINT "pos_route_visits_sellerId_fkey"
+                FOREIGN KEY ("sellerId") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(321001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 321a - Advertencia sincronizando esquema de rutas/visitas de preventa: ${err.message}`);
     }
   }
 

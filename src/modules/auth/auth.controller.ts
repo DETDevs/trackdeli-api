@@ -1,5 +1,6 @@
-import { Body, Controller, Get, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
+import { UserRole } from '@prisma/client';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
 import { RegisterRiderDto } from './dto/register-rider.dto';
@@ -7,6 +8,7 @@ import { SocialLoginDto } from './dto/social-login.dto';
 import { TokenResponseDto } from './dto/token-response.dto';
 import { SwitchBranchDto } from './dto/switch-branch.dto';
 import { Public } from '../../common/decorators/public.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { SkipMembership } from '../../common/decorators/skip-membership.decorator';
 import { SkipWebAdminAccess } from '../../common/decorators/skip-web-admin-access.decorator';
@@ -52,7 +54,31 @@ export class AuthController {
     return this.authService.refresh(body.refreshToken);
   }
 
+  @Post('logout')
+  @HttpCode(HttpStatus.OK)
+  @Roles(
+    UserRole.SUPERADMIN,
+    UserRole.ENCARGADO,
+    UserRole.CAJERO,
+    UserRole.REPARTIDOR,
+    UserRole.WAITER,
+    UserRole.VENDEDOR,
+    UserRole.PREVENTISTA,
+  )
+  async logout(@CurrentUser() user: JwtPayload) {
+    return this.authService.logout(user.sub);
+  }
+
   @Get('me')
+  @Roles(
+    UserRole.SUPERADMIN,
+    UserRole.ENCARGADO,
+    UserRole.CAJERO,
+    UserRole.REPARTIDOR,
+    UserRole.WAITER,
+    UserRole.VENDEDOR,
+    UserRole.PREVENTISTA,
+  )
   async me(@CurrentUser() user: JwtPayload) {
     return this.authService.getProfile(user.sub, user.businessId);
   }

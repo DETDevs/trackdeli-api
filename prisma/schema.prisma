@@ -445,8 +445,10 @@ model Business {
   // 303a - Contador de códigos de barras internos EAN-13 por negocio
   barcodeSequence              PosBarcodeSequence?
 
-  // 320a - Configuración del módulo de preventa (1 a 1)
+  // 320a / 321a - Configuración, rutas y visitas del módulo de preventa
   preventaSettings             PosPreventaSettings?
+  posRoutes                    PosRoute[]
+  posRouteVisits               PosRouteVisit[]
 
   // 307a - Tipo de cuenta (CLIENTE | DEMO | INTERNO) y datos de contacto del cliente para NEXOL
   accountType                  String                  @default("CLIENTE") @map("account_type") @db.VarChar(20)
@@ -595,6 +597,11 @@ model User {
   createdQuotes                PosQuote[]          @relation("CreatedPosQuotes")
   convertedQuotes              PosQuote[]          @relation("ConvertedPosQuotes")
   cancelledQuotes              PosQuote[]          @relation("CancelledPosQuotes")
+
+  // 321a - Preventa (clientes asignados, rutas y visitas)
+  assignedSellerCustomers      Customer[]          @relation("AssignedSellerCustomers")
+  posRoutes                    PosRoute[]          @relation("RouteSeller")
+  posRouteVisits               PosRouteVisit[]     @relation("VisitSeller")
 
   @@map("users")
 }
@@ -897,6 +904,22 @@ model Customer {
   externalCode    String?                   @db.VarChar(50)
   isActive        Boolean                   @default(true)
 
+  // 321a - Campos de ruta y preventa (aditivos)
+  contactName      String?                  @db.VarChar(120)
+  whatsapp         String?                  @db.VarChar(30)
+  municipality     String?                  @db.VarChar(100)
+  department       String?                  @db.VarChar(100)
+  routeId          String?
+  route            PosRoute?                @relation(fields: [routeId], references: [id], onDelete: SetNull)
+  visitOrder       Int?
+  assignedSellerId String?
+  assignedSeller   User?                    @relation("AssignedSellerCustomers", fields: [assignedSellerId], references: [id], onDelete: SetNull)
+  priceTier        String                   @default("RETAIL") @db.VarChar(20)
+  paymentCondition String                   @default("CONTADO") @db.VarChar(20)
+  creditTermDays   Int?
+  isPendingReview  Boolean                  @default(false)
+  createdById      String?
+
   locationSessions CustomerLocationSession[]
   sales            Sale[]
   creditAccounts   CreditAccount[]
@@ -906,12 +929,17 @@ model Customer {
   tableOrders      TableOrder[]
   presaleTickets   PresaleTicket[]
   quotes           PosQuote[]
+  routeVisits      PosRouteVisit[]
 
   @@unique([businessId, phone])
   @@index([businessId, phone])
   @@index([businessId, name])
   @@index([businessId, externalCode])
   @@index([businessId, groupId])
+  @@index([businessId, routeId])
+  @@index([businessId, assignedSellerId])
+  @@index([businessId, isPendingReview])
+  @@index([businessId, ruc])
   @@map("customers")
 }
 
@@ -2380,6 +2408,54 @@ model PosPreventaSettings {
   updatedAt                     DateTime @updatedAt
 
   @@map("pos_preventa_settings")
+}
+
+model PosRoute {
+  id                 String          @id @default(uuid())
+  businessId         String
+  business           Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name               String          @db.VarChar(120)
+  sellerId           String
+  seller             User            @relation("RouteSeller", fields: [sellerId], references: [id], onDelete: Restrict)
+  visitDays          Int[]
+  visitFrequency     String          @default("WEEKLY") @db.VarChar(20)
+  biweeklyAnchorDate String?         @db.VarChar(10)
+  isActive           Boolean         @default(true)
+  notes              String?
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  customers          Customer[]
+  visits             PosRouteVisit[]
+
+  @@index([businessId, isActive])
+  @@index([businessId, sellerId])
+  @@map("pos_routes")
+}
+
+model PosRouteVisit {
+  id              String    @id @default(uuid())
+  businessId      String
+  business        Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  routeId         String?
+  route           PosRoute? @relation(fields: [routeId], references: [id], onDelete: SetNull)
+  customerId      String
+  customer        Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  sellerId        String
+  seller          User      @relation("VisitSeller", fields: [sellerId], references: [id], onDelete: Restrict)
+  visitDate       String    @db.VarChar(10)
+  outcome         String    @default("NO_ORDER") @db.VarChar(20)
+  noOrderReason   String?   @db.VarChar(30)
+  noOrderNotes    String?   @db.VarChar(500)
+  latitude        Float?
+  longitude       Float?
+  visitedAt       DateTime  @default(now())
+  clientRequestId String    @db.VarChar(100)
+
+  @@unique([businessId, clientRequestId])
+  @@index([businessId, sellerId, visitDate])
+  @@index([businessId, customerId, visitDate])
+  @@map("pos_route_visits")
 }
 
 model BusinessProductAuditLog {

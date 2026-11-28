@@ -195,9 +195,10 @@ export class PosNotificationsCenterService {
       };
     }
 
-    const [hasPos, hasCartera] = await Promise.all([
+    const [hasPos, hasCartera, hasPreventa] = await Promise.all([
       this.safeRun('isActive:POS', () => this.businessProductsService.isActive(businessId, BusinessProductType.POS, now), false),
       this.safeRun('isActive:CARTERA', () => this.businessProductsService.isActive(businessId, BusinessProductType.CARTERA_COBRO, now), false),
+      this.safeRun('isActive:PREVENTA', () => this.businessProductsService.isActive(businessId, BusinessProductType.PREVENTA, now), false),
     ]);
 
     const role = user.role;
@@ -211,6 +212,7 @@ export class PosNotificationsCenterService {
       payablesItems,
       cashShiftItems,
       quotesItems,
+      preventaPendingCustomersItems,
     ] = await Promise.all([
       // A. Membresía y acuerdo comercial (solo ENCARGADO / SUPERADMIN)
       isManager
@@ -259,6 +261,15 @@ export class PosNotificationsCenterService {
             [],
           )
         : Promise.resolve([] as SystemNotificationItem[]),
+
+      // F3. Clientes nuevos de preventa por revisar (solo ENCARGADO / SUPERADMIN + PREVENTA)
+      isManager && hasPreventa
+        ? this.safeRun(
+            'preventaPendingCustomers',
+            () => this.detectPreventaPendingCustomers(businessId),
+            [],
+          )
+        : Promise.resolve([] as SystemNotificationItem[]),
     ]);
 
     const items: SystemNotificationItem[] = [
@@ -268,6 +279,7 @@ export class PosNotificationsCenterService {
       ...payablesItems,
       ...cashShiftItems,
       ...quotesItems,
+      ...preventaPendingCustomersItems,
     ];
 
     const severityRank: Record<SystemNotificationSeverity, number> = {
@@ -1107,6 +1119,47 @@ export class PosNotificationsCenterService {
           route: '/quotes',
           state: { statusFilter: 'SENT' },
           actionLabel: 'Ver proformas emitidas',
+        },
+      },
+    ];
+  }
+
+  private async detectPreventaPendingCustomers(
+    businessId: string,
+  ): Promise<SystemNotificationItem[]> {
+    const pending = await this.prisma.customer.findMany({
+      where: {
+        businessId,
+        isActive: true,
+        isPendingReview: true,
+      },
+      select: {
+        id: true,
+        name: true,
+        municipality: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (pending.length === 0) return [];
+
+    return [
+      {
+        id: 'PREVENTA_CUSTOMERS_PENDING_REVIEW',
+        fingerprint: `PREVENTA_CUSTOMERS_PENDING_REVIEW:${pending.length}:${pending[0].id}`,
+        category: 'OPERATIONS',
+        severity: 'INFO',
+        title: `${pending.length} ${pending.length === 1 ? 'cliente nuevo de preventa por revisar' : 'clientes nuevos de preventa por revisar'}`,
+        body: 'Fueron creados en ruta por tus vendedores y esperan aprobación para asignar ruta y condiciones.',
+        count: pending.length,
+        highlights: pending
+          .slice(0, 3)
+          .map((c) => (c.municipality ? `${c.name} · ${c.municipality}` : c.name)),
+        redirect: {
+          route: '/preventa/customers',
+          state: { pendingReview: true },
+          actionLabel: 'Revisar clientes nuevos',
         },
       },
     ];

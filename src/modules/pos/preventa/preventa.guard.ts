@@ -92,13 +92,27 @@ export class PreventaGuard implements CanActivate {
         });
       }
 
+      // Solo permitir lectura (GET) al encargado/superadmin si el negocio tuvo PREVENTA activado alguna vez
+      // (vencido o desactivado). Si nunca tuvo PREVENTA, todo /pos/preventa/* devuelve 403.
+      const sub = await this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId,
+            productType: BusinessProductType.PREVENTA,
+          },
+        },
+        select: { activatedAt: true },
+      });
+
       const method = (request.method || 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD') {
+      if (!sub?.activatedAt || (method !== 'GET' && method !== 'HEAD')) {
         throw new ForbiddenException({
           statusCode: 403,
           error: 'Forbidden',
           code: 'PREVENTA_INACTIVE',
-          message: 'El módulo de preventa está inactivo o vencido. Solo tenés acceso de lectura.',
+          message: !sub?.activatedAt
+            ? 'El módulo de preventa no está activo en este negocio.'
+            : 'El módulo de preventa está inactivo o vencido. Solo tenés acceso de lectura.',
         });
       }
     }

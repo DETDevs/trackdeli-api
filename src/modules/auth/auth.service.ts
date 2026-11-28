@@ -755,11 +755,26 @@ export class AuthService {
         }
       }
 
+      // 321a (Fase 0): Si es PREVENTISTA, validar que el módulo PREVENTA siga activo al refrescar
+      if (user.role === UserRole.PREVENTISTA) {
+        const isPreventaActive = activeBusinessId
+          ? await this.businessProductsService.isActive(activeBusinessId, BusinessProductType.PREVENTA)
+          : false;
+        if (!isPreventaActive) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: 'PREVENTA_INACTIVE',
+            message: 'El módulo de preventa no está activo en este negocio. Hablá con tu encargado.',
+          });
+        }
+      }
+
       let posSub: any = null;
       let trialData: { endsAt: string | null; serverNow: string; remainingSeconds: number | null } | null = null;
       let maxExpiresAt: Date | null = null;
 
-      if (activeBusinessId && user.role !== UserRole.SUPERADMIN) {
+      if (activeBusinessId && user.role !== UserRole.SUPERADMIN && user.role !== UserRole.PREVENTISTA) {
         posSub = await this.prisma.businessProductSubscription.findUnique({
           where: {
             businessId_productType: {
@@ -832,7 +847,12 @@ export class AuthService {
       if (activeBusinessId) {
         const bRes = await this.buildBusinessData(activeBusinessId);
         if (bRes) {
-          businessData = bRes.businessData;
+          if (user.role === UserRole.PREVENTISTA) {
+            const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
+            businessData = safeBizData;
+          } else {
+            businessData = bRes.businessData;
+          }
           salonProfile = bRes.salonProfile;
           salonLabels = bRes.salonLabels;
         }
@@ -871,6 +891,14 @@ export class AuthService {
       this.logger.warn(`[refresh] WARN — token inválido: ${error.message}`);
       throw new UnauthorizedException('Refresh token inválido o expirado');
     }
+  }
+
+  async logout(userId: string) {
+    this.logger.log(`[logout] OK — userId=${userId}`);
+    return {
+      ok: true,
+      message: 'Sesión cerrada correctamente.',
+    };
   }
 
   async getProfile(userId: string, activeBusinessId?: string) {
@@ -914,7 +942,12 @@ export class AuthService {
     if (targetBid) {
       const bRes = await this.buildBusinessData(targetBid);
       if (bRes) {
-        businessData = bRes.businessData;
+        if (user.role === UserRole.PREVENTISTA) {
+          const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
+          businessData = safeBizData;
+        } else {
+          businessData = bRes.businessData;
+        }
         salonProfile = bRes.salonProfile;
         salonLabels = bRes.salonLabels;
       }
