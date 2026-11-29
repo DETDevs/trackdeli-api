@@ -37,6 +37,7 @@ export class PreventaGuard implements CanActivate {
 
     const allowedRoles: UserRole[] = [
       UserRole.PREVENTISTA,
+      UserRole.CAJERO,
       UserRole.ENCARGADO,
       UserRole.SUPERADMIN,
     ];
@@ -83,7 +84,7 @@ export class PreventaGuard implements CanActivate {
     );
 
     if (!isPreventaActive) {
-      if (user.role === UserRole.PREVENTISTA) {
+      if (user.role === UserRole.PREVENTISTA || user.role === UserRole.CAJERO) {
         throw new ForbiddenException({
           statusCode: 403,
           error: 'Forbidden',

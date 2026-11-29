@@ -2,6 +2,7 @@ import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
+  IsEnum,
   IsIn,
   IsNotEmpty,
   IsNumber,
@@ -14,7 +15,9 @@ import {
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
+import { PosPaymentMethod } from '@prisma/client';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
+import { PaymentDto } from '../../sales/dto/create-sale.dto';
 
 export class PreorderItemInputDto {
   @IsOptional()
@@ -125,4 +128,130 @@ export class CancelPreorderDto {
   @IsString()
   @MaxLength(500)
   reason?: string;
+}
+
+export class BatchPreorderIdsDto {
+  @IsArray({ message: 'orderIds debe ser una lista de pedidos.' })
+  @ArrayMinSize(1, { message: 'Debés seleccionar al menos un pedido.' })
+  @IsString({ each: true, message: 'Cada identificador de pedido debe ser texto.' })
+  orderIds: string[];
+}
+
+export class ShortageItemInputDto {
+  @IsString({ message: 'itemId es obligatorio en cada línea.' })
+  @IsNotEmpty({ message: 'itemId es obligatorio en cada línea.' })
+  itemId: string;
+
+  @Type(() => Number)
+  @IsNumber({}, { message: 'La cantidad preparada debe ser un número.' })
+  @Min(0, { message: 'La cantidad preparada no puede ser negativa.' })
+  preparedQty: number;
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  @MaxLength(300)
+  reason?: string;
+}
+
+export class ShortagePreorderDto {
+  @IsArray({ message: 'items debe ser una lista de líneas a ajustar.' })
+  @ArrayMinSize(1, { message: 'Debés enviar al menos una línea para ajustar.' })
+  @ValidateNested({ each: true })
+  @Type(() => ShortageItemInputDto)
+  items: ShortageItemInputDto[];
+}
+
+export class DeliverPreorderItemInputDto {
+  @IsString({ message: 'itemId es obligatorio en cada línea.' })
+  @IsNotEmpty({ message: 'itemId es obligatorio en cada línea.' })
+  itemId: string;
+
+  @Type(() => Number)
+  @IsNumber({}, { message: 'La cantidad entregada debe ser un número.' })
+  @Min(0, { message: 'La cantidad entregada no puede ser negativa.' })
+  deliveredQty: number;
+}
+
+export class DeliverPreorderDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  clientRequestId?: string;
+
+  @IsOptional()
+  @IsArray({ message: 'items debe ser una lista de líneas entregadas.' })
+  @ValidateNested({ each: true })
+  @Type(() => DeliverPreorderItemInputDto)
+  items?: DeliverPreorderItemInputDto[];
+
+  @IsOptional()
+  @IsIn(['CONTADO', 'CREDITO'], { message: 'La condición de pago debe ser CONTADO o CREDITO.' })
+  paymentCondition?: 'CONTADO' | 'CREDITO';
+
+  @IsOptional()
+  @IsString()
+  cashRegisterId?: string;
+
+  @IsOptional()
+  @IsEnum(PosPaymentMethod)
+  paymentMethod?: PosPaymentMethod;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  amountPaid?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  reference?: string;
+
+  @IsOptional()
+  @IsString()
+  bankId?: string;
+
+  @IsOptional()
+  @IsString()
+  bankName?: string;
+
+  @IsOptional()
+  @IsString()
+  currency?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  exchangeRate?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PaymentDto)
+  payments?: PaymentDto[];
+
+  @IsOptional()
+  @IsString()
+  approvalToken?: string;
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  @MaxLength(500)
+  notes?: string;
+}
+
+export class NotDeliveredPreorderDto {
+  @IsIn(['CLOSED', 'REJECTED', 'NO_MONEY', 'OTHER'], {
+    message: 'El motivo debe ser CLOSED, REJECTED, NO_MONEY u OTHER.',
+  })
+  reason: 'CLOSED' | 'REJECTED' | 'NO_MONEY' | 'OTHER';
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  @MaxLength(500)
+  notes?: string;
 }

@@ -2478,9 +2478,10 @@ model PosPreorder {
   id                    String             @id @default(uuid())
   businessId            String
   business              Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  orderNumber           String             @db.VarChar(30)
-  clientRequestId       String?            @db.VarChar(100)
-  customerId            String
+  orderNumber             String             @db.VarChar(30)
+  clientRequestId         String?            @db.VarChar(100)
+  deliveryClientRequestId String?            @db.VarChar(100)
+  customerId              String
   customer              Customer           @relation(fields: [customerId], references: [id], onDelete: Restrict)
   routeId               String?
   route                 PosRoute?          @relation(fields: [routeId], references: [id], onDelete: SetNull)
@@ -2510,6 +2511,7 @@ model PosPreorder {
 
   @@unique([businessId, orderNumber])
   @@unique([businessId, clientRequestId])
+  @@unique([businessId, deliveryClientRequestId])
   @@index([businessId, deliveryDate, status])
   @@index([businessId, sellerId, createdAt])
   @@map("pos_preorders")

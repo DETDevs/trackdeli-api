@@ -2333,6 +2333,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePreventaBaseSchema();
       await this.ensurePreventaRoutesAndVisitsSchema();
       await this.ensurePreordersSchema();
+      await this.ensurePreorderDeliverySchema();
       await this.ensureCustomerDeliveryReferenceSchema();
       await this.ensureQuotesSchema();
       await this.ensureQuoteReceiptLinksSchema();
@@ -5108,6 +5109,30 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 322a - Advertencia sincronizando esquema de pedidos de preventa: ${err.message}`);
+    }
+  }
+
+  /**
+   * 323a - Preventa parte 4: idempotencia de entrega (deliveryClientRequestId en pos_preorders).
+   * DDL idempotente con advisory lock 323001.
+   */
+  private async ensurePreorderDeliverySchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(323001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_preorders"
+          ADD COLUMN IF NOT EXISTS "deliveryClientRequestId" VARCHAR(100);
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_preorders_businessId_deliveryClientRequestId_key"
+          ON "pos_preorders"("businessId", "deliveryClientRequestId");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(323001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 323a - Advertencia sincronizando esquema de entrega de preventa: ${err.message}`);
     }
   }
 

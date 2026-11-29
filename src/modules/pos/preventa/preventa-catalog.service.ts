@@ -263,4 +263,38 @@ export class PreventaCatalogService {
       items: products.map((p) => this.formatCatalogProduct(p, priceTier)),
     };
   }
+
+  /**
+   * 323a (#11) — Lista liviana de existencias disponibles para refrescar en el teléfono
+   * sin bajar el catálogo completo (incluye cambios por reservas de preventa).
+   */
+  async getCatalogStock(businessId: string) {
+    const serverNow = new Date();
+    const products = await this.prisma.product.findMany({
+      where: {
+        businessId,
+        isActive: true,
+        isVariantParent: false,
+      },
+      select: {
+        id: true,
+        trackStock: true,
+        stock: true,
+        reservedStock: true,
+      },
+      orderBy: { id: 'asc' },
+    });
+
+    return {
+      serverNow: serverNow.toISOString(),
+      total: products.length,
+      items: products.map((p) => ({
+        id: p.id,
+        available:
+          p.trackStock === false
+            ? null
+            : Math.max(0, round3(Number(p.stock || 0) - Number(p.reservedStock || 0))),
+      })),
+    };
+  }
 }

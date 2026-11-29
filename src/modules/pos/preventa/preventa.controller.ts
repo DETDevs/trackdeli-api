@@ -45,13 +45,17 @@ import {
 } from './dto/preventa-route.dto';
 import { CreateNoOrderVisitDto } from './dto/preventa-visit.dto';
 import {
+  BatchPreorderIdsDto,
   CancelPreorderDto,
   CreatePreorderDto,
+  DeliverPreorderDto,
+  NotDeliveredPreorderDto,
+  ShortagePreorderDto,
   UpdatePreorderDto,
 } from './dto/preventa-order.dto';
 
 /**
- * 320a / 321a / 322a — Módulo de Preventa (sin WebBillingGuard).
+ * 320a / 321a / 322a / 323a — Módulo de Preventa (sin WebBillingGuard).
  */
 @SkipMembershipCheck()
 @SkipWebAdminAccess()
@@ -328,16 +332,44 @@ export class PreventaController {
     });
   }
 
-  // ─── 322a: Pedidos de preventa ───
+  @Get('catalog/stock')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getCatalogStock(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.catalogService.getCatalogStock(resolveBusinessId(user, qBid));
+  }
+
+  // ─── 323a: Bodega (lista de carga) ───
+
+  @Get('warehouse/loading-list')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getLoadingList(
+    @CurrentUser() user: JwtPayload,
+    @Query('deliveryDate') deliveryDate?: string,
+    @Query('routeId') routeId?: string,
+    @Query('statuses') statuses?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.getLoadingList(resolveBusinessId(user, qBid), {
+      deliveryDate,
+      routeId,
+      statuses,
+    });
+  }
+
+  // ─── 322a / 323a: Pedidos de preventa ───
 
   @Get('orders')
-  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @Roles(UserRole.PREVENTISTA, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   listOrders(
     @CurrentUser() user: JwtPayload,
     @Query('status') status?: string,
     @Query('deliveryDate') deliveryDate?: string,
     @Query('customerId') customerId?: string,
     @Query('sellerId') sellerId?: string,
+    @Query('overdue') overdue?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('page') page?: string,
@@ -349,21 +381,12 @@ export class PreventaController {
       deliveryDate,
       customerId,
       sellerId,
+      overdue,
       from,
       to,
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
     });
-  }
-
-  @Get('orders/:id')
-  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  getOrderById(
-    @Param('id') id: string,
-    @CurrentUser() user: JwtPayload,
-    @Query('businessId') qBid?: string,
-  ) {
-    return this.ordersService.getOrderById(resolveBusinessId(user, qBid), id, user);
   }
 
   @Post('orders')
@@ -376,6 +399,48 @@ export class PreventaController {
     return this.ordersService.createOrder(resolveBusinessId(user, qBid), dto, user);
   }
 
+  @Post('orders/prepare')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  prepareOrders(
+    @Body() dto: BatchPreorderIdsDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.prepareOrders(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Post('orders/ready')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  markOrdersReady(
+    @Body() dto: BatchPreorderIdsDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.markOrdersReady(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Get('orders/:id/pick-sheet')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getPickSheet(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.getPickSheet(resolveBusinessId(user, qBid), id, user);
+  }
+
+  @Get('orders/:id')
+  @Roles(UserRole.PREVENTISTA, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getOrderById(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.getOrderById(resolveBusinessId(user, qBid), id, user);
+  }
+
   @Patch('orders/:id')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @HttpCode(HttpStatus.OK)
@@ -386,6 +451,42 @@ export class PreventaController {
     @Query('businessId') qBid?: string,
   ) {
     return this.ordersService.updateOrder(resolveBusinessId(user, qBid), id, dto, user);
+  }
+
+  @Post('orders/:id/shortage')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  reportShortage(
+    @Param('id') id: string,
+    @Body() dto: ShortagePreorderDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.reportShortage(resolveBusinessId(user, qBid), id, dto, user);
+  }
+
+  @Post('orders/:id/deliver')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  deliverOrder(
+    @Param('id') id: string,
+    @Body() dto: DeliverPreorderDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.deliverOrder(resolveBusinessId(user, qBid), id, dto || {}, user);
+  }
+
+  @Post('orders/:id/not-delivered')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  markNotDelivered(
+    @Param('id') id: string,
+    @Body() dto: NotDeliveredPreorderDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.markNotDelivered(resolveBusinessId(user, qBid), id, dto, user);
   }
 
   @Post('orders/:id/cancel')

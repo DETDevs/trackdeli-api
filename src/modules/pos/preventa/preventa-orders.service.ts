@@ -4,18 +4,24 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
-import { BusinessProductType, Prisma, UserRole } from '@prisma/client';
+import { BusinessProductType, PosPaymentMethod, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { BusinessProductsService } from '../../business-products/business-products.service';
 import { PushService } from '../push/push.service';
 import { PushCategory } from '../push/push.constants';
+import { SalesService } from '../sales/sales.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { PreventaCustomersService } from './preventa-customers.service';
 import {
+  BatchPreorderIdsDto,
   CancelPreorderDto,
   CreatePreorderDto,
+  DeliverPreorderDto,
+  NotDeliveredPreorderDto,
   PreorderItemInputDto,
+  ShortagePreorderDto,
   UpdatePreorderDto,
 } from './dto/preventa-order.dto';
 
@@ -81,6 +87,7 @@ export class PreventaOrdersService {
     private readonly businessProductsService: BusinessProductsService,
     private readonly customersService: PreventaCustomersService,
     private readonly pushService: PushService,
+    private readonly salesService: SalesService,
   ) {}
 
   private async allocateNextOrderNumber(
@@ -106,6 +113,7 @@ export class PreventaOrdersService {
       businessId: order.businessId,
       orderNumber: order.orderNumber,
       clientRequestId: order.clientRequestId ?? null,
+      deliveryClientRequestId: order.deliveryClientRequestId ?? null,
       customerId: order.customerId,
       customer: order.customer
         ? {
@@ -158,6 +166,8 @@ export class PreventaOrdersService {
         discountAmount: Number(new Prisma.Decimal((it.discountAmount || 0).toString()).toDecimalPlaces(2)),
         lineTotal: Number(new Prisma.Decimal(it.lineTotal.toString()).toDecimalPlaces(2)),
         shortageReason: it.shortageReason ?? null,
+        shortageByUserId: it.shortageByUserId ?? null,
+        shortageAt: it.shortageAt ?? null,
       })),
       ...(order.events
         ? {
@@ -1099,6 +1109,12 @@ export class PreventaOrdersService {
     const cleanReason = dto?.reason ? dto.reason.trim() : null;
 
     const cancelled = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT id FROM "pos_preorders"
+        WHERE id = ${orderId} AND "businessId" = ${businessId}
+        FOR UPDATE
+      `;
+
       const existing = await tx.posPreorder.findFirst({
         where: { id: orderId, businessId },
         include: { items: true },
@@ -1113,22 +1129,40 @@ export class PreventaOrdersService {
         });
       }
 
-      if (user.role === UserRole.PREVENTISTA && existing.sellerId !== user.sub) {
-        throw new NotFoundException({
-          statusCode: 404,
-          error: 'Not Found',
-          code: 'PREORDER_NOT_FOUND',
-          message: 'Pedido no encontrado.',
-        });
-      }
-
-      if (existing.status !== 'RAISED') {
-        throw new ConflictException({
-          statusCode: 409,
-          error: 'Conflict',
-          code: 'PREORDER_LOCKED',
-          message: 'Este pedido ya está en preparación y no se puede cambiar.',
-        });
+      if (user.role === UserRole.PREVENTISTA) {
+        if (existing.sellerId !== user.sub) {
+          throw new NotFoundException({
+            statusCode: 404,
+            error: 'Not Found',
+            code: 'PREORDER_NOT_FOUND',
+            message: 'Pedido no encontrado.',
+          });
+        }
+        if (existing.status !== 'RAISED') {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'PREORDER_LOCKED',
+            message: 'Este pedido ya está en preparación y no se puede cambiar.',
+          });
+        }
+      } else {
+        if (!['RAISED', 'PREPARING', 'READY'].includes(existing.status)) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'INVALID_PREORDER_STATUS',
+            message: 'Este pedido ya fue cerrado y no se puede cancelar.',
+          });
+        }
+        if ((existing.status === 'PREPARING' || existing.status === 'READY') && !cleanReason) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'CANCEL_REASON_REQUIRED',
+            message: 'Debés indicar el motivo para cancelar un pedido en preparación o listo.',
+          });
+        }
       }
 
       // Liberar toda la reserva atómicamente con FOR UPDATE
@@ -1172,7 +1206,7 @@ export class PreventaOrdersService {
           cancelReason: cleanReason,
           events: {
             create: {
-              fromStatus: 'RAISED',
+              fromStatus: existing.status,
               toStatus: 'CANCELLED',
               actorId: user.sub,
               actorName,
@@ -1193,6 +1227,1376 @@ export class PreventaOrdersService {
     return this.formatOrder(cancelled);
   }
 
+  // ─── 323a: Bodega (preparar, faltantes, listo, lista de carga, hoja de pedido) ───
+
+  async prepareOrders(
+    businessId: string,
+    dto: BatchPreorderIdsDto,
+    user: JwtPayload,
+  ) {
+    const uniqueIds = Array.from(
+      new Set((dto.orderIds || []).map((id) => id.trim()).filter(Boolean)),
+    );
+    if (uniqueIds.length === 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'EMPTY_ORDER_IDS',
+        message: 'Debés seleccionar al menos un pedido.',
+      });
+    }
+
+    const actorUser = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { id: true, name: true },
+    });
+    const actorName = actorUser?.name || user.name || 'Usuario';
+
+    return this.prisma.$transaction(async (tx) => {
+      const sortedIds = [...uniqueIds].sort();
+      const locked = await tx.$queryRaw<
+        Array<{ id: string; orderNumber: string; status: string }>
+      >`
+        SELECT id, "orderNumber", status
+        FROM "pos_preorders"
+        WHERE "businessId" = ${businessId}
+          AND id = ANY(${sortedIds}::text[])
+        ORDER BY id ASC
+        FOR UPDATE
+      `;
+      const foundMap = new Map(locked.map((r) => [r.id, r]));
+
+      const updatedOrders: any[] = [];
+      const ignored: Array<{
+        id: string;
+        orderNumber: string | null;
+        currentStatus: string | null;
+        reason: string;
+      }> = [];
+
+      for (const id of uniqueIds) {
+        const row = foundMap.get(id);
+        if (!row) {
+          ignored.push({
+            id,
+            orderNumber: null,
+            currentStatus: null,
+            reason: 'Pedido no encontrado.',
+          });
+          continue;
+        }
+        if (row.status !== 'RAISED') {
+          ignored.push({
+            id: row.id,
+            orderNumber: row.orderNumber,
+            currentStatus: row.status,
+            reason: `El pedido ${row.orderNumber} no está en estado levantado (actual: ${row.status}).`,
+          });
+          continue;
+        }
+
+        const upd = await tx.posPreorder.update({
+          where: { id: row.id },
+          data: {
+            status: 'PREPARING',
+            events: {
+              create: {
+                fromStatus: 'RAISED',
+                toStatus: 'PREPARING',
+                actorId: user.sub,
+                actorName,
+                actorRole: user.role,
+                note: 'Pedido pasado a preparación en bodega',
+              },
+            },
+          },
+          include: {
+            items: true,
+            events: { orderBy: { createdAt: 'asc' } },
+            customer: true,
+            route: { select: { id: true, name: true } },
+          },
+        });
+        updatedOrders.push(this.formatOrder(upd));
+      }
+
+      return {
+        updatedCount: updatedOrders.length,
+        updatedIds: updatedOrders.map((o) => o.id),
+        orders: updatedOrders,
+        ignored,
+      };
+    });
+  }
+
+  async reportShortage(
+    businessId: string,
+    orderId: string,
+    dto: ShortagePreorderDto,
+    user: JwtPayload,
+  ) {
+    const actorUser = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { id: true, name: true },
+    });
+    const actorName = actorUser?.name || user.name || 'Usuario';
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT id FROM "pos_preorders"
+        WHERE id = ${orderId} AND "businessId" = ${businessId}
+        FOR UPDATE
+      `;
+
+      const order = await tx.posPreorder.findFirst({
+        where: { id: orderId, businessId },
+        include: {
+          items: {
+            include: {
+              product: { select: { id: true, trackStock: true } },
+            },
+          },
+        },
+      });
+
+      if (!order) {
+        throw new NotFoundException({
+          statusCode: 404,
+          error: 'Not Found',
+          code: 'PREORDER_NOT_FOUND',
+          message: 'Pedido no encontrado.',
+        });
+      }
+
+      if (order.status !== 'PREPARING') {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'INVALID_PREORDER_STATUS',
+          message: 'Solo podés reportar faltantes en pedidos que están en preparación.',
+        });
+      }
+
+      const itemById = new Map(order.items.map((it) => [it.id, it]));
+      const seenItemIds = new Set<string>();
+      const adjustments: Array<{
+        item: (typeof order.items)[number];
+        orderedQty: number;
+        prevPreparedQty: number;
+        newPreparedQty: number;
+        oldReservedBaseQty: number;
+        newReservedBaseQty: number;
+        releaseBaseQty: number;
+        newLineTotal: number;
+        reason: string;
+      }> = [];
+
+      for (const inp of dto.items) {
+        const cleanItemId = inp.itemId.trim();
+        if (seenItemIds.has(cleanItemId)) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'DUPLICATE_PREORDER_ITEM',
+            message: 'Enviaste una línea repetida en el ajuste de faltantes.',
+          });
+        }
+        seenItemIds.add(cleanItemId);
+
+        const item = itemById.get(cleanItemId);
+        if (!item) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'INVALID_PREORDER_ITEM',
+            message: 'Una de las líneas indicadas no pertenece a este pedido.',
+          });
+        }
+
+        const orderedQty = round3(Number(item.orderedQty));
+        const prevPreparedQty = round3(Number(item.preparedQty));
+        const newPreparedQty = round3(Number(inp.preparedQty));
+
+        if (!Number.isFinite(newPreparedQty) || newPreparedQty < 0) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'INVALID_QUANTITY',
+            message: `La cantidad preparada de "${item.productNameSnapshot}" no puede ser negativa.`,
+          });
+        }
+
+        if (newPreparedQty > orderedQty) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'SHORTAGE_EXCEEDS_ORDERED',
+            message: `No podés preparar más de lo pedido (${orderedQty} ${item.unitNameSnapshot} de "${item.productNameSnapshot}").`,
+          });
+        }
+
+        if (newPreparedQty > prevPreparedQty) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'SHORTAGE_CANNOT_INCREASE',
+            message: `Solo podés bajar la cantidad preparada de "${item.productNameSnapshot}" (actual: ${prevPreparedQty}).`,
+          });
+        }
+
+        const factor = Number(item.unitsPerPresentation || 1);
+        const oldReservedBaseQty = round3(Number(item.reservedBaseQty || 0));
+        const trackStock = item.product?.trackStock !== false && oldReservedBaseQty > 0;
+        const newReservedBaseQty = trackStock ? round3(newPreparedQty * factor) : 0;
+        const releaseBaseQty = Math.max(0, round3(oldReservedBaseQty - newReservedBaseQty));
+        const newLineTotal = round2(newPreparedQty * Number(item.unitPrice));
+        const reason = inp.reason?.trim() || 'Sin stock';
+
+        adjustments.push({
+          item,
+          orderedQty,
+          prevPreparedQty,
+          newPreparedQty,
+          oldReservedBaseQty,
+          newReservedBaseQty,
+          releaseBaseQty,
+          newLineTotal,
+          reason,
+        });
+      }
+
+      // Liberar reservas de la diferencia con bloqueo FOR UPDATE en pos_products
+      const releaseByProd = new Map<string, number>();
+      for (const adj of adjustments) {
+        if (adj.releaseBaseQty > 0) {
+          releaseByProd.set(
+            adj.item.productId,
+            round3((releaseByProd.get(adj.item.productId) || 0) + adj.releaseBaseQty),
+          );
+        }
+      }
+      const sortedProdIds = Array.from(releaseByProd.keys()).sort();
+      if (sortedProdIds.length > 0) {
+        await tx.$queryRaw`
+          SELECT id FROM "pos_products"
+          WHERE "businessId" = ${businessId}
+            AND id = ANY(${sortedProdIds}::text[])
+          ORDER BY id ASC
+          FOR UPDATE
+        `;
+        for (const pid of sortedProdIds) {
+          const dec = releaseByProd.get(pid) || 0;
+          if (dec > 0) {
+            await tx.$executeRaw`
+              UPDATE "pos_products"
+              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+              WHERE id = ${pid} AND "businessId" = ${businessId}
+            `;
+          }
+        }
+      }
+
+      const now = new Date();
+      const adjById = new Map(adjustments.map((a) => [a.item.id, a]));
+      const eventsToCreate: Array<{
+        fromStatus: string;
+        toStatus: string;
+        actorId: string;
+        actorName: string;
+        actorRole: string;
+        note: string;
+        metadata: any;
+      }> = [];
+
+      for (const adj of adjustments) {
+        await tx.posPreorderItem.update({
+          where: { id: adj.item.id },
+          data: {
+            preparedQty: new Prisma.Decimal(adj.newPreparedQty.toFixed(3)),
+            reservedBaseQty: new Prisma.Decimal(adj.newReservedBaseQty.toFixed(3)),
+            lineTotal: new Prisma.Decimal(adj.newLineTotal.toFixed(2)),
+            shortageReason: adj.reason,
+            shortageByUserId: user.sub,
+            shortageAt: now,
+          },
+        });
+
+        eventsToCreate.push({
+          fromStatus: 'PREPARING',
+          toStatus: 'PREPARING',
+          actorId: user.sub,
+          actorName,
+          actorRole: user.role,
+          note: `Bodega ajustó ${adj.item.productNameSnapshot}: pediste ${adj.orderedQty}, salen ${adj.newPreparedQty} · ${adj.reason}`,
+          metadata: {
+            type: 'SHORTAGE',
+            itemId: adj.item.id,
+            productId: adj.item.productId,
+            productName: adj.item.productNameSnapshot,
+            orderedQty: adj.orderedQty,
+            previousPreparedQty: adj.prevPreparedQty,
+            preparedQty: adj.newPreparedQty,
+            releasedBaseQty: adj.releaseBaseQty,
+            reason: adj.reason,
+          },
+        });
+      }
+
+      // Recalcular subtotal y total con todas las líneas del pedido
+      let newSubtotal = 0;
+      for (const it of order.items) {
+        const adj = adjById.get(it.id);
+        newSubtotal = round2(newSubtotal + (adj ? adj.newLineTotal : Number(it.lineTotal)));
+      }
+      const newTotal = newSubtotal;
+
+      return tx.posPreorder.update({
+        where: { id: order.id },
+        data: {
+          subtotal: new Prisma.Decimal(newSubtotal.toFixed(2)),
+          total: new Prisma.Decimal(newTotal.toFixed(2)),
+          events: {
+            create: eventsToCreate,
+          },
+        },
+        include: {
+          items: true,
+          events: { orderBy: { createdAt: 'asc' } },
+          customer: true,
+          route: { select: { id: true, name: true } },
+        },
+      });
+    });
+
+    return this.formatOrder(updated);
+  }
+
+  async markOrdersReady(
+    businessId: string,
+    dto: BatchPreorderIdsDto,
+    user: JwtPayload,
+  ) {
+    const uniqueIds = Array.from(
+      new Set((dto.orderIds || []).map((id) => id.trim()).filter(Boolean)),
+    );
+    if (uniqueIds.length === 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'EMPTY_ORDER_IDS',
+        message: 'Debés seleccionar al menos un pedido.',
+      });
+    }
+
+    const actorUser = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { id: true, name: true },
+    });
+    const actorName = actorUser?.name || user.name || 'Usuario';
+
+    return this.prisma.$transaction(async (tx) => {
+      const sortedIds = [...uniqueIds].sort();
+      const locked = await tx.$queryRaw<
+        Array<{ id: string; orderNumber: string; status: string }>
+      >`
+        SELECT id, "orderNumber", status
+        FROM "pos_preorders"
+        WHERE "businessId" = ${businessId}
+          AND id = ANY(${sortedIds}::text[])
+        ORDER BY id ASC
+        FOR UPDATE
+      `;
+      const foundMap = new Map(locked.map((r) => [r.id, r]));
+
+      const updatedOrders: any[] = [];
+      const ignored: Array<{
+        id: string;
+        orderNumber: string | null;
+        currentStatus: string | null;
+        reason: string;
+      }> = [];
+
+      for (const id of uniqueIds) {
+        const row = foundMap.get(id);
+        if (!row) {
+          ignored.push({
+            id,
+            orderNumber: null,
+            currentStatus: null,
+            reason: 'Pedido no encontrado.',
+          });
+          continue;
+        }
+        if (row.status !== 'PREPARING') {
+          ignored.push({
+            id: row.id,
+            orderNumber: row.orderNumber,
+            currentStatus: row.status,
+            reason: `El pedido ${row.orderNumber} no está en preparación (actual: ${row.status}).`,
+          });
+          continue;
+        }
+
+        const upd = await tx.posPreorder.update({
+          where: { id: row.id },
+          data: {
+            status: 'READY',
+            events: {
+              create: {
+                fromStatus: 'PREPARING',
+                toStatus: 'READY',
+                actorId: user.sub,
+                actorName,
+                actorRole: user.role,
+                note: 'Pedido listo para entrega',
+              },
+            },
+          },
+          include: {
+            items: true,
+            events: { orderBy: { createdAt: 'asc' } },
+            customer: true,
+            route: { select: { id: true, name: true } },
+          },
+        });
+        updatedOrders.push(this.formatOrder(upd));
+      }
+
+      return {
+        updatedCount: updatedOrders.length,
+        updatedIds: updatedOrders.map((o) => o.id),
+        orders: updatedOrders,
+        ignored,
+      };
+    });
+  }
+
+  async getLoadingList(
+    businessId: string,
+    query: { deliveryDate?: string; routeId?: string; statuses?: string },
+  ) {
+    const allowedStatuses = new Set([
+      'RAISED',
+      'PREPARING',
+      'READY',
+      'DELIVERED',
+      'PARTIALLY_DELIVERED',
+      'NOT_DELIVERED',
+      'CANCELLED',
+    ]);
+    const rawStatuses = query.statuses?.trim()
+      ? query.statuses
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter((s) => allowedStatuses.has(s))
+      : ['PREPARING', 'READY'];
+    const statusList = rawStatuses.length > 0 ? rawStatuses : ['PREPARING', 'READY'];
+
+    const where: Prisma.PosPreorderWhereInput = {
+      businessId,
+      status: { in: statusList },
+      ...(query.deliveryDate?.trim() ? { deliveryDate: query.deliveryDate.trim() } : {}),
+      ...(query.routeId?.trim() ? { routeId: query.routeId.trim() } : {}),
+    };
+
+    const orders = await this.prisma.posPreorder.findMany({
+      where,
+      include: {
+        customer: { select: { id: true, name: true } },
+        route: { select: { id: true, name: true } },
+        items: {
+          include: {
+            product: {
+              select: {
+                id: true,
+                name: true,
+                barcode: true,
+                sku: true,
+                unit: true,
+                baseUnitName: true,
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ deliveryDate: 'asc' }, { orderNumber: 'asc' }],
+    });
+
+    const customerIds = new Set<string>();
+    let totalAmount = 0;
+
+    type BreakdownEntry = {
+      presentationId: string | null;
+      unitName: string;
+      unitsPerPresentation: number;
+      qty: number;
+    };
+
+    const prodAgg = new Map<
+      string,
+      {
+        productId: string;
+        name: string;
+        barcode: string | null;
+        sku: string | null;
+        baseUnit: string;
+        totalBaseQty: number;
+        breakdownMap: Map<string, BreakdownEntry>;
+        orders: Array<{
+          orderId: string;
+          orderNumber: string;
+          customerId: string;
+          customerName: string;
+          routeId: string | null;
+          routeName: string | null;
+          deliveryDate: string;
+          status: string;
+          qty: number;
+          unitName: string;
+          unitsPerPresentation: number;
+          baseQty: number;
+        }>;
+      }
+    >();
+
+    for (const order of orders) {
+      customerIds.add(order.customerId);
+      totalAmount = round2(totalAmount + Number(order.total || 0));
+
+      for (const item of order.items) {
+        const preparedQty = round3(Number(item.preparedQty || 0));
+        if (preparedQty <= 0) continue;
+
+        const factor = round3(Number(item.unitsPerPresentation || 1));
+        const baseQty = round3(preparedQty * factor);
+        const baseUnit =
+          item.product?.baseUnitName?.trim() || item.product?.unit || 'UND';
+
+        let entry = prodAgg.get(item.productId);
+        if (!entry) {
+          entry = {
+            productId: item.productId,
+            name: item.product?.name || item.productNameSnapshot,
+            barcode: item.product?.barcode ?? null,
+            sku: item.product?.sku ?? null,
+            baseUnit,
+            totalBaseQty: 0,
+            breakdownMap: new Map(),
+            orders: [],
+          };
+          prodAgg.set(item.productId, entry);
+        }
+
+        entry.totalBaseQty = round3(entry.totalBaseQty + baseQty);
+
+        const isBase = !item.presentationId && factor === 1;
+        const bKey = isBase
+          ? 'BASE'
+          : `${item.presentationId || item.unitNameSnapshot}::${factor}`;
+        const existingBreakdown = entry.breakdownMap.get(bKey);
+        if (existingBreakdown) {
+          existingBreakdown.qty = round3(existingBreakdown.qty + preparedQty);
+        } else {
+          entry.breakdownMap.set(bKey, {
+            presentationId: item.presentationId ?? null,
+            unitName: isBase ? baseUnit : item.unitNameSnapshot,
+            unitsPerPresentation: factor,
+            qty: preparedQty,
+          });
+        }
+
+        entry.orders.push({
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          customerId: order.customerId,
+          customerName: order.customer?.name || 'Cliente',
+          routeId: order.routeId ?? null,
+          routeName: order.route?.name ?? null,
+          deliveryDate: order.deliveryDate,
+          status: order.status,
+          qty: preparedQty,
+          unitName: item.unitNameSnapshot,
+          unitsPerPresentation: factor,
+          baseQty,
+        });
+      }
+    }
+
+    const products = Array.from(prodAgg.values())
+      .sort((a, b) => a.name.localeCompare(b.name, 'es'))
+      .map((entry) => {
+        const breakdown = Array.from(entry.breakdownMap.values()).sort(
+          (a, b) => b.unitsPerPresentation - a.unitsPerPresentation,
+        );
+        const breakdownLabel = breakdown
+          .map((b) =>
+            b.unitsPerPresentation > 1
+              ? `${b.qty} ${b.unitName} de ${b.unitsPerPresentation}`
+              : `${b.qty} ${b.unitName}`,
+          )
+          .join(' + ');
+
+        return {
+          productId: entry.productId,
+          name: entry.name,
+          barcode: entry.barcode,
+          sku: entry.sku,
+          baseUnit: entry.baseUnit,
+          totalBaseQty: entry.totalBaseQty,
+          breakdown,
+          breakdownLabel,
+          orders: entry.orders,
+        };
+      });
+
+    return {
+      filters: {
+        deliveryDate: query.deliveryDate?.trim() || null,
+        routeId: query.routeId?.trim() || null,
+        statuses: statusList,
+      },
+      summary: {
+        ordersCount: orders.length,
+        customersCount: customerIds.size,
+        productsCount: products.length,
+        totalAmount,
+      },
+      products,
+    };
+  }
+
+  async getPickSheet(businessId: string, orderId: string, user: JwtPayload) {
+    const order = await this.prisma.posPreorder.findFirst({
+      where: { id: orderId, businessId },
+      include: {
+        customer: true,
+        route: { select: { id: true, name: true } },
+        items: {
+          include: {
+            product: {
+              select: {
+                barcode: true,
+                sku: true,
+                unit: true,
+                baseUnitName: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!order) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'PREORDER_NOT_FOUND',
+        message: 'Pedido no encontrado.',
+      });
+    }
+
+    if (user.role === UserRole.CAJERO && order.status !== 'READY') {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'PREORDER_NOT_FOUND',
+        message: 'Pedido no encontrado.',
+      });
+    }
+
+    const hasCartera = await this.businessProductsService.isActive(
+      businessId,
+      BusinessProductType.CARTERA_COBRO,
+    );
+
+    let customerCredit: {
+      balance: number;
+      creditLimit: number | null;
+      available: number | null;
+      overdueCount: number;
+      overdueAmount: number;
+    } | null = null;
+
+    if (hasCartera && order.customer) {
+      const { map } = await this.customersService.buildCreditSummaryMap(businessId, [
+        order.customer,
+      ]);
+      customerCredit = map.get(order.customer.id) || {
+        balance: 0,
+        creditLimit: order.customer.creditLimit ?? null,
+        available: order.customer.creditLimit ?? null,
+        overdueCount: 0,
+        overdueAmount: 0,
+      };
+    }
+
+    return {
+      id: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status,
+      deliveryDate: order.deliveryDate,
+      paymentCondition: order.paymentCondition,
+      creditTermDays: order.creditTermDays ?? null,
+      notes: order.notes ?? null,
+      subtotal: Number(new Prisma.Decimal(order.subtotal.toString()).toDecimalPlaces(2)),
+      total: Number(new Prisma.Decimal(order.total.toString()).toDecimalPlaces(2)),
+      deliveredTotal:
+        order.deliveredTotal != null
+          ? Number(new Prisma.Decimal(order.deliveredTotal.toString()).toDecimalPlaces(2))
+          : null,
+      createdAt: order.createdAt,
+      customer: {
+        id: order.customer.id,
+        name: order.customer.name,
+        contactName: order.customer.contactName ?? null,
+        ruc: order.customer.ruc ?? null,
+        address: order.customer.lastAddressText ?? null,
+        reference: order.customer.deliveryReference ?? null,
+        phone: order.customer.phone ?? null,
+        whatsapp: order.customer.whatsapp ?? null,
+        latitude: order.customer.lastLatitude ?? null,
+        longitude: order.customer.lastLongitude ?? null,
+      },
+      seller: {
+        id: order.sellerId,
+        name: order.sellerNameSnapshot,
+      },
+      route: order.route ? { id: order.route.id, name: order.route.name } : null,
+      items: order.items.map((it) => ({
+        id: it.id,
+        productId: it.productId,
+        presentationId: it.presentationId ?? null,
+        productName: it.productNameSnapshot,
+        barcode: it.product?.barcode ?? null,
+        sku: it.product?.sku ?? null,
+        unitName: it.unitNameSnapshot,
+        unitsPerPresentation: Number(it.unitsPerPresentation),
+        orderedQty: Number(it.orderedQty),
+        preparedQty: Number(it.preparedQty),
+        deliveredQty: it.deliveredQty != null ? Number(it.deliveredQty) : null,
+        unitPrice: Number(new Prisma.Decimal(it.unitPrice.toString()).toDecimalPlaces(2)),
+        priceTierApplied: it.priceTierApplied,
+        lineTotal: Number(new Prisma.Decimal(it.lineTotal.toString()).toDecimalPlaces(2)),
+        shortageReason: it.shortageReason ?? null,
+      })),
+      previousBalance: customerCredit ? customerCredit.balance : null,
+      customerCredit,
+    };
+  }
+
+  // ─── 323a: Entrega y no entregado ───
+
+  private async buildIdempotentDeliveryResponse(
+    businessId: string,
+    order: any,
+    userRole: string,
+  ) {
+    const sale = order.saleId
+      ? await this.salesService.findOne(order.saleId, businessId, userRole)
+      : null;
+    return {
+      order: this.formatOrder(order, { idempotentReplay: true }),
+      sale,
+      idempotentReplay: true,
+    };
+  }
+
+  async deliverOrder(
+    businessId: string,
+    orderId: string,
+    dto: DeliverPreorderDto,
+    user: JwtPayload,
+  ) {
+    const cleanReqId = dto?.clientRequestId?.trim() || null;
+
+    // 1. Idempotencia previa fuera de transacción
+    if (cleanReqId) {
+      const existingByReq = await this.prisma.posPreorder.findUnique({
+        where: {
+          businessId_deliveryClientRequestId: {
+            businessId,
+            deliveryClientRequestId: cleanReqId,
+          },
+        },
+        include: {
+          items: true,
+          events: { orderBy: { createdAt: 'asc' } },
+          customer: true,
+          route: { select: { id: true, name: true } },
+        },
+      });
+      if (existingByReq) {
+        if (existingByReq.id !== orderId) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'DUPLICATE_DELIVERY_REQUEST',
+            message: 'Este identificador de entrega ya fue usado en otro pedido.',
+          });
+        }
+        return this.buildIdempotentDeliveryResponse(businessId, existingByReq, user.role);
+      }
+    }
+
+    const settings = await this.prisma.posPreventaSettings.upsert({
+      where: { businessId },
+      create: { businessId },
+      update: {},
+    });
+
+    const actorUser = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { id: true, name: true },
+    });
+    const actorName = actorUser?.name || user.name || 'Usuario';
+
+    try {
+      const txResult = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`
+          SELECT id FROM "pos_preorders"
+          WHERE id = ${orderId} AND "businessId" = ${businessId}
+          FOR UPDATE
+        `;
+
+        const order = await tx.posPreorder.findFirst({
+          where: { id: orderId, businessId },
+          include: {
+            items: {
+              include: {
+                product: { select: { id: true, barcode: true, trackStock: true } },
+              },
+            },
+            events: { orderBy: { createdAt: 'asc' } },
+            customer: true,
+            route: { select: { id: true, name: true } },
+          },
+        });
+
+        if (!order) {
+          throw new NotFoundException({
+            statusCode: 404,
+            error: 'Not Found',
+            code: 'PREORDER_NOT_FOUND',
+            message: 'Pedido no encontrado.',
+          });
+        }
+
+        // Re-chequear idempotencia dentro del lock
+        if (cleanReqId && order.deliveryClientRequestId === cleanReqId) {
+          return { replay: true as const, order };
+        }
+
+        if (order.status !== 'READY') {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'INVALID_PREORDER_STATUS',
+            message: 'Solo podés registrar la entrega de pedidos que estén listos.',
+          });
+        }
+
+        // Resolver cantidades entregadas por línea
+        const deliveredByItemId = new Map<string, number>();
+        if (dto?.items !== undefined) {
+          const itemById = new Map(order.items.map((it) => [it.id, it]));
+          const seen = new Set<string>();
+          for (const inp of dto.items) {
+            const cleanItemId = inp.itemId.trim();
+            if (seen.has(cleanItemId)) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'DUPLICATE_PREORDER_ITEM',
+                message: 'Enviaste una línea repetida en la entrega.',
+              });
+            }
+            seen.add(cleanItemId);
+
+            const item = itemById.get(cleanItemId);
+            if (!item) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'INVALID_PREORDER_ITEM',
+                message: 'Una de las líneas indicadas no pertenece a este pedido.',
+              });
+            }
+            const preparedQty = round3(Number(item.preparedQty));
+            const deliveredQty = round3(Number(inp.deliveredQty));
+            if (!Number.isFinite(deliveredQty) || deliveredQty < 0) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'INVALID_QUANTITY',
+                message: `La cantidad entregada de "${item.productNameSnapshot}" no puede ser negativa.`,
+              });
+            }
+            if (deliveredQty > preparedQty) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'DELIVERED_EXCEEDS_PREPARED',
+                message: `No podés entregar más de lo preparado (${preparedQty} ${item.unitNameSnapshot} de "${item.productNameSnapshot}").`,
+              });
+            }
+            deliveredByItemId.set(cleanItemId, deliveredQty);
+          }
+          for (const it of order.items) {
+            if (!deliveredByItemId.has(it.id)) {
+              deliveredByItemId.set(it.id, 0);
+            }
+          }
+        } else {
+          for (const it of order.items) {
+            deliveredByItemId.set(it.id, round3(Number(it.preparedQty)));
+          }
+        }
+
+        const deliveredLines = order.items
+          .map((item) => ({
+            item,
+            deliveredQty: deliveredByItemId.get(item.id) ?? 0,
+          }))
+          .filter((l) => l.deliveredQty > 0);
+
+        if (deliveredLines.length === 0) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'NOTHING_DELIVERED',
+            message: 'No se entregó nada. Marcá el pedido como no entregado.',
+          });
+        }
+
+        const paymentCondition = (
+          dto?.paymentCondition ||
+          order.paymentCondition ||
+          'CONTADO'
+        ).toUpperCase() as 'CONTADO' | 'CREDITO';
+
+        // Verificar turno abierto del usuario que registra la entrega
+        let openShift: { id: string } | null = null;
+        if (dto?.cashRegisterId) {
+          openShift = await tx.cashRegister.findFirst({
+            where: {
+              id: dto.cashRegisterId.trim(),
+              businessId,
+              cashierId: user.sub,
+              status: 'OPEN',
+            },
+            select: { id: true },
+          });
+        } else {
+          openShift = await tx.cashRegister.findFirst({
+            where: {
+              businessId,
+              cashierId: user.sub,
+              status: 'OPEN',
+            },
+            select: { id: true },
+            orderBy: { openedAt: 'desc' },
+          });
+        }
+
+        if (paymentCondition === 'CONTADO') {
+          if (!openShift) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'NO_OPEN_SHIFT',
+              message: 'Abrí caja para registrar entregas de contado.',
+            });
+          }
+          if (
+            dto?.paymentMethod === PosPaymentMethod.CREDITO ||
+            dto?.payments?.some((p) => p.method === PosPaymentMethod.CREDITO)
+          ) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'INVALID_PAYMENT_METHOD',
+              message: 'Para entregar de contado no podés usar método de pago crédito.',
+            });
+          }
+        } else {
+          const hasCartera = await this.businessProductsService.isActive(
+            businessId,
+            BusinessProductType.CARTERA_COBRO,
+            new Date(),
+            tx,
+          );
+          if (
+            !hasCartera ||
+            (order.customer.paymentCondition || 'CONTADO').toUpperCase() !== 'CREDITO'
+          ) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'CREDIT_NOT_ALLOWED',
+              message: 'Este cliente compra de contado.',
+            });
+          }
+          if (!openShift && !settings.allowCreditDeliveryWithoutShift) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'NO_OPEN_SHIFT',
+              message: 'Abrí caja para registrar entregas a crédito.',
+            });
+          }
+        }
+
+        // Liberar TODA la reserva de este pedido antes de invocar SalesService.create()
+        // para que SalesService vea las unidades reservadas como disponibles y solo descuente lo entregado.
+        const releaseByProd = new Map<string, number>();
+        for (const it of order.items) {
+          const qty = round3(Number(it.reservedBaseQty || 0));
+          if (qty > 0) {
+            releaseByProd.set(it.productId, round3((releaseByProd.get(it.productId) || 0) + qty));
+          }
+        }
+        const sortedProdIds = Array.from(releaseByProd.keys()).sort();
+        if (sortedProdIds.length > 0) {
+          await tx.$queryRaw`
+            SELECT id FROM "pos_products"
+            WHERE "businessId" = ${businessId}
+              AND id = ANY(${sortedProdIds}::text[])
+            ORDER BY id ASC
+            FOR UPDATE
+          `;
+          for (const pid of sortedProdIds) {
+            const dec = releaseByProd.get(pid) || 0;
+            if (dec > 0) {
+              await tx.$executeRaw`
+                UPDATE "pos_products"
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+                WHERE id = ${pid} AND "businessId" = ${businessId}
+              `;
+            }
+          }
+        }
+
+        await tx.posPreorderItem.updateMany({
+          where: { preorderId: order.id },
+          data: { reservedBaseQty: new Prisma.Decimal(0) },
+        });
+
+        // Armar CreateSaleDto reutilizando el patrón de PresaleTicketsService.charge()
+        const deliveredSubtotal = round2(
+          deliveredLines.reduce(
+            (acc, l) => acc + round2(l.deliveredQty * Number(l.item.unitPrice)),
+            0,
+          ),
+        );
+
+        const saleDto: any = {
+          cashRegisterId: openShift ? openShift.id : undefined,
+          channel: 'MOSTRADOR',
+          customerId: order.customerId,
+          customerName: order.customer.name,
+          customerPhone: order.customer.phone || undefined,
+          customerRuc: order.customer.ruc || undefined,
+          sellerId: order.sellerId,
+          sellerName: order.sellerNameSnapshot,
+          applyPromotions: false,
+          notes: dto?.notes?.trim()
+            ? `${dto.notes.trim()} [Preventa ${order.orderNumber}]`
+            : `[Preventa ${order.orderNumber}]`,
+          approvalToken: dto?.approvalToken,
+          items: deliveredLines.map((l) => ({
+            productId: l.item.productId,
+            presentationId: l.item.presentationId || undefined,
+            productName: l.item.productNameSnapshot,
+            barcode: l.item.product?.barcode || undefined,
+            unitPrice: round2(Number(l.item.unitPrice)),
+            quantity: l.deliveredQty,
+            priceTier: l.item.priceTierApplied,
+          })),
+        };
+
+        if (paymentCondition === 'CREDITO') {
+          const termDays = Math.max(
+            1,
+            Number(order.creditTermDays ?? order.customer.creditTermDays ?? 30),
+          );
+          const dueDate = new Date(Date.now() + termDays * 24 * 60 * 60 * 1000);
+          saleDto.paymentMethod = PosPaymentMethod.CREDITO;
+          saleDto.creditDueDate = dueDate.toISOString();
+        } else if (dto?.payments && dto.payments.length > 0) {
+          saleDto.payments = dto.payments;
+        } else if (dto?.currency && dto.currency.trim().toUpperCase() !== 'NIO') {
+          saleDto.payments = [
+            {
+              method: dto.paymentMethod || PosPaymentMethod.EFECTIVO,
+              amount: deliveredSubtotal,
+              amountTendered: dto.amountPaid != null ? dto.amountPaid : deliveredSubtotal,
+              currency: dto.currency.trim().toUpperCase(),
+              exchangeRate: dto.exchangeRate,
+              bankId: dto.bankId,
+              bankName: dto.bankName,
+              reference: dto.reference,
+            },
+          ];
+        } else {
+          saleDto.paymentMethod = dto?.paymentMethod || PosPaymentMethod.EFECTIVO;
+          saleDto.amountPaid = dto?.amountPaid;
+          saleDto.bankId = dto?.bankId;
+          saleDto.bankName = dto?.bankName;
+          saleDto.reference = dto?.reference;
+        }
+
+        let sale: any;
+        try {
+          sale = await this.salesService.create(
+            saleDto,
+            businessId,
+            user.sub,
+            user.role,
+            undefined,
+            tx,
+            {
+              allowFixedPrices: true,
+              skipOpenShiftCheck:
+                paymentCondition === 'CREDITO' &&
+                Boolean(settings.allowCreditDeliveryWithoutShift),
+            },
+          );
+        } catch (saleErr: any) {
+          const resp = saleErr?.getResponse?.();
+          if (resp?.code === 'CREDIT_LIMIT_EXCEEDED') {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'CREDIT_LIMIT_EXCEEDED',
+              message:
+                'Este pedido supera el límite de crédito del cliente. Podés cobrarlo de contado o marcarlo como no entregado.',
+              details: resp?.message?.details ?? {
+                limit: resp?.limit,
+                balance: resp?.balance,
+                requested: resp?.requested,
+              },
+            });
+          }
+          throw saleErr;
+        }
+
+        // Guardar deliveredQty por línea
+        for (const it of order.items) {
+          const delQty = deliveredByItemId.get(it.id) ?? 0;
+          await tx.posPreorderItem.update({
+            where: { id: it.id },
+            data: {
+              deliveredQty: new Prisma.Decimal(delQty.toFixed(3)),
+            },
+          });
+        }
+
+        const isComplete = order.items.every(
+          (it) => round3(deliveredByItemId.get(it.id) ?? 0) >= round3(Number(it.preparedQty)),
+        );
+        const nextStatus = isComplete ? 'DELIVERED' : 'PARTIALLY_DELIVERED';
+        const deliveredTotal = round2(Number(sale.total));
+
+        const updatedOrder = await tx.posPreorder.update({
+          where: { id: order.id },
+          data: {
+            status: nextStatus,
+            paymentCondition,
+            deliveredTotal: new Prisma.Decimal(deliveredTotal.toFixed(2)),
+            saleId: sale.id,
+            deliveryClientRequestId: cleanReqId,
+            events: {
+              create: {
+                fromStatus: 'READY',
+                toStatus: nextStatus,
+                actorId: user.sub,
+                actorName,
+                actorRole: user.role,
+                note: isComplete
+                  ? `Pedido entregado por ${actorName} · Comprobante ${sale.invoiceNumber}`
+                  : `Entrega parcial registrada por ${actorName} · Comprobante ${sale.invoiceNumber}`,
+                metadata: {
+                  saleId: sale.id,
+                  invoiceNumber: sale.invoiceNumber,
+                  deliveredTotal,
+                  paymentCondition,
+                },
+              },
+            },
+          },
+          include: {
+            items: true,
+            events: { orderBy: { createdAt: 'asc' } },
+            customer: true,
+            route: { select: { id: true, name: true } },
+          },
+        });
+
+        return { replay: false as const, order: updatedOrder, sale };
+      });
+
+      if (txResult.replay) {
+        return this.buildIdempotentDeliveryResponse(businessId, txResult.order, user.role);
+      }
+
+      return {
+        order: this.formatOrder(txResult.order, { idempotentReplay: false }),
+        sale: txResult.sale,
+        idempotentReplay: false,
+      };
+    } catch (err: any) {
+      if (err?.code === 'P2002' && cleanReqId) {
+        const existingByReq = await this.prisma.posPreorder.findUnique({
+          where: {
+            businessId_deliveryClientRequestId: {
+              businessId,
+              deliveryClientRequestId: cleanReqId,
+            },
+          },
+          include: {
+            items: true,
+            events: { orderBy: { createdAt: 'asc' } },
+            customer: true,
+            route: { select: { id: true, name: true } },
+          },
+        });
+        if (existingByReq && existingByReq.id === orderId) {
+          return this.buildIdempotentDeliveryResponse(businessId, existingByReq, user.role);
+        }
+      }
+      throw err;
+    }
+  }
+
+  async markNotDelivered(
+    businessId: string,
+    orderId: string,
+    dto: NotDeliveredPreorderDto,
+    user: JwtPayload,
+  ) {
+    const cleanNotes = dto.notes?.trim() || null;
+    if (dto.reason === 'OTHER' && !cleanNotes) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'NOTES_REQUIRED',
+        message: 'Debés explicar el motivo cuando seleccionás "Otro".',
+      });
+    }
+
+    const reasonLabels: Record<string, string> = {
+      CLOSED: 'Local cerrado',
+      REJECTED: 'Cliente rechazó el pedido',
+      NO_MONEY: 'Cliente sin dinero',
+      OTHER: 'Otro',
+    };
+
+    const actorUser = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { id: true, name: true },
+    });
+    const actorName = actorUser?.name || user.name || 'Usuario';
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT id FROM "pos_preorders"
+        WHERE id = ${orderId} AND "businessId" = ${businessId}
+        FOR UPDATE
+      `;
+
+      const order = await tx.posPreorder.findFirst({
+        where: { id: orderId, businessId },
+        include: { items: true },
+      });
+
+      if (!order) {
+        throw new NotFoundException({
+          statusCode: 404,
+          error: 'Not Found',
+          code: 'PREORDER_NOT_FOUND',
+          message: 'Pedido no encontrado.',
+        });
+      }
+
+      if (order.status !== 'PREPARING' && order.status !== 'READY') {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'INVALID_PREORDER_STATUS',
+          message: 'Solo podés marcar como no entregado un pedido en preparación o listo.',
+        });
+      }
+
+      const releaseByProd = new Map<string, number>();
+      for (const it of order.items) {
+        const qty = round3(Number(it.reservedBaseQty || 0));
+        if (qty > 0) {
+          releaseByProd.set(it.productId, round3((releaseByProd.get(it.productId) || 0) + qty));
+        }
+      }
+      const sortedProdIds = Array.from(releaseByProd.keys()).sort();
+      if (sortedProdIds.length > 0) {
+        await tx.$queryRaw`
+          SELECT id FROM "pos_products"
+          WHERE "businessId" = ${businessId}
+            AND id = ANY(${sortedProdIds}::text[])
+          ORDER BY id ASC
+          FOR UPDATE
+        `;
+        for (const pid of sortedProdIds) {
+          const dec = releaseByProd.get(pid) || 0;
+          if (dec > 0) {
+            await tx.$executeRaw`
+              UPDATE "pos_products"
+              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+              WHERE id = ${pid} AND "businessId" = ${businessId}
+            `;
+          }
+        }
+      }
+
+      await tx.posPreorderItem.updateMany({
+        where: { preorderId: order.id },
+        data: { reservedBaseQty: new Prisma.Decimal(0) },
+      });
+
+      const storedReason = cleanNotes ? `${dto.reason}: ${cleanNotes}` : dto.reason;
+      const eventNote = cleanNotes
+        ? `No entregado · ${reasonLabels[dto.reason] || dto.reason}: ${cleanNotes}`
+        : `No entregado · ${reasonLabels[dto.reason] || dto.reason}`;
+
+      return tx.posPreorder.update({
+        where: { id: order.id },
+        data: {
+          status: 'NOT_DELIVERED',
+          notDeliveredReason: storedReason,
+          events: {
+            create: {
+              fromStatus: order.status,
+              toStatus: 'NOT_DELIVERED',
+              actorId: user.sub,
+              actorName,
+              actorRole: user.role,
+              note: eventNote,
+              metadata: {
+                reason: dto.reason,
+                notes: cleanNotes,
+              },
+            },
+          },
+        },
+        include: {
+          items: true,
+          events: { orderBy: { createdAt: 'asc' } },
+          customer: true,
+          route: { select: { id: true, name: true } },
+        },
+      });
+    });
+
+    return this.formatOrder(updated);
+  }
+
   async listOrders(
     businessId: string,
     user: JwtPayload,
@@ -1201,6 +2605,7 @@ export class PreventaOrdersService {
       deliveryDate?: string;
       customerId?: string;
       sellerId?: string;
+      overdue?: string;
       from?: string;
       to?: string;
       page?: number;
@@ -1219,12 +2624,36 @@ export class PreventaOrdersService {
       where.sellerId = query.sellerId.trim();
     }
 
-    if (query.status) {
-      where.status = query.status.trim().toUpperCase();
+    const isOverdue = query.overdue === 'true' || query.overdue === '1';
+    const activeStatuses = ['RAISED', 'PREPARING', 'READY'];
+
+    if (user.role === UserRole.CAJERO) {
+      // CAJERO solo ve pedidos READY para entregar
+      where.status = 'READY';
+    } else if (query.status) {
+      const parts = query.status
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const filtered = isOverdue ? parts.filter((s) => activeStatuses.includes(s)) : parts;
+      if (filtered.length === 1) {
+        where.status = filtered[0];
+      } else if (filtered.length > 1) {
+        where.status = { in: filtered };
+      } else if (isOverdue) {
+        where.status = { in: [] };
+      }
+    } else if (isOverdue) {
+      where.status = { in: activeStatuses };
     }
-    if (query.deliveryDate) {
+
+    if (isOverdue) {
+      const todayYmd = getManaguaTodayYmd();
+      where.deliveryDate = { lt: todayYmd };
+    } else if (query.deliveryDate) {
       where.deliveryDate = query.deliveryDate.trim();
     }
+
     if (query.customerId) {
       where.customerId = query.customerId.trim();
     }
@@ -1280,6 +2709,15 @@ export class PreventaOrdersService {
     }
 
     if (user.role === UserRole.PREVENTISTA && order.sellerId !== user.sub) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'PREORDER_NOT_FOUND',
+        message: 'Pedido no encontrado.',
+      });
+    }
+
+    if (user.role === UserRole.CAJERO && order.status !== 'READY') {
       throw new NotFoundException({
         statusCode: 404,
         error: 'Not Found',

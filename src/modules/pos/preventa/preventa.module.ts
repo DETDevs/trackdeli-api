@@ -4,6 +4,7 @@ import { BusinessProductsModule } from '../../business-products/business-product
 import { AuditModule } from '../audit/audit.module';
 import { PushModule } from '../push/push.module';
 import { ReceiptLinksModule } from '../receipt-links/receipt-links.module';
+import { SalesModule } from '../sales/sales.module';
 import { PreventaController } from './preventa.controller';
 import { PreventaService } from './preventa.service';
 import { PreventaCustomersService } from './preventa-customers.service';
@@ -13,7 +14,14 @@ import { PreventaOrdersService } from './preventa-orders.service';
 import { PreventaGuard } from './preventa.guard';
 
 @Module({
-  imports: [PrismaModule, BusinessProductsModule, AuditModule, PushModule, ReceiptLinksModule],
+  imports: [
+    PrismaModule,
+    BusinessProductsModule,
+    AuditModule,
+    PushModule,
+    ReceiptLinksModule,
+    SalesModule,
+  ],
   controllers: [PreventaController],
   providers: [
     PreventaService,

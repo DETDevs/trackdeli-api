@@ -857,6 +857,10 @@ export class SalesService {
     userRole?: string,
     clientInfo?: { channel?: string; deviceId?: string; platform?: string },
     externalTx?: Prisma.TransactionClient,
+    internalOptions?: {
+      allowFixedPrices?: boolean;
+      skipOpenShiftCheck?: boolean;
+    },
   ) {
     const stockChanges = new Map<string, { before: number; after: number; minStock: number }>();
     const trackStockChange = (productId: string, before: number, after: number, minStock: number) => {
@@ -870,7 +874,9 @@ export class SalesService {
 
     const runInTx = async (tx: Prisma.TransactionClient) => {
       const policies = await this.policiesService.get(businessId, tx);
-      const requireOpenShift = policies.requireOpenShiftToSell !== false;
+      const requireOpenShift = internalOptions?.skipOpenShiftCheck
+        ? false
+        : policies.requireOpenShiftToSell !== false;
       let cashRegisterId: string | null = null;
       let soldWithoutOpenShift = false;
       const cleanDeviceId = clientInfo?.deviceId?.trim() || null;
@@ -1342,7 +1348,7 @@ export class SalesService {
         isQuoteExpired,
         lockedQuote,
         quotedItems,
-        validatePriceMismatch: true,
+        validatePriceMismatch: internalOptions?.allowFixedPrices ? false : true,
         validateManualDiscountBlocked: true,
         includeRecipeComponents: true,
       });
@@ -2396,12 +2402,13 @@ export class SalesService {
             role: {
               in: [
                 UserRole.VENDEDOR,
+                UserRole.PREVENTISTA,
                 UserRole.CAJERO,
                 UserRole.ENCARGADO,
                 UserRole.SUPERADMIN,
               ],
             },
-            isActive: true,
+            ...(internalOptions?.allowFixedPrices ? {} : { isActive: true }),
           },
           select: { id: true, name: true },
         });

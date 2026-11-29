@@ -214,6 +214,7 @@ export class PosNotificationsCenterService {
       quotesItems,
       preventaPendingCustomersItems,
       preventaPendingOrdersItems,
+      preventaOverdueOrdersItems,
     ] = await Promise.all([
       // A. Membresía y acuerdo comercial (solo ENCARGADO / SUPERADMIN)
       isManager
@@ -280,6 +281,15 @@ export class PosNotificationsCenterService {
             [],
           )
         : Promise.resolve([] as SystemNotificationItem[]),
+
+      // F5. Pedidos de preventa atrasados reteniendo existencias (solo ENCARGADO / SUPERADMIN + PREVENTA)
+      isManager && hasPreventa
+        ? this.safeRun(
+            'preventaOverdueOrders',
+            () => this.detectPreventaOverdueOrders(businessId, todayYmd),
+            [],
+          )
+        : Promise.resolve([] as SystemNotificationItem[]),
     ]);
 
     const items: SystemNotificationItem[] = [
@@ -291,6 +301,7 @@ export class PosNotificationsCenterService {
       ...quotesItems,
       ...preventaPendingCustomersItems,
       ...preventaPendingOrdersItems,
+      ...preventaOverdueOrdersItems,
     ];
 
     const severityRank: Record<SystemNotificationSeverity, number> = {
@@ -1214,6 +1225,52 @@ export class PosNotificationsCenterService {
           route: '/preventa/orders',
           state: { status: 'RAISED' },
           actionLabel: 'Ver pedidos por preparar',
+        },
+      },
+    ];
+  }
+
+  private async detectPreventaOverdueOrders(
+    businessId: string,
+    todayYmd: string,
+  ): Promise<SystemNotificationItem[]> {
+    const orders = await this.prisma.posPreorder.findMany({
+      where: {
+        businessId,
+        status: { in: ['RAISED', 'PREPARING', 'READY'] },
+        deliveryDate: { lt: todayYmd },
+      },
+      select: {
+        id: true,
+        orderNumber: true,
+        deliveryDate: true,
+        total: true,
+        customer: { select: { name: true } },
+      },
+      orderBy: [{ deliveryDate: 'asc' }, { createdAt: 'asc' }],
+    });
+
+    if (orders.length === 0) return [];
+
+    const totalAmount = orders.reduce((acc, o) => acc + Number(o.total || 0), 0);
+    return [
+      {
+        id: 'PREVENTA_OVERDUE_ORDERS',
+        fingerprint: `PREVENTA_OVERDUE_ORDERS:${orders.length}:${orders[0].id}`,
+        category: 'OPERATIONS',
+        severity: 'WARNING',
+        title: `${orders.length} ${orders.length === 1 ? 'pedido atrasado reteniendo existencias' : 'pedidos atrasados reteniendo existencias'}`,
+        body: 'Su fecha de entrega ya pasó y siguen reservando inventario. Entregalos, reprogramalos o cancelalos para liberar existencias.',
+        count: orders.length,
+        amount: Math.round(totalAmount * 100) / 100,
+        currency: 'NIO',
+        highlights: orders
+          .slice(0, 3)
+          .map((o) => `${o.orderNumber} · ${o.customer?.name || 'Cliente'} (${this.fmtCalendarYmd(o.deliveryDate)})`),
+        redirect: {
+          route: '/preventa/orders',
+          state: { overdue: true },
+          actionLabel: 'Ver pedidos atrasados',
         },
       },
     ];
