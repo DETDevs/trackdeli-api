@@ -8,11 +8,12 @@ import { AuditModule } from '../audit/audit.module';
 import { ExchangeRateModule } from '../exchange-rate/exchange-rate.module';
 import { ApprovalsModule } from '../approvals/approvals.module';
 import { BatchesModule } from '../batches/batches.module';
+import { BusinessProductsModule } from '../../business-products/business-products.module';
 
 import { ReturnsController } from './returns.controller';
 
 @Module({
-  imports: [PrismaModule, PoliciesModule, PosPermissionsModule, AuditModule, ExchangeRateModule, ApprovalsModule, BatchesModule],
+  imports: [PrismaModule, PoliciesModule, PosPermissionsModule, AuditModule, ExchangeRateModule, ApprovalsModule, BatchesModule, BusinessProductsModule],
   controllers: [SalesController, ReturnsController],
   providers: [SalesService],
   exports: [SalesService],

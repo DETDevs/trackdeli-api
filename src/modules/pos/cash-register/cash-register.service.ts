@@ -1440,6 +1440,12 @@ export class CashRegisterService {
           WHERE ti."productId" = p.id
             AND t.status = 'PENDING'
             AND ti."removedAt" IS NULL
+        ), 0) + COALESCE((
+          SELECT SUM(pi."reservedBaseQty")
+          FROM pos_preorder_items pi
+          JOIN pos_preorders po ON po.id = pi."preorderId"
+          WHERE pi."productId" = p.id
+            AND po.status IN ('RAISED', 'PREPARING', 'READY')
         ), 0)
         WHERE p."businessId" = ${businessId};
       `;

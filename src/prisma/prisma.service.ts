@@ -2332,6 +2332,7 @@ WHERE a."customerId" = c."id"
       await this.ensureTipsControlSchema();
       await this.ensurePreventaBaseSchema();
       await this.ensurePreventaRoutesAndVisitsSchema();
+      await this.ensurePreordersSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
       await this.ensureQuotesSchema();
       await this.ensureQuoteReceiptLinksSchema();
@@ -3722,17 +3723,38 @@ WHERE a."customerId" = c."id"
             `CREATE UNIQUE INDEX IF NOT EXISTS "pos_sales_presaleTicketId_key" ON "pos_sales"("presaleTicketId")`,
           );
 
-          // 11. Recalcular reservedStock = suma de líneas activas al arrancar
+          // 11. Recalcular reservedStock = suma de líneas activas de tickets de dos pasos + pedidos de preventa (322a)
           await tx.$executeRawUnsafe(`
-            UPDATE pos_products p
-            SET "reservedStock" = COALESCE((
-              SELECT SUM(ti."reservedQty")
-              FROM pos_presale_ticket_items ti
-              JOIN pos_presale_tickets t ON t.id = ti."ticketId"
-              WHERE ti."productId" = p.id
-                AND t.status = 'PENDING'
-                AND ti."removedAt" IS NULL
-            ), 0);
+            DO $$
+            BEGIN
+              IF to_regclass('public.pos_preorder_items') IS NOT NULL AND to_regclass('public.pos_preorders') IS NOT NULL THEN
+                UPDATE pos_products p
+                SET "reservedStock" = COALESCE((
+                  SELECT SUM(ti."reservedQty")
+                  FROM pos_presale_ticket_items ti
+                  JOIN pos_presale_tickets t ON t.id = ti."ticketId"
+                  WHERE ti."productId" = p.id
+                    AND t.status = 'PENDING'
+                    AND ti."removedAt" IS NULL
+                ), 0) + COALESCE((
+                  SELECT SUM(pi."reservedBaseQty")
+                  FROM pos_preorder_items pi
+                  JOIN pos_preorders po ON po.id = pi."preorderId"
+                  WHERE pi."productId" = p.id
+                    AND po.status IN ('RAISED', 'PREPARING', 'READY')
+                ), 0);
+              ELSE
+                UPDATE pos_products p
+                SET "reservedStock" = COALESCE((
+                  SELECT SUM(ti."reservedQty")
+                  FROM pos_presale_ticket_items ti
+                  JOIN pos_presale_tickets t ON t.id = ti."ticketId"
+                  WHERE ti."productId" = p.id
+                    AND t.status = 'PENDING'
+                    AND ti."removedAt" IS NULL
+                ), 0);
+              END IF;
+            END $$;
           `);
 
           this.logger.log('[PrismaService] ✓ 213a - Esquema de Venta en dos pasos (tickets, items, reservas, eventos) sincronizado');
@@ -4858,6 +4880,234 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 321a - Advertencia sincronizando esquema de rutas/visitas de preventa: ${err.message}`);
+    }
+  }
+
+  /**
+   * 322a - Preventa parte 3: pos_preorder_counters, pos_preorders, pos_preorder_items, pos_preorder_events,
+   * preorderId en pos_route_visits y pos_receipt_links, y recálculo combinado de reservedStock.
+   * DDL idempotente con advisory lock 322001.
+   */
+  private async ensurePreordersSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(322001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_preorder_counters" (
+            "businessId" TEXT NOT NULL,
+            "lastNumber" INTEGER NOT NULL DEFAULT 0,
+            CONSTRAINT "pos_preorder_counters_pkey" PRIMARY KEY ("businessId")
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_counters_businessId_fkey') THEN
+              ALTER TABLE "pos_preorder_counters"
+                ADD CONSTRAINT "pos_preorder_counters_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_preorders" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "orderNumber" VARCHAR(30) NOT NULL,
+            "clientRequestId" VARCHAR(100),
+            "customerId" TEXT NOT NULL,
+            "routeId" TEXT,
+            "sellerId" TEXT NOT NULL,
+            "sellerNameSnapshot" VARCHAR(100) NOT NULL,
+            "status" VARCHAR(30) NOT NULL DEFAULT 'RAISED',
+            "paymentCondition" VARCHAR(20) NOT NULL DEFAULT 'CONTADO',
+            "creditTermDays" INTEGER,
+            "deliveryDate" VARCHAR(10) NOT NULL,
+            "notes" TEXT,
+            "subtotal" DECIMAL(12,2) NOT NULL DEFAULT 0,
+            "total" DECIMAL(12,2) NOT NULL DEFAULT 0,
+            "deliveredTotal" DECIMAL(12,2),
+            "saleId" TEXT,
+            "notDeliveredReason" VARCHAR(500),
+            "cancelReason" VARCHAR(500),
+            "creditWarningSnapshot" JSONB,
+            "latitude" DOUBLE PRECISION,
+            "longitude" DOUBLE PRECISION,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_preorders_pkey" PRIMARY KEY ("id")
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_preorders_businessId_orderNumber_key"
+            ON "pos_preorders"("businessId", "orderNumber");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_preorders_businessId_clientRequestId_key"
+            ON "pos_preorders"("businessId", "clientRequestId");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_preorders_businessId_deliveryDate_status_idx"
+            ON "pos_preorders"("businessId", "deliveryDate", "status");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_preorders_businessId_sellerId_createdAt_idx"
+            ON "pos_preorders"("businessId", "sellerId", "createdAt");
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorders_businessId_fkey') THEN
+              ALTER TABLE "pos_preorders"
+                ADD CONSTRAINT "pos_preorders_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorders_customerId_fkey') THEN
+              ALTER TABLE "pos_preorders"
+                ADD CONSTRAINT "pos_preorders_customerId_fkey"
+                FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorders_routeId_fkey') THEN
+              ALTER TABLE "pos_preorders"
+                ADD CONSTRAINT "pos_preorders_routeId_fkey"
+                FOREIGN KEY ("routeId") REFERENCES "pos_routes"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorders_sellerId_fkey') THEN
+              ALTER TABLE "pos_preorders"
+                ADD CONSTRAINT "pos_preorders_sellerId_fkey"
+                FOREIGN KEY ("sellerId") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_preorder_items" (
+            "id" TEXT NOT NULL,
+            "preorderId" TEXT NOT NULL,
+            "productId" TEXT NOT NULL,
+            "presentationId" TEXT,
+            "productNameSnapshot" VARCHAR(200) NOT NULL,
+            "unitNameSnapshot" VARCHAR(60) NOT NULL,
+            "unitsPerPresentation" DECIMAL(12,3) NOT NULL DEFAULT 1,
+            "orderedQty" DECIMAL(12,3) NOT NULL,
+            "preparedQty" DECIMAL(12,3) NOT NULL,
+            "deliveredQty" DECIMAL(12,3),
+            "bonusQty" DECIMAL(12,3) NOT NULL DEFAULT 0,
+            "reservedBaseQty" DECIMAL(12,3) NOT NULL DEFAULT 0,
+            "unitPrice" DECIMAL(12,2) NOT NULL,
+            "priceTierApplied" VARCHAR(20) NOT NULL DEFAULT 'RETAIL',
+            "discountAmount" DECIMAL(12,2) NOT NULL DEFAULT 0,
+            "lineTotal" DECIMAL(12,2) NOT NULL,
+            "shortageReason" VARCHAR(300),
+            "shortageByUserId" TEXT,
+            "shortageAt" TIMESTAMP(3),
+            CONSTRAINT "pos_preorder_items_pkey" PRIMARY KEY ("id")
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_preorder_items_preorderId_idx" ON "pos_preorder_items"("preorderId");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_preorder_items_productId_idx" ON "pos_preorder_items"("productId");
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_items_preorderId_fkey') THEN
+              ALTER TABLE "pos_preorder_items"
+                ADD CONSTRAINT "pos_preorder_items_preorderId_fkey"
+                FOREIGN KEY ("preorderId") REFERENCES "pos_preorders"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_items_productId_fkey') THEN
+              ALTER TABLE "pos_preorder_items"
+                ADD CONSTRAINT "pos_preorder_items_productId_fkey"
+                FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_items_presentationId_fkey') THEN
+              ALTER TABLE "pos_preorder_items"
+                ADD CONSTRAINT "pos_preorder_items_presentationId_fkey"
+                FOREIGN KEY ("presentationId") REFERENCES "pos_product_presentations"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_preorder_events" (
+            "id" TEXT NOT NULL,
+            "preorderId" TEXT NOT NULL,
+            "fromStatus" VARCHAR(30),
+            "toStatus" VARCHAR(30) NOT NULL,
+            "actorId" TEXT NOT NULL,
+            "actorName" VARCHAR(100) NOT NULL,
+            "actorRole" VARCHAR(30) NOT NULL,
+            "note" VARCHAR(500),
+            "metadata" JSONB,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_preorder_events_pkey" PRIMARY KEY ("id")
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_preorder_events_preorderId_createdAt_idx"
+            ON "pos_preorder_events"("preorderId", "createdAt");
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_events_preorderId_fkey') THEN
+              ALTER TABLE "pos_preorder_events"
+                ADD CONSTRAINT "pos_preorder_events_preorderId_fkey"
+                FOREIGN KEY ("preorderId") REFERENCES "pos_preorders"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_route_visits"
+            ADD COLUMN IF NOT EXISTS "preorderId" TEXT;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_receipt_links"
+            ADD COLUMN IF NOT EXISTS "preorderId" TEXT;
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_receipt_links_preorderId_key"
+            ON "pos_receipt_links"("preorderId");
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_receipt_links_preorderId_fkey') THEN
+              ALTER TABLE "pos_receipt_links"
+                ADD CONSTRAINT "pos_receipt_links_preorderId_fkey"
+                FOREIGN KEY ("preorderId") REFERENCES "pos_preorders"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        // Recálculo combinado al arrancar (PresaleTicket PENDING + PosPreorder RAISED/PREPARING/READY)
+        await this.$executeRawUnsafe(`
+          UPDATE pos_products p
+          SET "reservedStock" = COALESCE((
+            SELECT SUM(ti."reservedQty")
+            FROM pos_presale_ticket_items ti
+            JOIN pos_presale_tickets t ON t.id = ti."ticketId"
+            WHERE ti."productId" = p.id
+              AND t.status = 'PENDING'
+              AND ti."removedAt" IS NULL
+          ), 0) + COALESCE((
+            SELECT SUM(pi."reservedBaseQty")
+            FROM pos_preorder_items pi
+            JOIN pos_preorders po ON po.id = pi."preorderId"
+            WHERE pi."productId" = p.id
+              AND po.status IN ('RAISED', 'PREPARING', 'READY')
+          ), 0);
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(322001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 322a - Advertencia sincronizando esquema de pedidos de preventa: ${err.message}`);
     }
   }
 

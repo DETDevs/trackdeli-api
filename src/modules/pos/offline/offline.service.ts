@@ -21,6 +21,8 @@ import { resolveFieldIsFilterable } from "../product-fields/product-fields.servi
 import { resolveSaleUnitsForBusiness } from "../products/sale-units-by-industry.constants";
 
 import { BatchesService } from "../batches/batches.service";
+import { BusinessProductsService } from "../../business-products/business-products.service";
+import { BusinessProductType } from "@prisma/client";
 import { calculateSaleTotals, RawSaleItemCalculationInput } from "../sales/utils/sale-calculation.util";
 import { PosPaymentMethod, Prisma, ProductFieldDataType, UserRole } from "@prisma/client";
 
@@ -32,6 +34,7 @@ export class OfflineService {
     private readonly prisma: PrismaService,
     private readonly trackingGateway: TrackingGateway,
     private readonly batchesService: BatchesService,
+    private readonly businessProductsService: BusinessProductsService,
   ) { }
 
   async checkEligibility(
@@ -1509,6 +1512,11 @@ export class OfflineService {
       posVertical: business?.posVertical,
     });
 
+    const isPreventaActive = await this.businessProductsService
+      .isActive(businessId, BusinessProductType.PREVENTA)
+      .catch(() => false);
+    const exposeReservedStock = Boolean(business?.twoStepSaleEnabled || isPreventaActive);
+
     if (since && new Date(since).getTime() >= latestUpdate.getTime()) {
       return {
         notModified: true,
@@ -1595,7 +1603,7 @@ export class OfflineService {
                 active_batch_count: batchMap.get(p.id)?.activeBatchCount ?? 0,
               }
             : {}),
-          ...(business?.twoStepSaleEnabled
+          ...(exposeReservedStock
             ? {
                 reservedStock: Number(p.reservedStock || 0),
                 reserved_stock: Number(p.reservedStock || 0),

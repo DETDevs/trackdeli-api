@@ -213,6 +213,7 @@ export class PosNotificationsCenterService {
       cashShiftItems,
       quotesItems,
       preventaPendingCustomersItems,
+      preventaPendingOrdersItems,
     ] = await Promise.all([
       // A. Membresía y acuerdo comercial (solo ENCARGADO / SUPERADMIN)
       isManager
@@ -270,6 +271,15 @@ export class PosNotificationsCenterService {
             [],
           )
         : Promise.resolve([] as SystemNotificationItem[]),
+
+      // F4. Pedidos de preventa levantados por preparar (solo ENCARGADO / SUPERADMIN + PREVENTA)
+      isManager && hasPreventa
+        ? this.safeRun(
+            'preventaPendingOrders',
+            () => this.detectPreventaRaisedOrders(businessId),
+            [],
+          )
+        : Promise.resolve([] as SystemNotificationItem[]),
     ]);
 
     const items: SystemNotificationItem[] = [
@@ -280,6 +290,7 @@ export class PosNotificationsCenterService {
       ...cashShiftItems,
       ...quotesItems,
       ...preventaPendingCustomersItems,
+      ...preventaPendingOrdersItems,
     ];
 
     const severityRank: Record<SystemNotificationSeverity, number> = {
@@ -1160,6 +1171,49 @@ export class PosNotificationsCenterService {
           route: '/preventa/customers',
           state: { pendingReview: true },
           actionLabel: 'Revisar clientes nuevos',
+        },
+      },
+    ];
+  }
+
+  private async detectPreventaRaisedOrders(
+    businessId: string,
+  ): Promise<SystemNotificationItem[]> {
+    const orders = await this.prisma.posPreorder.findMany({
+      where: {
+        businessId,
+        status: 'RAISED',
+      },
+      select: {
+        id: true,
+        orderNumber: true,
+        total: true,
+        customer: { select: { name: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (orders.length === 0) return [];
+
+    const totalAmount = orders.reduce((acc, o) => acc + Number(o.total || 0), 0);
+    return [
+      {
+        id: 'PREVENTA_RAISED_ORDERS',
+        fingerprint: `PREVENTA_RAISED_ORDERS:${orders.length}:${orders[0].id}`,
+        category: 'OPERATIONS',
+        severity: 'INFO',
+        title: `${orders.length} ${orders.length === 1 ? 'pedido de preventa por preparar' : 'pedidos de preventa por preparar'}`,
+        body: 'Pedidos levantados en ruta esperando preparación en bodega.',
+        count: orders.length,
+        amount: Math.round(totalAmount * 100) / 100,
+        currency: 'NIO',
+        highlights: orders
+          .slice(0, 3)
+          .map((o) => `${o.orderNumber} · ${o.customer?.name || 'Cliente'}`),
+        redirect: {
+          route: '/preventa/orders',
+          state: { status: 'RAISED' },
+          actionLabel: 'Ver pedidos por preparar',
         },
       },
     ];

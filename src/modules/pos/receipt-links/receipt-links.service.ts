@@ -23,7 +23,7 @@ import { QUOTE_ERROR_CODES, QUOTE_STATUS } from '../quotes/pos-quotes.constants'
 const MAX_RECEIPT_PDF_BYTES = 500 * 1024;
 const RECEIPT_LINK_VALIDITY_MS = 90 * 24 * 60 * 60 * 1000;
 
-export type ReceiptLinkDocumentKind = 'SALE' | 'QUOTE';
+export type ReceiptLinkDocumentKind = 'SALE' | 'QUOTE' | 'PREORDER';
 export type QuotePublicDisplayStatus =
   | 'VALID'
   | 'EXPIRED'
@@ -39,6 +39,8 @@ export interface PublicReceiptDto {
   businessName: string;
   folio: string;
   quoteNumber?: string;
+  orderNumber?: string;
+  legend?: string;
   saleDate?: Date;
   issuedAt?: Date;
   validUntil?: Date | null;
@@ -47,6 +49,7 @@ export interface PublicReceiptDto {
   currency?: string;
   expiresAt?: Date;
   quoteStatus?: string;
+  preorderStatus?: string;
   displayStatus?: QuotePublicDisplayStatus;
   displayStatusLabel?: string;
   pdfUrl?: string;
@@ -485,6 +488,130 @@ export class ReceiptLinksService {
   }
 
   /**
+   * 322a: Sube el resumen de pedido de preventa en PDF a R2 y genera o reutiliza enlace público /pedido/:token (90 días).
+   * Incluye siempre la leyenda "Pedido, no es comprobante".
+   */
+  async uploadPreorderReceiptPdf(
+    preorderId: string,
+    businessId: string,
+    userId: string,
+    userRole: string,
+    file?: Express.Multer.File,
+  ) {
+    const validFile = this.validatePdfUpload(file);
+    const publicWebBaseUrl = this.getReceiptPublicBaseUrl();
+
+    const preorder = await this.prisma.posPreorder.findFirst({
+      where: { id: preorderId, businessId },
+      include: {
+        business: { select: { id: true, name: true, currency: true } },
+        receiptLink: true,
+      },
+    });
+
+    if (!preorder) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'PREORDER_NOT_FOUND',
+        message: 'Pedido no encontrado.',
+      });
+    }
+
+    if (userRole === UserRole.PREVENTISTA && preorder.sellerId !== userId) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'PREORDER_NOT_FOUND',
+        message: 'Pedido no encontrado.',
+      });
+    }
+
+    if (preorder.status === 'CANCELLED') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'PREORDER_NOT_SHAREABLE',
+        message: 'No se puede compartir un pedido cancelado.',
+      });
+    }
+
+    const now = new Date();
+    const existingLink = preorder.receiptLink;
+    const legend = 'Pedido, no es comprobante';
+    const token = generateShortCode(16);
+    const objectKey = `preorders/${preorder.businessId}/${preorder.id}-${uuidv4()}.pdf`;
+
+    await this.uploadService.uploadReceiptPdf(objectKey, validFile.buffer);
+    this.deletePreviousR2ObjectQuietly(
+      existingLink?.objectKey,
+      objectKey,
+      `pedido ${preorder.id}`,
+    );
+
+    const expiresAt = new Date(now.getTime() + RECEIPT_LINK_VALIDITY_MS);
+    const businessName = preorder.business?.name || 'Comercio';
+    const folio = preorder.orderNumber;
+    const total = Number(preorder.total);
+    const currency = preorder.business?.currency || 'NIO';
+
+    const saved = await this.prisma.posReceiptLink.upsert({
+      where: { preorderId: preorder.id },
+      create: {
+        businessId: preorder.businessId,
+        documentKind: 'PREORDER',
+        saleId: null,
+        quoteId: null,
+        preorderId: preorder.id,
+        token,
+        objectKey,
+        fileSize: validFile.size,
+        businessName,
+        folio,
+        saleDate: preorder.createdAt,
+        total,
+        currency,
+        expiresAt,
+        revokedAt: null,
+        viewCount: 0,
+        lastViewedAt: null,
+        createdById: userId,
+      },
+      update: {
+        documentKind: 'PREORDER',
+        saleId: null,
+        quoteId: null,
+        preorderId: preorder.id,
+        token,
+        objectKey,
+        fileSize: validFile.size,
+        businessName,
+        folio,
+        saleDate: preorder.createdAt,
+        total,
+        currency,
+        expiresAt,
+        revokedAt: null,
+        viewCount: 0,
+        lastViewedAt: null,
+        createdById: userId,
+        createdAt: now,
+      },
+    });
+
+    const url = `${publicWebBaseUrl}/pedido/${saved.token}`;
+    return {
+      token: saved.token,
+      url,
+      expiresAt: saved.expiresAt,
+      documentKind: 'PREORDER' as const,
+      orderNumber: preorder.orderNumber,
+      legend,
+      shareText: `Pedido ${preorder.orderNumber} (${legend}): ${url}`,
+    };
+  }
+
+  /**
    * Obtiene la información en formato JSON para el frontend web (GET /api/v1/public/receipts/:token).
    */
   async getPublicReceiptData(token: string, req?: any): Promise<PublicReceiptDto> {
@@ -497,6 +624,13 @@ export class ReceiptLinksService {
             quoteNumber: true,
             status: true,
             expiresAt: true,
+          },
+        },
+        preorder: {
+          select: {
+            id: true,
+            orderNumber: true,
+            status: true,
           },
         },
       },
@@ -576,6 +710,59 @@ export class ReceiptLinksService {
         quoteStatus: effectiveQuoteStatus,
         displayStatus: displayMeta.displayStatus,
         displayStatusLabel: displayMeta.displayStatusLabel,
+        pdfUrl: `${apiBase}/api/v1/public/receipts/${link.token}/pdf`,
+      };
+    }
+
+    if (link.documentKind === 'PREORDER') {
+      const legend = 'Pedido, no es comprobante';
+      if (!link.preorder || link.preorder.status === 'CANCELLED') {
+        return {
+          documentKind: 'PREORDER',
+          status: 'UNAVAILABLE',
+          available: false,
+          code: 'PREORDER_CANCELLED',
+          message: 'Este pedido fue cancelado y ya no está disponible.',
+          businessName: link.businessName,
+          folio: link.folio,
+          orderNumber: link.preorder?.orderNumber || link.folio,
+          preorderStatus: 'CANCELLED',
+          legend,
+        };
+      }
+      if (link.revokedAt !== null || link.expiresAt <= now) {
+        const linkStatus = link.revokedAt !== null ? 'REVOKED' : 'EXPIRED';
+        return {
+          documentKind: 'PREORDER',
+          status: linkStatus,
+          available: false,
+          code: linkStatus === 'REVOKED' ? 'LINK_REVOKED' : 'LINK_EXPIRED',
+          message: 'Este enlace de pedido ya no está disponible. Pedile a tu vendedor que te lo envíe de nuevo.',
+          businessName: link.businessName,
+          folio: link.folio,
+          orderNumber: link.preorder.orderNumber,
+          preorderStatus: link.preorder.status,
+          legend,
+          saleDate: link.saleDate,
+          total: link.total,
+          currency: link.currency,
+          expiresAt: link.expiresAt,
+        };
+      }
+      const apiBase = this.getApiBaseUrl(req);
+      return {
+        documentKind: 'PREORDER',
+        status: 'ACTIVE',
+        available: true,
+        businessName: link.businessName,
+        folio: link.folio,
+        orderNumber: link.preorder.orderNumber,
+        preorderStatus: link.preorder.status,
+        legend,
+        saleDate: link.saleDate,
+        total: link.total,
+        currency: link.currency,
+        expiresAt: link.expiresAt,
         pdfUrl: `${apiBase}/api/v1/public/receipts/${link.token}/pdf`,
       };
     }
@@ -681,7 +868,11 @@ export class ReceiptLinksService {
 
     const safeFolio = (link.folio || 'documento').replace(/[^a-zA-Z0-9_\-]/g, '_');
     const filePrefix =
-      link.documentKind === 'QUOTE' ? 'Proforma' : 'Comprobante';
+      link.documentKind === 'QUOTE'
+        ? 'Proforma'
+        : link.documentKind === 'PREORDER'
+        ? 'Pedido'
+        : 'Comprobante';
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
       'Content-Disposition',

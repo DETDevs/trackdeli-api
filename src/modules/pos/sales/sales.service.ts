@@ -1347,11 +1347,18 @@ export class SalesService {
         includeRecipeComponents: true,
       });
 
+      // 322a: Verificar si PREVENTA está activo para respetar reservedStock aunque twoStepSaleEnabled sea false
+      const isPreventaActive = await this.businessProductsService
+        .isActive(businessId, BusinessProductType.PREVENTA, new Date(), tx)
+        .catch(() => false);
+      const shouldSubtractReserved =
+        (Boolean(business.twoStepSaleEnabled) || isPreventaActive) && !dto.presaleTicketId;
+
       // Chequeo agregado de stock en unidad base por producto (soporta carrito mixto presentación + unidad base)
       for (const { product, totalBaseQty } of totalBaseDemandByProduct.values()) {
         const currentStock = Number(product.stock);
         const reservedStock = Number(product.reservedStock || 0);
-        const availableStock = business.twoStepSaleEnabled && !dto.presaleTicketId
+        const availableStock = shouldSubtractReserved
           ? currentStock - reservedStock
           : currentStock;
         if (availableStock < totalBaseQty) {
@@ -1376,6 +1383,24 @@ export class SalesService {
                 conversionFactor: presFactor,
                 availableUnits: maxForms,
               };
+            }
+            // 322a (#14): si falló específicamente por reservas activas de preventa, dar mensaje claro
+            if (shouldSubtractReserved && reservedStock > 0 && currentStock >= totalBaseQty) {
+              const preorderReservedAgg = await tx.posPreorderItem.aggregate({
+                where: {
+                  productId: product.id,
+                  preorder: {
+                    businessId,
+                    status: { in: ['RAISED', 'PREPARING', 'READY'] },
+                  },
+                },
+                _sum: { reservedBaseQty: true },
+              });
+              const preorderReservedQty = Number(preorderReservedAgg._sum.reservedBaseQty || 0);
+              if (preorderReservedQty > 0) {
+                const safeAvailable = Math.max(0, Math.round(availableStock * 1000) / 1000);
+                insufficientMsg = `Solo hay ${safeAvailable} disponibles. El resto está reservado para pedidos de preventa.`;
+              }
             }
             throw new UnprocessableEntityException({
               statusCode: 422,
@@ -1408,7 +1433,7 @@ export class SalesService {
       for (const { compProd, parentName, totalQty } of totalRecipeCompDemand.values()) {
         const compCurrentStock = Number(compProd.stock);
         const compReservedStock = Number(compProd.reservedStock || 0);
-        const compAvailableStock = business.twoStepSaleEnabled && !dto.presaleTicketId
+        const compAvailableStock = shouldSubtractReserved
           ? compCurrentStock - compReservedStock
           : compCurrentStock;
         if (compAvailableStock < totalQty) {

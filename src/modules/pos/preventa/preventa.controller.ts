@@ -9,8 +9,11 @@ import {
   Post,
   Put,
   Query,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
@@ -23,6 +26,9 @@ import { PreventaGuard } from './preventa.guard';
 import { PreventaService } from './preventa.service';
 import { PreventaCustomersService } from './preventa-customers.service';
 import { PreventaRoutesService } from './preventa-routes.service';
+import { PreventaCatalogService } from './preventa-catalog.service';
+import { PreventaOrdersService } from './preventa-orders.service';
+import { ReceiptLinksService } from '../receipt-links/receipt-links.service';
 import { CreateRouteSellerDto } from './dto/create-route-seller.dto';
 import { UpdateRouteSellerDto } from './dto/update-route-seller.dto';
 import { UpdatePreventaSettingsDto } from './dto/update-preventa-settings.dto';
@@ -38,9 +44,14 @@ import {
   UpdatePreventaRouteDto,
 } from './dto/preventa-route.dto';
 import { CreateNoOrderVisitDto } from './dto/preventa-visit.dto';
+import {
+  CancelPreorderDto,
+  CreatePreorderDto,
+  UpdatePreorderDto,
+} from './dto/preventa-order.dto';
 
 /**
- * 320a / 321a — Módulo de Preventa (sin WebBillingGuard).
+ * 320a / 321a / 322a — Módulo de Preventa (sin WebBillingGuard).
  */
 @SkipMembershipCheck()
 @SkipWebAdminAccess()
@@ -51,6 +62,9 @@ export class PreventaController {
     private readonly service: PreventaService,
     private readonly customersService: PreventaCustomersService,
     private readonly routesService: PreventaRoutesService,
+    private readonly catalogService: PreventaCatalogService,
+    private readonly ordersService: PreventaOrdersService,
+    private readonly receiptLinksService: ReceiptLinksService,
   ) {}
 
   @Get('sellers')
@@ -276,5 +290,132 @@ export class PreventaController {
     @Query('businessId') qBid?: string,
   ) {
     return this.routesService.createNoOrderVisit(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  // ─── 322a: Catálogo del vendedor ───
+
+  @Get('catalog')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getCatalog(
+    @CurrentUser() user: JwtPayload,
+    @Query('customerId') customerId?: string,
+    @Query('search') search?: string,
+    @Query('categoryId') categoryId?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.catalogService.getCatalog(resolveBusinessId(user, qBid), user, {
+      customerId,
+      search,
+      categoryId,
+      page: page ? parseInt(page, 10) : undefined,
+      limit: limit ? parseInt(limit, 10) : undefined,
+    });
+  }
+
+  @Get('catalog/all')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getAllCatalog(
+    @CurrentUser() user: JwtPayload,
+    @Query('customerId') customerId?: string,
+    @Query('updatedSince') updatedSince?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.catalogService.getAllCatalog(resolveBusinessId(user, qBid), user, {
+      customerId,
+      updatedSince,
+    });
+  }
+
+  // ─── 322a: Pedidos de preventa ───
+
+  @Get('orders')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  listOrders(
+    @CurrentUser() user: JwtPayload,
+    @Query('status') status?: string,
+    @Query('deliveryDate') deliveryDate?: string,
+    @Query('customerId') customerId?: string,
+    @Query('sellerId') sellerId?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.listOrders(resolveBusinessId(user, qBid), user, {
+      status,
+      deliveryDate,
+      customerId,
+      sellerId,
+      from,
+      to,
+      page: page ? parseInt(page, 10) : undefined,
+      limit: limit ? parseInt(limit, 10) : undefined,
+    });
+  }
+
+  @Get('orders/:id')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getOrderById(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.getOrderById(resolveBusinessId(user, qBid), id, user);
+  }
+
+  @Post('orders')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createOrder(
+    @Body() dto: CreatePreorderDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.createOrder(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Patch('orders/:id')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  updateOrder(
+    @Param('id') id: string,
+    @Body() dto: UpdatePreorderDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.updateOrder(resolveBusinessId(user, qBid), id, dto, user);
+  }
+
+  @Post('orders/:id/cancel')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  cancelOrder(
+    @Param('id') id: string,
+    @Body() dto: CancelPreorderDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.ordersService.cancelOrder(resolveBusinessId(user, qBid), id, dto || {}, user);
+  }
+
+  @Post('orders/:id/share-link')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 500 * 1024 } }))
+  shareOrderLink(
+    @Param('id') id: string,
+    @UploadedFile() file: Express.Multer.File,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.receiptLinksService.uploadPreorderReceiptPdf(
+      id,
+      resolveBusinessId(user, qBid),
+      user.sub,
+      user.role,
+      file,
+    );
   }
 }

@@ -606,6 +606,7 @@ export class PreventaRoutesService {
             ? {
                 id: visit.id,
                 outcome: visit.outcome,
+                preorderId: visit.preorderId ?? null,
                 noOrderReason: visit.noOrderReason ?? null,
                 noOrderNotes: visit.noOrderNotes ?? null,
                 visitedAt: visit.visitedAt,
