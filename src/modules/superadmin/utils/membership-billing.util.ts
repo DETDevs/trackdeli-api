@@ -364,7 +364,7 @@ export function computeBusinessMembershipBilling(
   now: Date = new Date(),
 ): BusinessBillingInfo {
   const validMemberships = (memberships || []).filter(
-    (m) => m.status !== 'CANCELLED',
+    (m) => m.status !== 'CANCELLED' && !(m as any).productType,
   );
 
   if (!validMemberships || validMemberships.length === 0) {
@@ -643,7 +643,7 @@ export function computeBusinessCoverage(
   let memDays: number | null = null;
 
   const validMemberships = (memberships || [])
-    .filter((m) => m.status === 'ACTIVE' || m.status === 'EXPIRED')
+    .filter((m) => (m.status === 'ACTIVE' || m.status === 'EXPIRED') && !(m as any).productType)
     .map((m) => ({
       ...m,
       startDate: parseManaguaDate(m.startDate) || new Date(m.startDate),
@@ -761,6 +761,7 @@ export async function resolveBusinessCoverage(
       memberships: {
         where: {
           status: { in: ['ACTIVE', 'EXPIRED'] },
+          productType: null,
         },
         orderBy: [{ endDate: 'desc' }, { startDate: 'desc' }],
       },
@@ -796,5 +797,216 @@ export async function resolveBusinessCoverage(
     business.memberships,
     now,
   );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 328a — MODO DE COBRO PROPIO POR PRODUCTO (OWN_PERIOD vs WITH_MEMBERSHIP)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type ProductBillingMode = 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
+
+export function normalizeProductBillingMode(value?: string | null): ProductBillingMode {
+  return String(value || '').trim().toUpperCase() === 'OWN_PERIOD'
+    ? 'OWN_PERIOD'
+    : 'WITH_MEMBERSHIP';
+}
+
+export function getProductDisplayName(productType?: string | null): string {
+  switch (String(productType || '').toUpperCase()) {
+    case 'POS':
+      return 'POS';
+    case 'DELIVERY':
+      return 'Delivery';
+    case 'CARTERA_COBRO':
+      return 'Cartera de Cobro';
+    case 'CITAS':
+      return 'Citas';
+    case 'PREVENTA':
+      return 'Preventa';
+    default:
+      return productType || 'Producto';
+  }
+}
+
+export function getProductMonthlyFee(sub: any): number {
+  if (!sub) return 0;
+  switch (sub.productType) {
+    case 'POS':
+      return (
+        Number(sub.posMonthlyFee || 0) +
+        (sub.webBillingEnabled && sub.webBillingMonthlyUsd
+          ? Number(sub.webBillingMonthlyUsd)
+          : 0)
+      );
+    case 'DELIVERY':
+      return Number(sub.deliveryMonthlyFee || 0);
+    case 'CARTERA_COBRO':
+      return Number(sub.carteraMonthlyFee || 0);
+    case 'CITAS':
+      return Number(sub.citasMonthlyFee || 0);
+    case 'PREVENTA':
+      return sub.preventaMonthlyFee !== null && sub.preventaMonthlyFee !== undefined
+        ? Number(sub.preventaMonthlyFee)
+        : 30;
+    default:
+      return 0;
+  }
+}
+
+export interface ProductBillingSummary {
+  billingMode: ProductBillingMode;
+  billingAnchorDay: number | null;
+  periodStart: string | null;
+  periodEnd: string | null;
+  dueDate: string | null;
+  graceEndsAt: string | null;
+  status: DerivedMembershipStatus;
+  daysUntilDue: number | null;
+  isActive: boolean;
+  isInGrace: boolean;
+  nextChargeDate: string | null;
+  nextChargeAmount: number | null;
+}
+
+/**
+ * Calcula vigencia, gracia (3 días, igual que el negocio) y estado de un producto OWN_PERIOD.
+ */
+export function computeOwnPeriodProductBilling(
+  sub: {
+    productType?: string;
+    status?: string;
+    billingMode?: string | null;
+    ownBillingAnchorDay?: number | null;
+    ownPeriodStart?: Date | string | null;
+    ownPeriodEnd?: Date | string | null;
+    autoRenew?: boolean | null;
+    posMonthlyFee?: any;
+    deliveryMonthlyFee?: any;
+    carteraMonthlyFee?: any;
+    citasMonthlyFee?: any;
+    preventaMonthlyFee?: any;
+    webBillingEnabled?: boolean;
+    webBillingMonthlyUsd?: any;
+  } | null | undefined,
+  now: Date = new Date(),
+): ProductBillingSummary {
+  if (!sub || !sub.ownPeriodEnd) {
+    return {
+      billingMode: 'OWN_PERIOD',
+      billingAnchorDay: sub?.ownBillingAnchorDay ?? null,
+      periodStart: sub?.ownPeriodStart ? toManaguaDateString(new Date(sub.ownPeriodStart)) : null,
+      periodEnd: null,
+      dueDate: null,
+      graceEndsAt: null,
+      status: 'NOT_CONTRACTED',
+      daysUntilDue: null,
+      isActive: false,
+      isInGrace: false,
+      nextChargeDate: null,
+      nextChargeAmount: null,
+    };
+  }
+
+  const rawDue =
+    sub.ownPeriodEnd instanceof Date
+      ? sub.ownPeriodEnd
+      : parseManaguaDate(sub.ownPeriodEnd) || new Date(sub.ownPeriodEnd);
+  const dueParts = getManaguaDateParts(rawDue);
+  const dueDate = createManaguaDate(dueParts.year, dueParts.month, dueParts.day, 0, 0, 0, 0);
+  const graceEndsAt = calculateGraceEndsAt(dueDate);
+  const daysUntilDue = calculateDaysUntilDue(dueDate, now);
+  const status = calculateMembershipStatus(daysUntilDue);
+  const isActive = sub.status === 'ACTIVE' && now < graceEndsAt;
+  const dueStr = toManaguaDateString(dueDate);
+  const periodStartStr = sub.ownPeriodStart
+    ? toManaguaDateString(
+        sub.ownPeriodStart instanceof Date
+          ? sub.ownPeriodStart
+          : parseManaguaDate(sub.ownPeriodStart) || new Date(sub.ownPeriodStart),
+      )
+    : null;
+  const anchorDay =
+    sub.ownBillingAnchorDay ??
+    (sub.ownPeriodStart ? getManaguaDateParts(new Date(sub.ownPeriodStart)).day : dueParts.day);
+  const fee = Math.round(getProductMonthlyFee(sub) * 100) / 100;
+  const willRenew = sub.status === 'ACTIVE' && sub.autoRenew !== false;
+
+  return {
+    billingMode: 'OWN_PERIOD',
+    billingAnchorDay: anchorDay,
+    periodStart: periodStartStr,
+    periodEnd: dueStr,
+    dueDate: dueStr,
+    graceEndsAt: graceEndsAt.toISOString(),
+    status,
+    daysUntilDue,
+    isActive,
+    isInGrace: status === 'EN_GRACIA',
+    nextChargeDate: willRenew ? dueStr : null,
+    nextChargeAmount: willRenew ? fee : null,
+  };
+}
+
+/**
+ * Resumen unificado de facturación para un producto (OWN_PERIOD o WITH_MEMBERSHIP).
+ */
+export function computeProductBillingSummary(
+  sub: any,
+  businessBilling: BusinessBillingInfo,
+  isNonBilling: boolean,
+  isEffectivelyActive: boolean,
+  now: Date = new Date(),
+): ProductBillingSummary {
+  const mode = normalizeProductBillingMode(sub?.billingMode);
+
+  if (isNonBilling) {
+    return {
+      billingMode: mode,
+      billingAnchorDay: null,
+      periodStart: null,
+      periodEnd: null,
+      dueDate: null,
+      graceEndsAt: null,
+      status: isEffectivelyActive ? 'VIGENTE' : 'NOT_CONTRACTED',
+      daysUntilDue: null,
+      isActive: isEffectivelyActive,
+      isInGrace: false,
+      nextChargeDate: null,
+      nextChargeAmount: null,
+    };
+  }
+
+  if (mode === 'OWN_PERIOD') {
+    const own = computeOwnPeriodProductBilling(sub, now);
+    if (sub?.status !== 'ACTIVE') {
+      return {
+        ...own,
+        isActive: false,
+        nextChargeDate: null,
+        nextChargeAmount: null,
+      };
+    }
+    return {
+      ...own,
+      isActive: isEffectivelyActive && own.isActive,
+    };
+  }
+
+  const fee = Math.round(getProductMonthlyFee(sub) * 100) / 100;
+  const willRenew = isEffectivelyActive && sub?.autoRenew !== false;
+  return {
+    billingMode: 'WITH_MEMBERSHIP',
+    billingAnchorDay: businessBilling.billing_anchor_day,
+    periodStart: businessBilling.current_period_start,
+    periodEnd: businessBilling.due_date,
+    dueDate: businessBilling.due_date,
+    graceEndsAt: businessBilling.grace_ends_at,
+    status: isEffectivelyActive ? businessBilling.membership_status : 'NOT_CONTRACTED',
+    daysUntilDue: isEffectivelyActive ? businessBilling.days_until_due : null,
+    isActive: isEffectivelyActive,
+    isInGrace: isEffectivelyActive && businessBilling.is_in_grace,
+    nextChargeDate: willRenew ? businessBilling.due_date : null,
+    nextChargeAmount: willRenew ? fee : null,
+  };
 }
 

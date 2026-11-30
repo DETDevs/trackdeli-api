@@ -505,6 +505,8 @@ model Membership {
 
   status          MembershipStatus @default(ACTIVE)
   type            MembershipType   @default(PAID)
+  // 328a - Si no es null, el pago pertenece a un producto con fecha propia (OWN_PERIOD) y no toca la membresía del negocio
+  productType     BusinessProductType?
 
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
@@ -512,6 +514,7 @@ model Membership {
 
   paymentProducts MembershipPaymentProduct[]
 
+  @@index([businessId, productType])
   @@map("memberships")
 }
 
@@ -2380,6 +2383,12 @@ model BusinessProductSubscription {
   // PREVENTA (320a):
   preventaMonthlyFee      Decimal?               @default(30) @db.Decimal(10, 2)
   maxRouteSellers         Int?                   @default(4)
+
+  // 328a - Modo de cobro por producto: WITH_MEMBERSHIP (default) | OWN_PERIOD
+  billingMode             String                 @default("WITH_MEMBERSHIP") @db.VarChar(20)
+  ownBillingAnchorDay     Int?
+  ownPeriodStart          DateTime?
+  ownPeriodEnd            DateTime?
 
   activatedAt             DateTime?
   activatedBy             String?                // userId del SuperAdmin que activó

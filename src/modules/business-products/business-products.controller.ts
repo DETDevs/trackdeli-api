@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -19,6 +20,8 @@ import { SkipMembershipCheck } from '../../common/decorators/skip-membership.dec
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { BusinessProductsService } from './business-products.service';
 import { ActivateProductDto } from './dto/activate-product.dto';
+import { AddProductDto } from './dto/add-product.dto';
+import { UpdateProductConfigDto } from './dto/update-product-config.dto';
 import { DeactivateProductDto } from './dto/deactivate-product.dto';
 import { CancelRenewalDto } from './dto/cancel-renewal.dto';
 import { DeactivateNowProductDto } from './dto/deactivate-now-product.dto';
@@ -66,6 +69,30 @@ export class BusinessProductsController {
     }
 
     return result;
+  }
+
+  @Post()
+  @Roles(UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.CREATED)
+  addProduct(
+    @Param('id') businessId: string,
+    @Body() dto: AddProductDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.service.addProduct(businessId, dto, user.sub);
+  }
+
+  @Patch(':productType')
+  @Roles(UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  updateProductConfig(
+    @Param('id') businessId: string,
+    @Param('productType') productTypeStr: string,
+    @Body() dto: UpdateProductConfigDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    const productType = productTypeStr.toUpperCase() as BusinessProductType;
+    return this.service.updateProductConfig(businessId, productType, dto, user.sub);
   }
 
   @Post(':productType/activate')

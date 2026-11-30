@@ -10,13 +10,21 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
-import { MembershipStatus, MembershipType, PaymentMethod } from '@prisma/client';
+import { BusinessProductType, MembershipStatus, MembershipType, PaymentMethod } from '@prisma/client';
 import { SanitizeText } from '../../../common/decorators/sanitize-text.decorator';
 
 export class CreateMembershipDto {
   @IsString()
   @IsNotEmpty()
   businessId: string;
+
+  /**
+   * 328a — Opcional: si se envía, el pago corresponde a un producto con fecha propia (OWN_PERIOD)
+   * y se calcula sobre la vigencia de ese producto sin tocar la membresía del negocio.
+   */
+  @IsEnum(BusinessProductType)
+  @IsOptional()
+  productType?: BusinessProductType;
 
   @IsEnum(MembershipType)
   @IsOptional()

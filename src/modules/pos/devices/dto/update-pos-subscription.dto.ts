@@ -67,7 +67,7 @@ export class UpdatePosSubscriptionDto {
   @ValidateIf((_, v) => v !== null)
   @IsInt()
   @Min(1)
-  @Max(500)
+  @Max(4)
   maxRouteSellers?: number | null;
 
   @IsOptional()

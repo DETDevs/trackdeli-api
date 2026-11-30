@@ -32,9 +32,14 @@ import {
   calculateGraceEndsAt,
   computeBusinessMembershipBilling,
   computeBusinessCoverage,
+  computeOwnPeriodProductBilling,
+  computeProductBillingSummary,
   resolveBusinessCoverage,
   createManaguaDate,
   getManaguaDateParts,
+  getProductDisplayName,
+  getProductMonthlyFee,
+  normalizeProductBillingMode,
   parseManaguaDate,
   toManaguaDateString,
   isOperationallyActive,
@@ -151,6 +156,10 @@ export class SuperAdminService {
               citasMonthlyFee: true,
               preventaMonthlyFee: true,
               maxRouteSellers: true,
+              billingMode: true,
+              ownBillingAnchorDay: true,
+              ownPeriodStart: true,
+              ownPeriodEnd: true,
               deliveryMonthlyFee: true,
               autoRenew: true,
               renewalCanceledAt: true,
@@ -225,9 +234,10 @@ export class SuperAdminService {
       const contact = formatBusinessContact(b as any);
 
       const agreement = (b as any).commercialAgreement;
-      const coverage = computeBusinessCoverage(b, agreement, b.memberships, now);
+      const businessMemberships = (b.memberships || []).filter((m: any) => !m.productType);
+      const coverage = computeBusinessCoverage(b, agreement, businessMemberships, now);
 
-      const billing = computeBusinessMembershipBilling(b, b.memberships, now);
+      const billing = computeBusinessMembershipBilling(b, businessMemberships, now);
 
       if (isNonBilling) {
         billing.membership_status = 'VIGENTE';
@@ -256,10 +266,10 @@ export class SuperAdminService {
         (s: any) => s.productType === 'POS',
       );
 
-      const hasActivePaidMembership = b.memberships.some(
+      const hasActivePaidMembership = businessMemberships.some(
         (m) => (m as any).type !== 'TRIAL' && m.status === MembershipStatus.ACTIVE && Number(m.amount) > 0,
       );
-      const hasActiveTrialMembership = b.memberships.some(
+      const hasActiveTrialMembership = businessMemberships.some(
         (m) => (m as any).type === 'TRIAL' && m.status === MembershipStatus.ACTIVE && new Date(m.endDate) > now,
       );
       const isPosInTrial = Boolean(
@@ -278,14 +288,14 @@ export class SuperAdminService {
             (hasActiveTrialMembership || isPosInTrial),
           );
 
-      let monthlyAmount = 0;
+      let membershipMonthlyAmount = 0;
       let monthlyAmountNio = 0;
 
       if (isNonBilling || (coverage.source === 'MAINTENANCE_FREE' && coverage.isCovered)) {
-        monthlyAmount = 0;
+        membershipMonthlyAmount = 0;
         monthlyAmountNio = 0;
       } else {
-        const activeMem = b.memberships.find(
+        const activeMem = businessMemberships.find(
           (m) => (m as any).type !== 'TRIAL' && m.status === MembershipStatus.ACTIVE && Number(m.amount) > 0,
         );
         if (activeMem) {
@@ -299,67 +309,64 @@ export class SuperAdminService {
 
           if (isNio) {
             monthlyAmountNio = rawAmt;
-            monthlyAmount = 0;
+            membershipMonthlyAmount = 0;
           } else {
-            monthlyAmount = rawAmt;
+            membershipMonthlyAmount = rawAmt;
             monthlyAmountNio = 0;
           }
         } else {
           for (const sub of b.productSubscriptions as any[]) {
-            if (sub.status === 'ACTIVE') {
-              if (sub.productType === 'POS') {
-                monthlyAmount += Number(sub.posMonthlyFee || 0);
-                if (sub.webBillingEnabled && sub.webBillingMonthlyUsd) {
-                  monthlyAmount += Number(sub.webBillingMonthlyUsd);
-                }
-              } else if (sub.productType === 'DELIVERY') {
-                monthlyAmount += Number(sub.deliveryMonthlyFee || 0);
-              } else if (sub.productType === 'CARTERA_COBRO') {
-                monthlyAmount += Number(sub.carteraMonthlyFee || 0);
-              } else if (sub.productType === 'CITAS') {
-                monthlyAmount += Number(sub.citasMonthlyFee || 0);
-              } else if (sub.productType === 'PREVENTA') {
-                monthlyAmount += Number(sub.preventaMonthlyFee ?? 30);
-              }
+            if (
+              sub.status === 'ACTIVE' &&
+              normalizeProductBillingMode(sub.billingMode) === 'WITH_MEMBERSHIP'
+            ) {
+              membershipMonthlyAmount += getProductMonthlyFee(sub);
             }
           }
         }
       }
-      monthlyAmount = Math.round(monthlyAmount * 100) / 100;
+      membershipMonthlyAmount = Math.round(membershipMonthlyAmount * 100) / 100;
       monthlyAmountNio = Math.round(monthlyAmountNio * 100) / 100;
 
+      let ownPeriodMonthlyUsd = 0;
       const products = (b.productSubscriptions as any[]).map((s) => {
-        let fee = 0;
-        if (s.productType === 'POS') {
-          fee = Number(s.posMonthlyFee || 0) + (s.webBillingEnabled && s.webBillingMonthlyUsd ? Number(s.webBillingMonthlyUsd) : 0);
-        } else if (s.productType === 'DELIVERY') {
-          fee = Number(s.deliveryMonthlyFee || 0);
-        } else if (s.productType === 'CARTERA_COBRO') {
-          fee = Number(s.carteraMonthlyFee || 0);
-        } else if (s.productType === 'CITAS') {
-          fee = Number(s.citasMonthlyFee || 0);
-        } else if (s.productType === 'PREVENTA') {
-          fee = Number(s.preventaMonthlyFee ?? 30);
+        const fee = getProductMonthlyFee(s);
+        const name = getProductDisplayName(s.productType);
+        const mode = normalizeProductBillingMode(s.billingMode);
+
+        let effectiveActive = false;
+        if (isNonBilling) {
+          effectiveActive = isSubscriptionActiveForNonBilling(s);
+        } else if (mode === 'OWN_PERIOD') {
+          effectiveActive =
+            s.status === BusinessProductStatus.ACTIVE &&
+            !coverage.isCommercialBlocked &&
+            coverage.isCovered &&
+            computeOwnPeriodProductBilling(s, now).isActive;
+        } else {
+          effectiveActive = s.status === BusinessProductStatus.ACTIVE;
         }
 
-        const name =
-          s.productType === 'DELIVERY'
-            ? 'Delivery'
-            : s.productType === 'POS'
-            ? 'POS'
-            : s.productType === 'CARTERA_COBRO'
-            ? 'Cartera de Cobro'
-            : s.productType === 'CITAS'
-            ? 'Citas'
-            : s.productType === 'PREVENTA'
-            ? 'Preventa'
-            : s.productType;
+        const productBilling = computeProductBillingSummary(
+          s,
+          billing,
+          isNonBilling,
+          effectiveActive,
+          now,
+        );
 
-        const resolvedStatus = isNonBilling
-          ? isSubscriptionActiveForNonBilling(s)
-            ? BusinessProductStatus.ACTIVE
-            : BusinessProductStatus.INACTIVE
-          : s.status;
+        if (
+          !isNonBilling &&
+          mode === 'OWN_PERIOD' &&
+          s.status === BusinessProductStatus.ACTIVE &&
+          isOperationallyActive(productBilling.status)
+        ) {
+          ownPeriodMonthlyUsd += fee;
+        }
+
+        const resolvedStatus = effectiveActive
+          ? BusinessProductStatus.ACTIVE
+          : BusinessProductStatus.INACTIVE;
 
         return {
           id: s.id,
@@ -367,8 +374,67 @@ export class SuperAdminService {
           status: resolvedStatus,
           name,
           fee,
+          billingMode: mode,
+          billing: productBilling,
         };
       });
+
+      ownPeriodMonthlyUsd = Math.round(ownPeriodMonthlyUsd * 100) / 100;
+      const monthlyAmount = Math.round((membershipMonthlyAmount + ownPeriodMonthlyUsd) * 100) / 100;
+
+      // 328a: Lista unificada de próximos cobros (membresía del negocio + productos OWN_PERIOD activos)
+      const upcomingCharges: Array<{
+        scope: 'MEMBERSHIP' | 'PRODUCT';
+        productType: string | null;
+        label: string;
+        amount: number;
+        currency: 'USD' | 'NIO';
+        dueDate: string;
+        daysUntilDue: number | null;
+        billingAnchorDay: number | null;
+        status: DerivedMembershipStatus;
+      }> = [];
+
+      if (!isNonBilling && !isTrial && billing.due_date && (membershipMonthlyAmount > 0 || monthlyAmountNio > 0)) {
+        const withMembershipNames = products
+          .filter((p) => p.status === BusinessProductStatus.ACTIVE && p.billingMode === 'WITH_MEMBERSHIP')
+          .map((p) => p.name);
+        upcomingCharges.push({
+          scope: 'MEMBERSHIP',
+          productType: null,
+          label: withMembershipNames.length > 0 ? withMembershipNames.join(' + ') : 'Membresía del negocio',
+          amount: membershipMonthlyAmount > 0 ? membershipMonthlyAmount : monthlyAmountNio,
+          currency: membershipMonthlyAmount > 0 ? 'USD' : 'NIO',
+          dueDate: billing.due_date,
+          daysUntilDue: billing.days_until_due,
+          billingAnchorDay: billing.billing_anchor_day,
+          status: billing.membership_status,
+        });
+      }
+
+      if (!isNonBilling) {
+        for (const p of products) {
+          if (
+            p.billingMode === 'OWN_PERIOD' &&
+            p.billing.nextChargeDate &&
+            p.billing.nextChargeAmount !== null
+          ) {
+            upcomingCharges.push({
+              scope: 'PRODUCT',
+              productType: p.type,
+              label: p.name,
+              amount: p.billing.nextChargeAmount,
+              currency: 'USD',
+              dueDate: p.billing.nextChargeDate,
+              daysUntilDue: p.billing.daysUntilDue,
+              billingAnchorDay: p.billing.billingAnchorDay,
+              status: p.billing.status,
+            });
+          }
+        }
+      }
+
+      upcomingCharges.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
 
       const dev = deviceMap.get(b.id);
       const devices = {
@@ -472,9 +538,12 @@ export class SuperAdminService {
         hasCarteraCobro: b.hasCarteraCobro,
         hasCitas: b.hasCitas,
 
-        // Nuevos campos 178a / 244a
+        // Nuevos campos 178a / 244a / 328a
         monthly_amount: monthlyAmount,
         monthly_amount_nio: monthlyAmountNio,
+        membership_monthly_amount: membershipMonthlyAmount,
+        own_period_monthly_amount: ownPeriodMonthlyUsd,
+        upcomingCharges,
         coverage_source: coverage.source,
         maintenance_free_ends_at: agreement?.maintenanceFreeEndsAt
           ? toManaguaDateString(new Date(agreement.maintenanceFreeEndsAt))
@@ -518,37 +587,45 @@ export class SuperAdminService {
     monthlyRevenueUsd = Math.round(monthlyRevenueUsd * 100) / 100;
     maintenanceMonthlyNio = Math.round(maintenanceMonthlyNio * 100) / 100;
 
-    // Próximo cobro entre clientes activos con vencimiento futuro o hoy
-    const upcomingClients = clients
-      .filter(
-        (b) =>
-          b.isActive &&
-          !b.is_trial &&
-          b.due_date &&
-          b.days_until_due !== null &&
-          b.days_until_due >= 0 &&
-          (b.monthly_amount > 0 || (b.monthly_amount_nio || 0) > 0),
-      )
-      .sort((a, b) => {
-        const diff = (a.days_until_due ?? 9999) - (b.days_until_due ?? 9999);
-        if (diff !== 0) return diff;
-        return (a.name || '').localeCompare(b.name || '');
-      });
+    // Próximo cobro entre clientes activos con vencimiento futuro o hoy (membresía o producto OWN_PERIOD)
+    const upcomingItems: Array<{
+      businessId: string;
+      businessName: string;
+      dueDate: string;
+      daysUntilDue: number;
+      amount: number;
+      currency: 'USD' | 'NIO';
+      productType: string | null;
+      billingScope: 'MEMBERSHIP' | 'PRODUCT';
+      conceptLabel: string;
+    }> = [];
 
-    const nextBiz = upcomingClients[0] || null;
-    const nextCollection = nextBiz
-      ? {
-          businessId: nextBiz.id,
-          businessName: nextBiz.name,
-          dueDate: nextBiz.due_date,
-          daysUntilDue: nextBiz.days_until_due,
-          amount:
-            nextBiz.monthly_amount > 0
-              ? nextBiz.monthly_amount
-              : nextBiz.monthly_amount_nio || 0,
-          currency: nextBiz.monthly_amount > 0 ? ('USD' as const) : ('NIO' as const),
+    for (const b of clients) {
+      if (!b.isActive) continue;
+      for (const ch of (b.upcomingCharges || []) as any[]) {
+        if (ch.dueDate && ch.daysUntilDue !== null && ch.daysUntilDue >= 0 && ch.amount > 0) {
+          upcomingItems.push({
+            businessId: b.id,
+            businessName: b.name,
+            dueDate: ch.dueDate,
+            daysUntilDue: ch.daysUntilDue,
+            amount: ch.amount,
+            currency: ch.currency,
+            productType: ch.productType ?? null,
+            billingScope: ch.scope,
+            conceptLabel: ch.label,
+          });
         }
-      : null;
+      }
+    }
+
+    upcomingItems.sort((a, b) => {
+      const diff = a.daysUntilDue - b.daysUntilDue;
+      if (diff !== 0) return diff;
+      return (a.businessName || '').localeCompare(b.businessName || '');
+    });
+
+    const nextCollection = upcomingItems[0] || null;
 
     const counts = {
       clientes: clients.length,
@@ -622,41 +699,67 @@ export class SuperAdminService {
       counts,
     } = this.computeClientsSummary(enriched);
 
-    // due_next_7_days: membresías de clientes que vencen en los próximos 7 días (incluye hoy: days_until_due >= 0 && <= 7)
+    // due_next_7_days: membresías y productos OWN_PERIOD de clientes que vencen en los próximos 7 días (0..7)
     let dueNext7DaysCount = 0;
     let dueNext7DaysAmount = 0;
     for (const b of clients) {
+      if (!b.isActive) continue;
       if (
-        b.isActive &&
         !b.is_trial &&
         b.days_until_due !== null &&
         b.days_until_due >= 0 &&
         b.days_until_due <= 7
       ) {
         dueNext7DaysCount++;
-        dueNext7DaysAmount += b.monthly_amount;
+        dueNext7DaysAmount += b.membership_monthly_amount ?? b.monthly_amount;
+      }
+      for (const p of (b.products || []) as any[]) {
+        if (
+          p.billingMode === 'OWN_PERIOD' &&
+          p.billing?.nextChargeDate &&
+          p.billing.daysUntilDue !== null &&
+          p.billing.daysUntilDue >= 0 &&
+          p.billing.daysUntilDue <= 7
+        ) {
+          dueNext7DaysCount++;
+          dueNext7DaysAmount += p.billing.nextChargeAmount || 0;
+        }
       }
     }
     dueNext7DaysAmount = Math.round(dueNext7DaysAmount * 100) / 100;
 
-    // in_grace: cantidad y monto de clientes EN_GRACIA
+    // in_grace: cantidad y monto de clientes y productos OWN_PERIOD EN_GRACIA
     let inGraceCount = 0;
     let inGraceAmount = 0;
     for (const b of clients) {
-      if (b.isActive && b.membership_status === 'EN_GRACIA') {
+      if (!b.isActive) continue;
+      if (b.membership_status === 'EN_GRACIA') {
         inGraceCount++;
-        inGraceAmount += b.monthly_amount;
+        inGraceAmount += b.membership_monthly_amount ?? b.monthly_amount;
+      }
+      for (const p of (b.products || []) as any[]) {
+        if (p.billingMode === 'OWN_PERIOD' && p.billing?.status === 'EN_GRACIA') {
+          inGraceCount++;
+          inGraceAmount += p.fee || 0;
+        }
       }
     }
     inGraceAmount = Math.round(inGraceAmount * 100) / 100;
 
-    // overdue: cantidad y monto de clientes VENCIDO
+    // overdue: cantidad y monto de clientes y productos OWN_PERIOD VENCIDO
     let overdueCount = 0;
     let overdueAmount = 0;
     for (const b of clients) {
-      if (b.isActive && b.membership_status === 'VENCIDO') {
+      if (!b.isActive) continue;
+      if (b.membership_status === 'VENCIDO') {
         overdueCount++;
-        overdueAmount += b.monthly_amount;
+        overdueAmount += b.membership_monthly_amount ?? b.monthly_amount;
+      }
+      for (const p of (b.products || []) as any[]) {
+        if (p.billingMode === 'OWN_PERIOD' && p.billing?.status === 'VENCIDO') {
+          overdueCount++;
+          overdueAmount += p.fee || 0;
+        }
       }
     }
     overdueAmount = Math.round(overdueAmount * 100) / 100;
@@ -683,24 +786,58 @@ export class SuperAdminService {
       NOT_CONTRACTED: 4,
       VIGENTE: 5,
     };
-    const pendingCollections = clients
-      .filter((b) =>
-        b.isActive &&
-        ['VENCIDO', 'EN_GRACIA', 'POR_VENCER'].includes(b.membership_status),
-      )
-      .sort((a, b) => {
-        const diff = (priorityMap[a.membership_status] || 9) - (priorityMap[b.membership_status] || 9);
-        if (diff !== 0) return diff;
-        return (a.days_until_due ?? 0) - (b.days_until_due ?? 0);
-      })
-      .map((b) => ({
-        id: b.id,
-        name: b.name,
-        status: b.membership_status,
-        due_date: b.due_date,
-        days_until_due: b.days_until_due,
-        amount: b.monthly_amount,
-      }));
+    const pendingCollectionItems: Array<{
+      id: string;
+      name: string;
+      status: string;
+      due_date: string | null;
+      days_until_due: number | null;
+      amount: number;
+      product_type: string | null;
+      billing_scope: 'MEMBERSHIP' | 'PRODUCT';
+      concept_label: string;
+    }> = [];
+
+    for (const b of clients) {
+      if (!b.isActive) continue;
+      if (['VENCIDO', 'EN_GRACIA', 'POR_VENCER'].includes(b.membership_status)) {
+        pendingCollectionItems.push({
+          id: b.id,
+          name: b.name,
+          status: b.membership_status,
+          due_date: b.due_date,
+          days_until_due: b.days_until_due,
+          amount: b.membership_monthly_amount ?? b.monthly_amount,
+          product_type: null,
+          billing_scope: 'MEMBERSHIP',
+          concept_label: 'Membresía del negocio',
+        });
+      }
+      for (const p of (b.products || []) as any[]) {
+        if (
+          p.billingMode === 'OWN_PERIOD' &&
+          ['VENCIDO', 'EN_GRACIA', 'POR_VENCER'].includes(p.billing?.status)
+        ) {
+          pendingCollectionItems.push({
+            id: b.id,
+            name: b.name,
+            status: p.billing.status,
+            due_date: p.billing.dueDate,
+            days_until_due: p.billing.daysUntilDue,
+            amount: p.fee || 0,
+            product_type: p.type,
+            billing_scope: 'PRODUCT',
+            concept_label: p.name,
+          });
+        }
+      }
+    }
+
+    const pendingCollections = pendingCollectionItems.sort((a, b) => {
+      const diff = (priorityMap[a.status] || 9) - (priorityMap[b.status] || 9);
+      if (diff !== 0) return diff;
+      return (a.days_until_due ?? 0) - (b.days_until_due ?? 0);
+    });
 
     // recent_payments: últimos 10 pagos registrados de clientes (excluye TRIAL, CANCELLED, DEMO e INTERNO)
     const recentMemberships = await this.prisma.membership.findMany({
@@ -709,7 +846,7 @@ export class SuperAdminService {
         type: { not: MembershipType.TRIAL },
         business: { accountType: 'CLIENTE' },
       },
-      orderBy: [{ paidAt: 'desc' }, { createdAt: 'desc' }],
+      orderBy: [{ paidAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
       take: 10,
       include: {
         business: {
@@ -728,6 +865,11 @@ export class SuperAdminService {
       payment_proof_url: m.paymentProofUrl || null,
       paid_at: m.paidAt ? m.paidAt.toISOString() : m.createdAt.toISOString(),
       period: `${toManaguaDateString(m.startDate)} — ${toManaguaDateString(m.endDate)}`,
+      product_type: m.productType ?? null,
+      billing_scope: m.productType ? ('PRODUCT' as const) : ('MEMBERSHIP' as const),
+      concept_label: m.productType
+        ? getProductDisplayName(m.productType)
+        : 'Membresía del negocio',
     }));
 
     // inactive_adoption: negocios activos sin actividad en 7 días según señal real (last_sale)
@@ -1120,8 +1262,12 @@ export class SuperAdminService {
         ? Number(((ordersDeliveredMonth / ordersCreatedMonth) * 100).toFixed(1))
         : 0;
 
+    const businessMemberships = ((business as any).memberships || []).filter(
+      (m: any) => !m.productType,
+    );
+
     const activeCoveredSubIds = new Set<string>();
-    for (const m of (business as any).memberships || []) {
+    for (const m of businessMemberships) {
       if (m.status === MembershipStatus.CANCELLED) continue;
       const anchor =
         business.billingAnchorDay ?? getManaguaDateParts(m.startDate).day;
@@ -1154,7 +1300,7 @@ export class SuperAdminService {
     const coverage = computeBusinessCoverage(
       business,
       agreement,
-      (business as any).memberships || [],
+      businessMemberships,
       now,
     );
 
@@ -1166,7 +1312,7 @@ export class SuperAdminService {
 
     const billing = computeBusinessMembershipBilling(
       business,
-      (business as any).memberships || [],
+      businessMemberships,
       now,
     );
 
@@ -1193,6 +1339,7 @@ export class SuperAdminService {
       billing.monthly_amount = 0;
     }
 
+    const isBusinessOperationallyCovered = !coverage.isCommercialBlocked && coverage.isCovered;
     const resolvedProductSubscriptions = business.productSubscriptions.map((sub) => {
       if (isNonBilling) {
         return {
@@ -1200,6 +1347,18 @@ export class SuperAdminService {
           status: isSubscriptionActiveForNonBilling(sub)
             ? BusinessProductStatus.ACTIVE
             : BusinessProductStatus.INACTIVE,
+        };
+      }
+      const mode = normalizeProductBillingMode((sub as any).billingMode);
+      if (mode === 'OWN_PERIOD') {
+        const own = computeOwnPeriodProductBilling(sub, now);
+        const effectiveActive =
+          sub.status === BusinessProductStatus.ACTIVE &&
+          isBusinessOperationallyCovered &&
+          own.isActive;
+        return {
+          ...sub,
+          status: effectiveActive ? BusinessProductStatus.ACTIVE : BusinessProductStatus.INACTIVE,
         };
       }
       const isRiders = business.businessType === BusinessType.EMPRESA_RIDERS;
@@ -1246,18 +1405,121 @@ export class SuperAdminService {
         isActive: true,
       },
     });
-    const enrichedProductSubscriptions = resolvedProductSubscriptions.map((sub) =>
-      sub.productType === BusinessProductType.PREVENTA
+    const rawSubMap = new Map(business.productSubscriptions.map((s) => [s.id, s]));
+    const enrichedProductSubscriptions = resolvedProductSubscriptions.map((sub) => {
+      const rawSub = rawSubMap.get(sub.id) || sub;
+      const effectiveActive = sub.status === BusinessProductStatus.ACTIVE;
+      const productBilling = computeProductBillingSummary(
+        rawSub,
+        billing,
+        isNonBilling,
+        effectiveActive,
+        now,
+      );
+      const baseEnriched = {
+        ...sub,
+        billingMode: productBilling.billingMode,
+        monthlyFee: getProductMonthlyFee(rawSub),
+        ownBillingAnchorDay: (rawSub as any).ownBillingAnchorDay ?? null,
+        ownPeriodStart: (rawSub as any).ownPeriodStart
+          ? toManaguaDateString(new Date((rawSub as any).ownPeriodStart))
+          : null,
+        ownPeriodEnd: (rawSub as any).ownPeriodEnd
+          ? toManaguaDateString(new Date((rawSub as any).ownPeriodEnd))
+          : null,
+        billing: productBilling,
+      };
+      return sub.productType === BusinessProductType.PREVENTA
         ? {
-            ...sub,
+            ...baseEnriched,
             preventaMonthlyFee: (sub as any).preventaMonthlyFee != null
               ? Number((sub as any).preventaMonthlyFee)
               : 30,
             maxRouteSellers: (sub as any).maxRouteSellers ?? 4,
             routeSellersUsed,
           }
-        : sub,
-    );
+        : baseEnriched;
+    });
+
+    // 328a: Lista de próximos cobros del negocio (membresía general + productos OWN_PERIOD)
+    const upcomingCharges: Array<{
+      scope: 'MEMBERSHIP' | 'PRODUCT';
+      productType: string | null;
+      label: string;
+      amount: number;
+      currency: 'USD' | 'NIO';
+      dueDate: string;
+      daysUntilDue: number | null;
+      billingAnchorDay: number | null;
+      status: DerivedMembershipStatus;
+    }> = [];
+
+    if (!isNonBilling && !(coverage.source === 'MAINTENANCE_FREE' && coverage.isCovered) && billing.due_date) {
+      let membershipChargeAmount = 0;
+      let membershipCurrency: 'USD' | 'NIO' = 'USD';
+      const activeBizMem = businessMemberships.find(
+        (m: any) => m.type !== 'TRIAL' && m.status === MembershipStatus.ACTIVE && Number(m.amount) > 0,
+      );
+      if (activeBizMem) {
+        const isNio = (activeBizMem.currency || '').toUpperCase() === 'NIO';
+        membershipCurrency = isNio ? 'NIO' : 'USD';
+        const durationDays =
+          (new Date(activeBizMem.endDate).getTime() - new Date(activeBizMem.startDate).getTime()) /
+          (1000 * 60 * 60 * 24);
+        membershipChargeAmount =
+          durationDays > 300
+            ? Math.round((Number(activeBizMem.amount) / 12) * 100) / 100
+            : Math.round(Number(activeBizMem.amount) * 100) / 100;
+      } else {
+        for (const s of enrichedProductSubscriptions) {
+          if (s.status === BusinessProductStatus.ACTIVE && s.billingMode === 'WITH_MEMBERSHIP') {
+            membershipChargeAmount += s.monthlyFee || 0;
+          }
+        }
+        membershipChargeAmount = Math.round(membershipChargeAmount * 100) / 100;
+      }
+
+      if (membershipChargeAmount > 0) {
+        const withMembershipNames = enrichedProductSubscriptions
+          .filter((s) => s.status === BusinessProductStatus.ACTIVE && s.billingMode === 'WITH_MEMBERSHIP')
+          .map((s) => getProductDisplayName(s.productType));
+        upcomingCharges.push({
+          scope: 'MEMBERSHIP',
+          productType: null,
+          label: withMembershipNames.length > 0 ? withMembershipNames.join(' + ') : 'Membresía del negocio',
+          amount: membershipChargeAmount,
+          currency: membershipCurrency,
+          dueDate: billing.due_date,
+          daysUntilDue: billing.days_until_due,
+          billingAnchorDay: billing.billing_anchor_day,
+          status: billing.membership_status,
+        });
+      }
+    }
+
+    if (!isNonBilling) {
+      for (const s of enrichedProductSubscriptions) {
+        if (
+          s.billingMode === 'OWN_PERIOD' &&
+          s.billing.nextChargeDate &&
+          s.billing.nextChargeAmount !== null
+        ) {
+          upcomingCharges.push({
+            scope: 'PRODUCT',
+            productType: s.productType,
+            label: getProductDisplayName(s.productType),
+            amount: s.billing.nextChargeAmount,
+            currency: 'USD',
+            dueDate: s.billing.nextChargeDate,
+            daysUntilDue: s.billing.daysUntilDue,
+            billingAnchorDay: s.billing.billingAnchorDay,
+            status: s.billing.status,
+          });
+        }
+      }
+    }
+
+    upcomingCharges.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
     const maxDevices = posSub?.maxDevices ?? null;
     const maxMobileDevices = (posSub as any)?.maxMobileDevices ?? 0;
     const activeDevices = await this.prisma.posDevice.count({
@@ -1374,6 +1636,7 @@ export class SuperAdminService {
         daysLeft: billing.days_until_due,
         endDate: billing.due_date_date,
       },
+      upcomingCharges,
     };
   }
 
@@ -2840,14 +3103,7 @@ export class SuperAdminService {
     const paymentProducts = membership.paymentProducts || [];
     const products = paymentProducts.map((pp: any) => {
       const type = pp.businessProductSubscription?.productType;
-      const name =
-        type === 'DELIVERY'
-          ? 'Delivery'
-          : type === 'POS'
-          ? 'POS'
-          : type === 'CARTERA_COBRO'
-          ? 'Cartera de Cobro'
-          : type || 'Desconocido';
+      const name = getProductDisplayName(type);
 
       return {
         id: pp.id,
@@ -2862,8 +3118,14 @@ export class SuperAdminService {
     });
 
     const isTrial = membership.type === 'TRIAL';
+    const isProductScope = Boolean(membership.productType);
     const anchor = isTrial
       ? null
+      : isProductScope
+      ? (anchorDay ??
+        (membership.startDate
+          ? getManaguaDateParts(new Date(membership.startDate)).day
+          : 1))
       : (anchorDay ??
         membership.business?.billingAnchorDay ??
         (membership.paidAt
@@ -2875,14 +3137,24 @@ export class SuperAdminService {
     const startDate = membership.startDate
       ? new Date(membership.startDate)
       : new Date();
-    const dueDate = isTrial || !anchor
-      ? (membership.endDate ? new Date(membership.endDate) : startDate)
-      : calculateDueDate(startDate, anchor);
+    const dueDate =
+      isTrial || !anchor
+        ? membership.endDate
+          ? new Date(membership.endDate)
+          : startDate
+        : isProductScope && membership.endDate
+        ? new Date(membership.endDate)
+        : calculateDueDate(startDate, anchor);
     const graceEndsAt = calculateGraceEndsAt(dueDate);
 
     return {
       ...membership,
       type: membership.type || 'PAID',
+      productType: membership.productType ?? null,
+      billingScope: isProductScope ? ('PRODUCT' as const) : ('MEMBERSHIP' as const),
+      conceptLabel: isProductScope
+        ? getProductDisplayName(membership.productType)
+        : 'Membresía del negocio',
       isUnitemized: products.length === 0,
       products,
       billing_anchor_day: anchor,
@@ -3020,6 +3292,64 @@ export class SuperAdminService {
     };
   }
 
+  private async resolveOwnPeriodSubscriptionForPayment(
+    businessId: string,
+    productType: BusinessProductType,
+  ) {
+    const sub = await this.prisma.businessProductSubscription.findUnique({
+      where: {
+        businessId_productType: { businessId, productType },
+      },
+    });
+    if (!sub) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'PRODUCT_NOT_FOUND',
+        message: `El producto ${getProductDisplayName(productType)} no está agregado en este negocio.`,
+      });
+    }
+    if (normalizeProductBillingMode((sub as any).billingMode) !== 'OWN_PERIOD') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'PRODUCT_NOT_OWN_PERIOD',
+        message: `El producto ${getProductDisplayName(productType)} se cobra junto con la membresía del negocio. Registrá el pago en la membresía general.`,
+      });
+    }
+    return sub;
+  }
+
+  private buildOwnPeriodEffectiveMemberships(
+    sub: any,
+    productMemberships: Array<{
+      id: string;
+      startDate: Date;
+      endDate: Date;
+      status: string;
+      type?: string;
+      paidAt?: Date | null;
+    }>,
+  ) {
+    const list = [...(productMemberships || [])];
+    if (sub.ownPeriodStart && sub.ownPeriodEnd) {
+      const ownEnd = new Date(sub.ownPeriodEnd);
+      const ownStart = new Date(sub.ownPeriodStart);
+      const latestEnd = list[0]?.endDate ? new Date(list[0].endDate).getTime() : 0;
+      if (ownEnd.getTime() > latestEnd) {
+        list.unshift({
+          id: `own-period-${sub.id}`,
+          startDate: ownStart,
+          endDate: ownEnd,
+          status: MembershipStatus.ACTIVE,
+          type: MembershipType.PAID,
+          paidAt: ownStart,
+        });
+      }
+    }
+    return list;
+  }
+
   async previewMembershipPeriod(businessId: string, query: any) {
     this.logger.log(`[previewMembershipPeriod] businessId=${businessId}, query=${JSON.stringify(query)}`);
 
@@ -3036,9 +3366,53 @@ export class SuperAdminService {
       throw new NotFoundException('Negocio no encontrado');
     }
 
+    // 328a: Si se envía productType, calcular la vista previa sobre la vigencia propia del producto
+    if (query?.productType) {
+      const productType = String(query.productType).toUpperCase() as BusinessProductType;
+      if (!Object.values(BusinessProductType).includes(productType)) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_PRODUCT_TYPE',
+          message: 'Tipo de producto no válido.',
+        });
+      }
+      const sub = await this.resolveOwnPeriodSubscriptionForPayment(businessId, productType);
+      const productMemberships = await this.prisma.membership.findMany({
+        where: {
+          businessId,
+          productType,
+          status: { not: MembershipStatus.CANCELLED },
+        },
+        orderBy: { endDate: 'desc' },
+      });
+
+      const effectiveMemberships = this.buildOwnPeriodEffectiveMemberships(sub, productMemberships);
+      const virtualTarget = {
+        id: business.id,
+        billingAnchorDay: (sub as any).ownBillingAnchorDay ?? null,
+        commercialAgreement: null,
+      };
+      const details = this.calculateMembershipPeriodDetails(virtualTarget, effectiveMemberships, {
+        type: query.type,
+        startMode: query.startMode,
+        startDate: query.startDate,
+        trialDays: query.trialDays,
+      });
+
+      return {
+        ...details,
+        productType,
+        billingScope: 'PRODUCT' as const,
+        conceptLabel: getProductDisplayName(productType),
+        suggestedAmount: getProductMonthlyFee(sub),
+      };
+    }
+
     const memberships = await this.prisma.membership.findMany({
       where: {
         businessId,
+        productType: null,
         status: { not: MembershipStatus.CANCELLED },
       },
       orderBy: { endDate: 'desc' },
@@ -3054,7 +3428,7 @@ export class SuperAdminService {
 
   async createMembership(dto: CreateMembershipDto, createdBy: string) {
     this.logger.log(
-      `[createMembership] Registrando membresía para negocio=${dto.businessId}, tipo=${dto.type || 'PAID'}, monto=${dto.amount} ${dto.currency || 'USD'}`,
+      `[createMembership] Registrando membresía para negocio=${dto.businessId}, productType=${dto.productType || 'MEMBERSHIP'}, tipo=${dto.type || 'PAID'}, monto=${dto.amount} ${dto.currency || 'USD'}`,
     );
 
     const business = await this.prisma.business.findUnique({
@@ -3081,9 +3455,154 @@ export class SuperAdminService {
 
     const isTrial = (dto.type || 'PAID') === 'TRIAL';
 
+    // 328a: Flujo exclusivo para pagos de un producto OWN_PERIOD (nunca toca la vigencia ni el día de cobro del negocio)
+    if (dto.productType) {
+      const productType = dto.productType;
+      const sub = await this.resolveOwnPeriodSubscriptionForPayment(dto.businessId, productType);
+
+      const validProductMemberships = await this.prisma.membership.findMany({
+        where: {
+          businessId: dto.businessId,
+          productType,
+          status: { not: MembershipStatus.CANCELLED },
+        },
+        orderBy: { endDate: 'desc' },
+      });
+
+      const effectiveMemberships = this.buildOwnPeriodEffectiveMemberships(
+        sub,
+        validProductMemberships,
+      );
+      const virtualTarget = {
+        id: business.id,
+        billingAnchorDay: (sub as any).ownBillingAnchorDay ?? null,
+        commercialAgreement: null,
+      };
+      const periodDetails = this.calculateMembershipPeriodDetails(
+        virtualTarget,
+        effectiveMemberships,
+        {
+          type: isTrial ? 'TRIAL' : 'PAID',
+          startMode: dto.startMode,
+          startDate: dto.startDate,
+          trialDays: dto.trialDays,
+        },
+      );
+
+      const newStartDate = periodDetails.startDateDate;
+      const newEndDate = periodDetails.endDateDate;
+      const productAnchorDay = periodDetails.anchorDay;
+      const now = new Date();
+
+      const result = await this.prisma.$transaction(async (tx) => {
+        const membership = await tx.membership.create({
+          data: {
+            businessId: dto.businessId,
+            productType,
+            type: isTrial ? MembershipType.TRIAL : MembershipType.PAID,
+            startDate: newStartDate,
+            endDate: newEndDate,
+            amount: isTrial ? new Prisma.Decimal(0) : dto.amount,
+            currency: isTrial ? 'USD' : (dto.currency || 'USD'),
+            paymentMethod: isTrial
+              ? PaymentMethod.OTRO
+              : (dto.paymentMethod || PaymentMethod.TRANSFERENCIA),
+            paidAt: isTrial ? null : (parseManaguaDate(dto.paidAt) || now),
+            notes: dto.notes,
+            status: dto.status || MembershipStatus.ACTIVE,
+            createdBy,
+            paymentProducts: {
+              create: [
+                {
+                  businessProductSubscriptionId: sub.id,
+                  amountAttributed: isTrial
+                    ? new Prisma.Decimal(0)
+                    : new Prisma.Decimal(dto.amount),
+                },
+              ],
+            },
+          },
+          include: {
+            business: {
+              select: { id: true, name: true, logoUrl: true, billingAnchorDay: true },
+            },
+            paymentProducts: {
+              include: {
+                businessProductSubscription: {
+                  select: { id: true, productType: true, status: true },
+                },
+              },
+            },
+          },
+        });
+
+        await tx.businessProductSubscription.update({
+          where: { id: sub.id },
+          data: {
+            status: BusinessProductStatus.ACTIVE,
+            activatedAt: sub.activatedAt ?? now,
+            deactivatedAt: null,
+            deactivatedBy: null,
+            autoRenew: true,
+            renewalCanceledAt: null,
+            ownPeriodStart: newStartDate,
+            ownPeriodEnd: newEndDate,
+            ...(!isTrial && productAnchorDay
+              ? { ownBillingAnchorDay: productAnchorDay }
+              : {}),
+          },
+        });
+
+        if (productType === BusinessProductType.PREVENTA) {
+          await tx.posPreventaSettings.upsert({
+            where: { businessId: dto.businessId },
+            create: { businessId: dto.businessId },
+            update: {},
+          });
+        }
+
+        await tx.businessProductAuditLog.create({
+          data: {
+            businessId: dto.businessId,
+            productType,
+            action: BusinessProductAction.ACTIVATED,
+            performedBy: createdBy,
+            reason: isTrial
+              ? `Prueba gratis registrada para ${getProductDisplayName(productType)}`
+              : `Pago registrado para ${getProductDisplayName(productType)} (fecha propia)`,
+            metadata: {
+              event: 'PRODUCT_PAYMENT_REGISTERED',
+              membershipId: membership.id,
+              billingMode: 'OWN_PERIOD',
+              type: isTrial ? 'TRIAL' : 'PAID',
+              startMode: periodDetails.startMode,
+              amount: isTrial ? 0 : Number(dto.amount),
+              currency: isTrial ? 'USD' : (dto.currency || 'USD'),
+              ownPeriodStart: toManaguaDateString(newStartDate),
+              ownPeriodEnd: toManaguaDateString(newEndDate),
+              ownBillingAnchorDay: !isTrial
+                ? (productAnchorDay ?? (sub as any).ownBillingAnchorDay ?? null)
+                : ((sub as any).ownBillingAnchorDay ?? null),
+            },
+          },
+        });
+
+        return membership;
+      });
+
+      this.logger.log(
+        `[createMembership] OK pago de producto OWN_PERIOD creado id=${result.id} productType=${productType} (${toManaguaDateString(newStartDate)} -> ${toManaguaDateString(newEndDate)})`,
+      );
+      return this.formatMembershipWithProducts(
+        result,
+        isTrial ? undefined : (productAnchorDay ?? undefined),
+      );
+    }
+
     const validMemberships = await this.prisma.membership.findMany({
       where: {
         businessId: dto.businessId,
+        productType: null,
         status: { not: MembershipStatus.CANCELLED },
       },
       orderBy: { endDate: 'desc' },
@@ -3195,7 +3714,7 @@ export class SuperAdminService {
           ? productItems.map((p) => p.businessProductSubscriptionId)
           : (isTrial
               ? (await tx.businessProductSubscription.findMany({
-                  where: { businessId: dto.businessId },
+                  where: { businessId: dto.businessId, billingMode: 'WITH_MEMBERSHIP' },
                   select: { id: true },
                 })).map((s) => s.id)
               : []);
@@ -3427,14 +3946,50 @@ export class SuperAdminService {
 
     if (dto.startDate) {
       const parsedStart = new Date(dto.startDate);
-      const anchorDay = parsedStart.getUTCDate();
-      await this.prisma.business.update({
-        where: { id: membership.businessId },
-        data: { billingAnchorDay: anchorDay },
-      }).catch((e) => this.logger.warn(`[updateMembership] No se pudo actualizar billingAnchorDay: ${e.message}`));
-      if (updated.business) {
-        updated.business.billingAnchorDay = anchorDay;
+      const anchorDay = getManaguaDateParts(parsedStart).day;
+      if (membership.productType) {
+        await this.prisma.businessProductSubscription
+          .update({
+            where: {
+              businessId_productType: {
+                businessId: membership.businessId,
+                productType: membership.productType,
+              },
+            },
+            data: {
+              ownBillingAnchorDay: anchorDay,
+              ownPeriodStart: parsedStart,
+              ...(dto.endDate ? { ownPeriodEnd: new Date(dto.endDate) } : {}),
+            },
+          })
+          .catch((e) =>
+            this.logger.warn(`[updateMembership] No se pudo actualizar período OWN_PERIOD: ${e.message}`),
+          );
+      } else {
+        await this.prisma.business.update({
+          where: { id: membership.businessId },
+          data: { billingAnchorDay: anchorDay },
+        }).catch((e) => this.logger.warn(`[updateMembership] No se pudo actualizar billingAnchorDay: ${e.message}`));
+        if (updated.business) {
+          updated.business.billingAnchorDay = anchorDay;
+        }
       }
+    } else if (dto.endDate && membership.productType) {
+      await this.prisma.businessProductSubscription
+        .update({
+          where: {
+            businessId_productType: {
+              businessId: membership.businessId,
+              productType: membership.productType,
+            },
+          },
+          data: {
+            ownPeriodEnd: new Date(dto.endDate),
+          },
+        })
+        .catch((e) =>
+          this.logger.warn(`[updateMembership] No se pudo actualizar ownPeriodEnd: ${e.message}`),
+        );
     }
 
     this.logger.log(`[updateMembership] OK membresía actualizada id=${id}`);
@@ -3473,10 +4028,11 @@ export class SuperAdminService {
       });
     }
 
-    // Verificar si era la única membresía activa del negocio
+    // Verificar si era la única membresía activa del mismo ámbito (negocio o producto OWN_PERIOD)
     const otherActiveMemberships = await this.prisma.membership.count({
       where: {
         businessId: membership.businessId,
+        productType: membership.productType ?? null,
         id: { not: id },
         status: MembershipStatus.ACTIVE,
       },
@@ -3509,12 +4065,15 @@ export class SuperAdminService {
     await this.prisma.businessProductAuditLog.create({
       data: {
         businessId: membership.businessId,
-        productType: BusinessProductType.POS,
+        productType: membership.productType ?? BusinessProductType.POS,
         action: BusinessProductAction.DEACTIVATED,
         performedBy: currentUserId,
-        reason: `Anulación de membresía: ${dto.reason.trim()}`,
+        reason: membership.productType
+          ? `Anulación de pago de ${getProductDisplayName(membership.productType)}: ${dto.reason.trim()}`
+          : `Anulación de membresía: ${dto.reason.trim()}`,
         metadata: {
           membershipId: membership.id,
+          productType: membership.productType ?? null,
           voidedAt: new Date().toISOString(),
           voidReason: dto.reason.trim(),
           isOnlyActive,
@@ -3586,7 +4145,7 @@ export class SuperAdminService {
               },
             },
           },
-          orderBy: [{ paidAt: 'desc' }, { createdAt: 'desc' }],
+          orderBy: [{ paidAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
         },
         commercialAgreement: {
           include: {
@@ -3615,6 +4174,8 @@ export class SuperAdminService {
       paidAtIso: string;
       type: 'MEMBRESIA' | 'MANTENIMIENTO' | 'PRIMA' | 'CUOTA' | 'PAGO_UNICO';
       concept: string;
+      productType: string | null;
+      billingScope: 'MEMBERSHIP' | 'PRODUCT' | 'COMMERCIAL';
       period: { start: string; end: string } | null;
       products: Array<{
         id: string;
@@ -3659,16 +4220,7 @@ export class SuperAdminService {
 
       const products = (m.paymentProducts || []).map((pp: any) => {
         const pType = pp.businessProductSubscription?.productType || 'DESCONOCIDO';
-        const pName =
-          pType === 'DELIVERY'
-            ? 'Delivery'
-            : pType === 'POS'
-              ? 'POS'
-              : pType === 'CARTERA_COBRO'
-                ? 'Cartera de Cobro'
-                : pType === 'CITAS'
-                  ? 'Citas'
-                  : pType;
+        const pName = getProductDisplayName(pType);
         return {
           id: pp.id,
           subscriptionId: pp.businessProductSubscriptionId,
@@ -3681,13 +4233,22 @@ export class SuperAdminService {
         };
       });
 
+      const isProductPayment = Boolean(m.productType);
+      const conceptLabel = isProductPayment
+        ? `Producto: ${getProductDisplayName(m.productType)}`
+        : isMaintenance
+          ? 'Mantenimiento mensual'
+          : 'Membresía mensual';
+
       payments.push({
         id: m.id,
         source: 'MEMBERSHIP',
         paidAt: toManaguaDateString(paidDateObj),
         paidAtIso: paidDateObj.toISOString(),
         type: isMaintenance ? 'MANTENIMIENTO' : 'MEMBRESIA',
-        concept: isMaintenance ? 'Mantenimiento mensual' : 'Membresía mensual',
+        concept: conceptLabel,
+        productType: m.productType ?? null,
+        billingScope: isProductPayment ? 'PRODUCT' : 'MEMBERSHIP',
         period: {
           start: toManaguaDateString(new Date(m.startDate)),
           end: toManaguaDateString(new Date(m.endDate)),
@@ -3744,6 +4305,8 @@ export class SuperAdminService {
           paidAtIso: paidDateObj.toISOString(),
           type,
           concept,
+          productType: null,
+          billingScope: 'COMMERCIAL',
           period: null,
           products: [],
           paymentMethod: p.paymentMethod,
@@ -3818,6 +4381,12 @@ export class SuperAdminService {
     });
 
     const expiredMemberships = activeMemberships.filter((m) => {
+      if (m.productType) {
+        const endParts = getManaguaDateParts(m.endDate);
+        const dueDate = createManaguaDate(endParts.year, endParts.month, endParts.day, 0, 0, 0, 0);
+        const graceEndsAt = calculateGraceEndsAt(dueDate);
+        return targetDate >= graceEndsAt;
+      }
       const anchor =
         m.business?.billingAnchorDay ?? getManaguaDateParts(m.startDate).day;
       const dueDate = calculateDueDate(m.startDate, anchor);
@@ -3838,6 +4407,7 @@ export class SuperAdminService {
     let deactivatedProductsCount = 0;
     const affectedSubscriptionIds = new Set<string>();
     for (const m of expiredMemberships) {
+      if (m.productType) continue; // Productos OWN_PERIOD evalúan vencimiento en tiempo real sin perder su estado de contratado
       for (const p of m.paymentProducts) {
         affectedSubscriptionIds.add(p.businessProductSubscriptionId);
       }
@@ -3850,6 +4420,7 @@ export class SuperAdminService {
       });
 
       if (!sub || sub.status !== BusinessProductStatus.ACTIVE) continue;
+      if (normalizeProductBillingMode((sub as any).billingMode) === 'OWN_PERIOD') continue;
 
       if (sub.productType === BusinessProductType.DELIVERY && sub.business.businessType === BusinessType.EMPRESA_RIDERS) {
         continue;
@@ -4674,9 +5245,23 @@ export class SuperAdminService {
       }
     }
 
-    // 320a: Permitir al Superadmin editar tarifa y cupo de vendedores de PREVENTA
+    // 320a / 328a: Permitir al Superadmin editar tarifa y cupo de vendedores de PREVENTA (respeta OWN_PERIOD)
     let updatedPreventaSub: any = null;
     if (dto.preventaMonthlyFee !== undefined || dto.maxRouteSellers !== undefined) {
+      if (
+        dto.maxRouteSellers !== undefined &&
+        dto.maxRouteSellers !== null &&
+        (!Number.isInteger(dto.maxRouteSellers) ||
+          dto.maxRouteSellers < 1 ||
+          dto.maxRouteSellers > 4)
+      ) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_MAX_ROUTE_SELLERS',
+          message: 'El cupo de vendedores debe estar entre 1 y 4.',
+        });
+      }
       const existingPreventa = await this.prisma.businessProductSubscription.findUnique({
         where: {
           businessId_productType: {

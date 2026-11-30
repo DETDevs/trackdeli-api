@@ -2335,6 +2335,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePreordersSchema();
       await this.ensurePreorderDeliverySchema();
       await this.ensureOfflineLoginSettingsSchema();
+      await this.ensureProductOwnBillingSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
       await this.ensureQuotesSchema();
       await this.ensureQuoteReceiptLinksSchema();
@@ -5159,6 +5160,47 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 326a - Advertencia sincronizando esquema offline fase 1: ${err.message}`);
+    }
+  }
+
+  /**
+   * 328a - Cobro con fecha propia (OWN_PERIOD) por producto agregado en
+   * business_product_subscriptions y productType opcional en memberships.
+   * DDL idempotente con advisory lock 328001.
+   */
+  private async ensureProductOwnBillingSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(328001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "billingMode" VARCHAR(20) NOT NULL DEFAULT 'WITH_MEMBERSHIP';
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "ownBillingAnchorDay" INTEGER;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "ownPeriodStart" TIMESTAMP(3);
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "ownPeriodEnd" TIMESTAMP(3);
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "memberships"
+          ADD COLUMN IF NOT EXISTS "productType" "BusinessProductType";
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "memberships_businessId_productType_idx"
+          ON "memberships"("businessId", "productType");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(328001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 328a - Advertencia sincronizando esquema de cobro propio por producto: ${err.message}`);
     }
   }
 

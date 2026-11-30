@@ -61,9 +61,23 @@ export class ActivateProductDto {
   preventaMonthlyFee?: number;
 
   @IsOptional()
+  @IsNumber()
+  @Min(0)
+  monthlyPrice?: number;
+
+  @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(4)
   maxRouteSellers?: number;
+
+  @IsOptional()
+  @IsEnum(['WITH_MEMBERSHIP', 'OWN_PERIOD'])
+  billingMode?: 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
+
+  @IsOptional()
+  @IsString()
+  startsAt?: string;
 
   @IsOptional()
   @IsString()
