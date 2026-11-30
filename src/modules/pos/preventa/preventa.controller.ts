@@ -9,10 +9,12 @@ import {
   Post,
   Put,
   Query,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
@@ -28,6 +30,7 @@ import { PreventaCustomersService } from './preventa-customers.service';
 import { PreventaRoutesService } from './preventa-routes.service';
 import { PreventaCatalogService } from './preventa-catalog.service';
 import { PreventaOrdersService } from './preventa-orders.service';
+import { PreventaReportsService } from './preventa-reports.service';
 import { ReceiptLinksService } from '../receipt-links/receipt-links.service';
 import { CreateRouteSellerDto } from './dto/create-route-seller.dto';
 import { UpdateRouteSellerDto } from './dto/update-route-seller.dto';
@@ -55,7 +58,7 @@ import {
 } from './dto/preventa-order.dto';
 
 /**
- * 320a / 321a / 322a / 323a — Módulo de Preventa (sin WebBillingGuard).
+ * 320a / 321a / 322a / 323a / 324a — Módulo de Preventa (sin WebBillingGuard).
  */
 @SkipMembershipCheck()
 @SkipWebAdminAccess()
@@ -68,8 +71,28 @@ export class PreventaController {
     private readonly routesService: PreventaRoutesService,
     private readonly catalogService: PreventaCatalogService,
     private readonly ordersService: PreventaOrdersService,
+    private readonly reportsService: PreventaReportsService,
     private readonly receiptLinksService: ReceiptLinksService,
   ) {}
+
+  private sendReportResponse(
+    res: Response,
+    result: { json: any; xlsxBuffer?: Buffer; filename?: string },
+  ) {
+    if (result.xlsxBuffer) {
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${result.filename || 'reporte-preventa.xlsx'}"`,
+      );
+      res.send(result.xlsxBuffer);
+      return;
+    }
+    res.json(result.json);
+  }
 
   @Get('sellers')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
@@ -518,5 +541,136 @@ export class PreventaController {
       user.role,
       file,
     );
+  }
+
+  // ─── 324a: Reportes de preventa (JSON y Excel .xlsx, solo lectura) ───
+
+  @Get('reports/by-seller')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportBySeller(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('sellerId') sellerId?: string,
+    @Query('routeId') routeId?: string,
+    @Query('detail') detail?: string,
+    @Query('format') format?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    const result = await this.reportsService.getBySellerReport(
+      resolveBusinessId(user, qBid),
+      user,
+      { from, to, sellerId, routeId, detail, format },
+    );
+    this.sendReportResponse(res, result);
+  }
+
+  @Get('reports/visits')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportVisits(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('sellerId') sellerId?: string,
+    @Query('routeId') routeId?: string,
+    @Query('format') format?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    const result = await this.reportsService.getVisitsReport(
+      resolveBusinessId(user, qBid),
+      user,
+      { from, to, sellerId, routeId, format },
+    );
+    this.sendReportResponse(res, result);
+  }
+
+  @Get('reports/by-customer-route')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportByCustomerRoute(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('sellerId') sellerId?: string,
+    @Query('routeId') routeId?: string,
+    @Query('format') format?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    const result = await this.reportsService.getByCustomerRouteReport(
+      resolveBusinessId(user, qBid),
+      user,
+      { from, to, sellerId, routeId, format },
+    );
+    this.sendReportResponse(res, result);
+  }
+
+  @Get('reports/top-products')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportTopProducts(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('sellerId') sellerId?: string,
+    @Query('routeId') routeId?: string,
+    @Query('limit') limit?: string,
+    @Query('format') format?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    const result = await this.reportsService.getTopProductsReport(
+      resolveBusinessId(user, qBid),
+      user,
+      {
+        from,
+        to,
+        sellerId,
+        routeId,
+        limit: limit ? parseInt(limit, 10) : undefined,
+        format,
+      },
+    );
+    this.sendReportResponse(res, result);
+  }
+
+  @Get('reports/shortages')
+  @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportShortages(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('sellerId') sellerId?: string,
+    @Query('routeId') routeId?: string,
+    @Query('detail') detail?: string,
+    @Query('format') format?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    const result = await this.reportsService.getShortagesReport(
+      resolveBusinessId(user, qBid),
+      user,
+      { from, to, sellerId, routeId, detail, format },
+    );
+    this.sendReportResponse(res, result);
+  }
+
+  @Get('reports/my-summary')
+  @Roles(UserRole.PREVENTISTA)
+  async reportMySummary(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('routeId') routeId?: string,
+    @Query('format') format?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    const result = await this.reportsService.getMySummaryReport(
+      resolveBusinessId(user, qBid),
+      user,
+      { from, to, routeId, format },
+    );
+    this.sendReportResponse(res, result);
   }
 }

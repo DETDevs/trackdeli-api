@@ -11,6 +11,7 @@ import { PreventaCustomersService } from './preventa-customers.service';
 import { PreventaRoutesService } from './preventa-routes.service';
 import { PreventaCatalogService } from './preventa-catalog.service';
 import { PreventaOrdersService } from './preventa-orders.service';
+import { PreventaReportsService } from './preventa-reports.service';
 import { PreventaGuard } from './preventa.guard';
 
 @Module({
@@ -29,6 +30,7 @@ import { PreventaGuard } from './preventa.guard';
     PreventaRoutesService,
     PreventaCatalogService,
     PreventaOrdersService,
+    PreventaReportsService,
     PreventaGuard,
   ],
   exports: [
@@ -37,6 +39,7 @@ import { PreventaGuard } from './preventa.guard';
     PreventaRoutesService,
     PreventaCatalogService,
     PreventaOrdersService,
+    PreventaReportsService,
     PreventaGuard,
   ],
 })

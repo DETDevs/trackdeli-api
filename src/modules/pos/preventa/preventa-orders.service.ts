@@ -14,6 +14,7 @@ import { PushCategory } from '../push/push.constants';
 import { SalesService } from '../sales/sales.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { PreventaCustomersService } from './preventa-customers.service';
+import { formatBreakdownLabel } from './preventa-unit.util';
 import {
   BatchPreorderIdsDto,
   CancelPreorderDto,
@@ -88,7 +89,7 @@ export class PreventaOrdersService {
     private readonly customersService: PreventaCustomersService,
     private readonly pushService: PushService,
     private readonly salesService: SalesService,
-  ) {}
+  ) { }
 
   private async allocateNextOrderNumber(
     tx: Prisma.TransactionClient,
@@ -117,14 +118,14 @@ export class PreventaOrdersService {
       customerId: order.customerId,
       customer: order.customer
         ? {
-            id: order.customer.id,
-            name: order.customer.name,
-            contactName: order.customer.contactName ?? null,
-            phone: order.customer.phone ?? null,
-            whatsapp: order.customer.whatsapp ?? null,
-            address: order.customer.lastAddressText ?? null,
-            reference: order.customer.deliveryReference ?? null,
-          }
+          id: order.customer.id,
+          name: order.customer.name,
+          contactName: order.customer.contactName ?? null,
+          phone: order.customer.phone ?? null,
+          whatsapp: order.customer.whatsapp ?? null,
+          address: order.customer.lastAddressText ?? null,
+          reference: order.customer.deliveryReference ?? null,
+        }
         : undefined,
       routeId: order.routeId ?? null,
       routeName: order.route?.name ?? null,
@@ -171,18 +172,18 @@ export class PreventaOrdersService {
       })),
       ...(order.events
         ? {
-            events: order.events.map((ev: any) => ({
-              id: ev.id,
-              fromStatus: ev.fromStatus ?? null,
-              toStatus: ev.toStatus,
-              actorId: ev.actorId,
-              actorName: ev.actorName,
-              actorRole: ev.actorRole,
-              note: ev.note ?? null,
-              metadata: ev.metadata ?? null,
-              createdAt: ev.createdAt,
-            })),
-          }
+          events: order.events.map((ev: any) => ({
+            id: ev.id,
+            fromStatus: ev.fromStatus ?? null,
+            toStatus: ev.toStatus,
+            actorId: ev.actorId,
+            actorName: ev.actorName,
+            actorRole: ev.actorRole,
+            note: ev.note ?? null,
+            metadata: ev.metadata ?? null,
+            createdAt: ev.createdAt,
+          })),
+        }
         : {}),
       ...(extra?.warnings !== undefined ? { warnings: extra.warnings } : {}),
       ...(extra?.idempotentReplay !== undefined ? { idempotentReplay: extra.idempotentReplay } : {}),
@@ -324,7 +325,7 @@ export class PreventaOrdersService {
     paymentCondition: string,
     orderTotal: number,
     settings: any,
-  ): Promise<Array<{ code: string; message: string; [k: string]: any }>> {
+  ): Promise<Array<{ code: string; message: string;[k: string]: any }>> {
     if (paymentCondition !== 'CREDITO') {
       return [];
     }
@@ -352,7 +353,7 @@ export class PreventaOrdersService {
       overdueAmount: 0,
     };
 
-    const warnings: Array<{ code: string; message: string; [k: string]: any }> = [];
+    const warnings: Array<{ code: string; message: string;[k: string]: any }> = [];
 
     if (summary.overdueCount > 0) {
       if ((settings.creditPolicyOnOverdue || 'WARN').toUpperCase() === 'BLOCK') {
@@ -802,8 +803,8 @@ export class PreventaOrdersService {
           },
           dedupeKey: `pedido_preventa:${createdOrder.id}`,
         }),
-      ).catch(() => {});
-    } catch {}
+      ).catch(() => { });
+    } catch { }
 
     return this.formatOrder(createdOrder, {
       warnings: creditWarnings,
@@ -1686,9 +1687,9 @@ export class PreventaOrdersService {
     ]);
     const rawStatuses = query.statuses?.trim()
       ? query.statuses
-          .split(',')
-          .map((s) => s.trim().toUpperCase())
-          .filter((s) => allowedStatuses.has(s))
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => allowedStatuses.has(s))
       : ['PREPARING', 'READY'];
     const statusList = rawStatuses.length > 0 ? rawStatuses : ['PREPARING', 'READY'];
 
@@ -1828,13 +1829,7 @@ export class PreventaOrdersService {
         const breakdown = Array.from(entry.breakdownMap.values()).sort(
           (a, b) => b.unitsPerPresentation - a.unitsPerPresentation,
         );
-        const breakdownLabel = breakdown
-          .map((b) =>
-            b.unitsPerPresentation > 1
-              ? `${b.qty} ${b.unitName} de ${b.unitsPerPresentation}`
-              : `${b.qty} ${b.unitName}`,
-          )
-          .join(' + ');
+        const breakdownLabel = formatBreakdownLabel(breakdown);
 
         return {
           productId: entry.productId,
