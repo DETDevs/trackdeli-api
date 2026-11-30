@@ -10,6 +10,7 @@ import { JwtRefreshStrategy } from './strategies/jwt-refresh.strategy';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PosDevicesModule } from '../pos/devices/pos-devices.module';
 import { BusinessProductsModule } from '../business-products/business-products.module';
+import { AuditModule } from '../pos/audit/audit.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { BusinessProductsModule } from '../business-products/business-products.m
     NotificationsModule,
     PosDevicesModule,
     BusinessProductsModule,
+    AuditModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       useFactory: (config: ConfigService) => ({

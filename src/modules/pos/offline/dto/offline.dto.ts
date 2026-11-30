@@ -60,6 +60,11 @@ export class SyncOfflineSaleItemDto {
   @IsString()
   cashRegisterId?: string;
 
+  // 326a: Usuario (cajero/encargado) que registró la venta con sesión de PIN offline
+  @IsOptional()
+  @IsString()
+  offlineUserId?: string;
+
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => CreateSaleItemDto)

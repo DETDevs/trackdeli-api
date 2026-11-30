@@ -63,10 +63,29 @@ export class AuditService {
     if (typeof jsonSafeObj !== 'object' || jsonSafeObj === null) return jsonSafeObj;
     
     const clone = Array.isArray(jsonSafeObj) ? [...jsonSafeObj] : { ...jsonSafeObj };
-    const secretKeys = ['password', 'passwordHash', 'token', 'pin', 'managerPassword', 'accessToken', 'refreshToken'];
+    const secretKeys = [
+      'password',
+      'passwordHash',
+      'token',
+      'pin',
+      'pinHash',
+      'pinVerifier',
+      'deviceSecret',
+      'secretHash',
+      'managerPassword',
+      'accessToken',
+      'refreshToken',
+    ];
     
     for (const key of Object.keys(clone)) {
-      if (secretKeys.includes(key) || key.toLowerCase().includes('password') || key.toLowerCase().includes('token')) {
+      const lowerKey = key.toLowerCase();
+      if (
+        secretKeys.includes(key) ||
+        lowerKey.includes('password') ||
+        lowerKey.includes('token') ||
+        lowerKey.includes('secret') ||
+        lowerKey === 'pin'
+      ) {
         clone[key] = '***';
       } else if (typeof clone[key] === 'object' && clone[key] !== null) {
         clone[key] = this.sanitizeSecrets(clone[key]);

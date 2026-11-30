@@ -3,6 +3,7 @@ import { Throttle } from '@nestjs/throttler';
 import { UserRole } from '@prisma/client';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
+import { DevicePinLoginDto } from './dto/device-pin-login.dto';
 import { RegisterRiderDto } from './dto/register-rider.dto';
 import { SocialLoginDto } from './dto/social-login.dto';
 import { TokenResponseDto } from './dto/token-response.dto';
@@ -32,6 +33,13 @@ export class AuthController {
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   async login(@Body() dto: LoginDto, @Req() req: any): Promise<TokenResponseDto> {
     return this.authService.login(dto, req);
+  }
+
+  @Post('device-pin-login')
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  async devicePinLogin(@Body() dto: DevicePinLoginDto, @Req() req: any): Promise<TokenResponseDto> {
+    return this.authService.devicePinLogin(dto, req);
   }
 
   @Post('social-login')

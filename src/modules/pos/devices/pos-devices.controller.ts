@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Patch, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
@@ -15,6 +15,18 @@ import { UpdateDeviceDto } from './dto/update-device.dto';
 @Controller('pos/devices')
 export class PosDevicesController {
   constructor(private readonly service: PosDevicesService) {}
+
+  @Get('offline-credentials')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.VENDEDOR, UserRole.SUPERADMIN)
+  getOfflineCredentials(
+    @CurrentUser() user: JwtPayload,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-device-secret') deviceSecret?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    const businessId = resolveBusinessId(user, qBid);
+    return this.service.getOfflineCredentials(businessId, user, deviceId, deviceSecret);
+  }
 
   @Get()
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.CAJERO)

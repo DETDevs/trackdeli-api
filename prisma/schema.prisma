@@ -2370,6 +2370,9 @@ model BusinessProductSubscription {
   trialHours              Int?
   trialStartedAt          DateTime?
   trialEndsAt             DateTime?
+  // OFFLINE FASE 1 (326a):
+  offlineLoginEnabled     Boolean                @default(true)
+  maxOfflineDays          Int                    @default(3)
   // CARTERA_COBRO:
   carteraMonthlyFee       Decimal?               @db.Decimal(10, 2)
   // CITAS:

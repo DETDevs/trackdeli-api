@@ -2334,6 +2334,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePreventaRoutesAndVisitsSchema();
       await this.ensurePreordersSchema();
       await this.ensurePreorderDeliverySchema();
+      await this.ensureOfflineLoginSettingsSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
       await this.ensureQuotesSchema();
       await this.ensureQuoteReceiptLinksSchema();
@@ -5133,6 +5134,31 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 323a - Advertencia sincronizando esquema de entrega de preventa: ${err.message}`);
+    }
+  }
+
+  /**
+   * 326a - Offline fase 1: configuración por negocio en business_product_subscriptions
+   * (offlineLoginEnabled default true, maxOfflineDays default 3).
+   * DDL idempotente con advisory lock 326001.
+   */
+  private async ensureOfflineLoginSettingsSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(326001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "offlineLoginEnabled" BOOLEAN NOT NULL DEFAULT true;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "maxOfflineDays" INTEGER NOT NULL DEFAULT 3;
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(326001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 326a - Advertencia sincronizando esquema offline fase 1: ${err.message}`);
     }
   }
 

@@ -13,6 +13,33 @@ import { SentryExceptionCaptured } from '@sentry/nestjs';
 export class AllExceptionsFilter implements ExceptionFilter {
   private readonly logger = new Logger('ExceptionFilter');
 
+  private redactSensitive(value: any, depth = 0): any {
+    if (value === null || value === undefined || typeof value !== 'object' || depth > 5) {
+      return value;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.redactSensitive(item, depth + 1));
+    }
+    const sanitized: Record<string, any> = {};
+    for (const key of Object.keys(value)) {
+      const lower = key.toLowerCase();
+      if (
+        lower === 'pin' ||
+        lower.endsWith('pin') ||
+        lower.includes('password') ||
+        lower.includes('secret') ||
+        lower.includes('token') ||
+        lower.includes('verifier') ||
+        lower === 'authorization'
+      ) {
+        sanitized[key] = '[REDACTED]';
+      } else {
+        sanitized[key] = this.redactSensitive(value[key], depth + 1);
+      }
+    }
+    return sanitized;
+  }
+
   @SentryExceptionCaptured()
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
@@ -20,7 +47,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const request = ctx.getRequest();
 
     const userId = request.user?.sub ?? 'anon';
-    const bodyStr = request.body ? JSON.stringify(request.body) : '{}';
+    const bodyStr = request.body ? JSON.stringify(this.redactSensitive(request.body)) : '{}';
 
     let status: number;
     let message: any;

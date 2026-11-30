@@ -1,23 +1,33 @@
-import { Injectable, UnauthorizedException, Logger, NotFoundException, ConflictException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, UnauthorizedException, Logger, NotFoundException, ConflictException, BadRequestException, ForbiddenException, HttpException, HttpStatus } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { LoginDto } from './dto/login.dto';
+import { DevicePinLoginDto } from './dto/device-pin-login.dto';
 import { TokenResponseDto } from './dto/token-response.dto';
 import { RegisterRiderDto } from './dto/register-rider.dto';
 import { SocialLoginDto } from './dto/social-login.dto';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
-import { User, AuthProvider, BusinessProductType, UserRole } from '@prisma/client';
+import { User, AuthProvider, BusinessProductStatus, BusinessProductType, PosDeviceStatus, UserRole } from '@prisma/client';
 import { FirebaseService } from '../notifications/firebase.service';
 import { PosDevicesService } from '../pos/devices/pos-devices.service';
 import { BusinessProductsService } from '../business-products/business-products.service';
+import { AuditService } from '../pos/audit/audit.service';
+import { hashDeviceSecret, timingSafeHexEqual } from '../pos/devices/offline-pin-crypto.util';
 import { getSalonLabels, resolveSalonProfile } from '../pos/salon/salon-profile.util';
 import { computeBusinessMembershipBilling, computeBusinessCoverage, resolveBusinessCoverage, isNonBillingAccountType } from '../superadmin/utils/membership-billing.util';
+
+const DEVICE_PIN_MAX_ATTEMPTS = 5;
+const DEVICE_PIN_LOCK_MS = 5 * 60 * 1000; // 5 minutos
 
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+  private readonly devicePinAttempts = new Map<
+    string,
+    { count: number; firstAt: number; lockedUntil: number }
+  >();
 
   constructor(
     private prisma: PrismaService,
@@ -26,7 +36,64 @@ export class AuthService {
     private firebaseService: FirebaseService,
     private posDevicesService: PosDevicesService,
     private businessProductsService: BusinessProductsService,
+    private auditService: AuditService,
   ) {}
+
+  private checkDevicePinLock(keys: string[]) {
+    const now = Date.now();
+    for (const key of keys) {
+      const entry = this.devicePinAttempts.get(key);
+      if (!entry) continue;
+      if (entry.lockedUntil > now) {
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            error: 'Too Many Requests',
+            code: 'PIN_LOCKED',
+            message: 'Demasiados intentos. Esperá 5 minutos.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      if (now - entry.firstAt > DEVICE_PIN_LOCK_MS) {
+        this.devicePinAttempts.delete(key);
+      }
+    }
+  }
+
+  private recordDevicePinFailure(keys: string[]): boolean {
+    const now = Date.now();
+    let triggeredLock = false;
+
+    if (this.devicePinAttempts.size > 5000) {
+      for (const [k, v] of this.devicePinAttempts.entries()) {
+        if (v.lockedUntil <= now && now - v.firstAt > DEVICE_PIN_LOCK_MS) {
+          this.devicePinAttempts.delete(k);
+        }
+      }
+    }
+
+    for (const key of keys) {
+      const existing = this.devicePinAttempts.get(key);
+      if (!existing || now - existing.firstAt > DEVICE_PIN_LOCK_MS) {
+        this.devicePinAttempts.set(key, { count: 1, firstAt: now, lockedUntil: 0 });
+      } else {
+        existing.count += 1;
+        if (existing.count >= DEVICE_PIN_MAX_ATTEMPTS) {
+          existing.lockedUntil = now + DEVICE_PIN_LOCK_MS;
+          triggeredLock = true;
+        }
+        this.devicePinAttempts.set(key, existing);
+      }
+    }
+    return triggeredLock;
+  }
+
+  private clearDevicePinFailures(keys: string[]) {
+    for (const key of keys) {
+      this.devicePinAttempts.delete(key);
+    }
+  }
 
   async validateUser(email: string, password: string): Promise<User | null> {
     const user = await this.prisma.user.findUnique({
@@ -386,6 +453,334 @@ export class AuthService {
         email: user.email,
         role: user.role,
         businessId: activeBusinessId || user.businessId,
+        phone: user.phone,
+        vehicleType: user.vehicleType,
+        vehiclePlate: user.vehiclePlate,
+        vehicleColor: user.vehicleColor,
+        vehiclePhotoUrl: user.vehiclePhotoUrl,
+        profilePhotoUrl: user.profilePhotoUrl,
+        isAvailable: user.isAvailable,
+        profileComplete: user.profileComplete,
+        business: businessData,
+        salonProfile,
+        salonLabels,
+      },
+      branches,
+      trial: trialData,
+    };
+  }
+
+  /**
+   * 326a — Inicio de sesión con PIN en una computadora DESKTOP vinculada.
+   * Valida dispositivo activo + secreto + usuario activo + membresía/prueba + PIN,
+   * con límite de 5 intentos / bloqueo de 5 minutos y auditoría LOGIN_PIN (sin registrar PIN ni secreto).
+   */
+  async devicePinLogin(dto: DevicePinLoginDto, req?: any): Promise<TokenResponseDto> {
+    const cleanDeviceId = (dto.deviceId || '').trim();
+    const cleanDeviceSecret = (dto.deviceSecret || '').trim();
+    const cleanUserId = (dto.userId || '').trim();
+    const cleanPin = (dto.pin || '').trim();
+    const ipAddress = req?.ip || req?.connection?.remoteAddress || undefined;
+
+    const limiterKeys = [`user:${cleanUserId}`, `device:${cleanDeviceId}`];
+    this.checkDevicePinLock(limiterKeys);
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: cleanUserId },
+    });
+
+    if (!user) {
+      const locked = this.recordDevicePinFailure(limiterKeys);
+      if (locked) {
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            error: 'Too Many Requests',
+            code: 'PIN_LOCKED',
+            message: 'Demasiados intentos. Esperá 5 minutos.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'Unauthorized',
+        code: 'INVALID_PIN',
+        message: 'PIN incorrecto.',
+      });
+    }
+
+    if (!user.isActive) {
+      throw new UnauthorizedException('Usuario inactivo');
+    }
+
+    if (
+      user.role !== UserRole.ENCARGADO &&
+      user.role !== UserRole.CAJERO &&
+      user.role !== UserRole.VENDEDOR
+    ) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'ROLE_NOT_ALLOWED_OFFLINE',
+        message: 'Tu rol no tiene acceso de entrada con PIN en computadora.',
+      });
+    }
+
+    const candidateDevices = await this.prisma.posDevice.findMany({
+      where: {
+        deviceId: cleanDeviceId,
+        category: 'DESKTOP',
+      },
+    });
+
+    let matchedDevice: (typeof candidateDevices)[number] | null = null;
+    for (const dev of candidateDevices) {
+      if (await this.canAccessBusiness(user, dev.businessId)) {
+        matchedDevice = dev;
+        break;
+      }
+    }
+
+    if (!matchedDevice) {
+      const locked = this.recordDevicePinFailure(limiterKeys);
+      if (locked) {
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            error: 'Too Many Requests',
+            code: 'PIN_LOCKED',
+            message: 'Demasiados intentos. Esperá 5 minutos.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_NOT_REGISTERED',
+        message: 'Esta computadora no está registrada en este negocio.',
+      });
+    }
+
+    if (matchedDevice.status !== PosDeviceStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_REVOKED',
+        message: 'Este dispositivo ha sido revocado. Contacta al administrador para reactivarlo.',
+      });
+    }
+
+    const providedSecretHash = hashDeviceSecret(cleanDeviceSecret);
+    if (!matchedDevice.secretHash || !timingSafeHexEqual(providedSecretHash, matchedDevice.secretHash)) {
+      const locked = this.recordDevicePinFailure(limiterKeys);
+      if (locked) {
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            error: 'Too Many Requests',
+            code: 'PIN_LOCKED',
+            message: 'Demasiados intentos. Esperá 5 minutos.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'INVALID_DEVICE_SECRET',
+        message: 'Las credenciales de esta computadora no son válidas.',
+      });
+    }
+
+    const activeBusinessId = matchedDevice.businessId;
+
+    const business = await this.prisma.business.findUnique({
+      where: { id: activeBusinessId },
+      select: { id: true, isActive: true, accountType: true },
+    });
+    if (!business?.isActive) {
+      throw new ForbiddenException('Negocio inactivo');
+    }
+
+    // Mismas validaciones de membresía / cobertura que el flujo normal de POS
+    const coverage = await resolveBusinessCoverage(this.prisma, activeBusinessId);
+    if (coverage.isCommercialBlocked) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.PAYMENT_REQUIRED,
+          error: 'COMMERCIAL_PAYMENT_OVERDUE',
+          code: 'COMMERCIAL_PAYMENT_OVERDUE',
+          message:
+            coverage.blockMessage ||
+            'Tenés una cuota vencida. Contactá a NEXOL para regularizar.',
+        },
+        HttpStatus.PAYMENT_REQUIRED,
+      );
+    }
+
+    if (coverage.source && !coverage.isCovered) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.PAYMENT_REQUIRED,
+          error: coverage.isMaintenancePlan ? 'MAINTENANCE_EXPIRED' : 'MEMBERSHIP_EXPIRED',
+          ...(coverage.isMaintenancePlan ? { code: 'MAINTENANCE_OVERDUE' } : {}),
+          message:
+            coverage.isMaintenancePlan && coverage.blockMessage
+              ? coverage.blockMessage
+              : 'Mantenimiento o membresía vencida. Contactá a NEXOL para regularizar.',
+        },
+        HttpStatus.PAYMENT_REQUIRED,
+      );
+    }
+
+    const posSub = await this.prisma.businessProductSubscription.findUnique({
+      where: {
+        businessId_productType: {
+          businessId: activeBusinessId,
+          productType: BusinessProductType.POS,
+        },
+      },
+    });
+
+    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'MODULE_NOT_ENABLED',
+        message: 'El módulo POS no está habilitado para este negocio. Contacta a TrackDeli.',
+      });
+    }
+
+    if (posSub.offlineLoginEnabled === false) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'OFFLINE_LOGIN_DISABLED',
+        message: 'El inicio de sesión sin internet está deshabilitado para este negocio.',
+      });
+    }
+
+    let trialData: { endsAt: string | null; serverNow: string; remainingSeconds: number | null } | null = null;
+    let maxExpiresAt: Date | null = null;
+    const isNonBilling = isNonBillingAccountType(business.accountType);
+
+    if (!isNonBilling && posSub.trialHours !== null && posSub.trialHours >= 1) {
+      const now = new Date();
+      if (posSub.trialEndsAt && now >= posSub.trialEndsAt && !coverage.isCovered) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'TRIAL_EXPIRED',
+          message: 'La prueba de este negocio terminó. Contactá a NEXOL para continuar.',
+        });
+      }
+      if (posSub.trialEndsAt) {
+        maxExpiresAt = posSub.trialEndsAt;
+      }
+      const remainingSeconds = posSub.trialEndsAt
+        ? Math.max(0, Math.floor((posSub.trialEndsAt.getTime() - now.getTime()) / 1000))
+        : posSub.trialHours * 3600;
+      trialData = {
+        endsAt: posSub.trialEndsAt ? posSub.trialEndsAt.toISOString() : null,
+        serverNow: now.toISOString(),
+        remainingSeconds,
+      };
+    }
+
+    // Verificar PIN personal del usuario (nunca loguear el PIN)
+    const isPinValid = Boolean(user.pinHash) && (await bcrypt.compare(cleanPin, user.pinHash!));
+    if (!isPinValid) {
+      const locked = this.recordDevicePinFailure(limiterKeys);
+      this.logger.warn(
+        `[devicePinLogin] PIN inválido para userId=${user.id} deviceId=${matchedDevice.deviceId} businessId=${activeBusinessId}`,
+      );
+      if (locked) {
+        throw new HttpException(
+          {
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            error: 'Too Many Requests',
+            code: 'PIN_LOCKED',
+            message: 'Demasiados intentos. Esperá 5 minutos.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'Unauthorized',
+        code: 'INVALID_PIN',
+        message: 'PIN incorrecto.',
+      });
+    }
+
+    // Éxito: limpiar intentos fallidos, actualizar dispositivo y registrar auditoría LOGIN_PIN
+    this.clearDevicePinFailures(limiterKeys);
+
+    await this.prisma.posDevice.update({
+      where: { id: matchedDevice.id },
+      data: {
+        lastSeenAt: new Date(),
+        lastUserId: user.id,
+      },
+    });
+
+    await this.auditService.record({
+      businessId: activeBusinessId,
+      userId: user.id,
+      userRole: user.role,
+      action: 'LOGIN_PIN',
+      entityType: 'PosDevice',
+      entityId: matchedDevice.id,
+      terminalId: matchedDevice.deviceId,
+      reason: 'Inicio de sesión con PIN en computadora vinculada',
+      ipAddress,
+    });
+
+    this.logger.log(
+      `[devicePinLogin] OK userId=${user.id} role=${user.role} businessId=${activeBusinessId} deviceId=${matchedDevice.deviceId}`,
+    );
+
+    const payload: JwtPayload = {
+      sub: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      businessId: activeBusinessId,
+      phone: user.phone,
+      vehicleType: user.vehicleType,
+      vehiclePlate: user.vehiclePlate,
+      vehicleColor: user.vehicleColor,
+      vehiclePhotoUrl: user.vehiclePhotoUrl,
+      profilePhotoUrl: user.profilePhotoUrl,
+      isAvailable: user.isAvailable,
+      profileComplete: user.profileComplete,
+    };
+
+    const tokens = this.generateTokens(payload, maxExpiresAt);
+
+    let businessData: any = null;
+    let salonProfile = 'RESTAURANTE';
+    let salonLabels = getSalonLabels('RESTAURANTE');
+    const bRes = await this.buildBusinessData(activeBusinessId);
+    if (bRes) {
+      businessData = bRes.businessData;
+      salonProfile = bRes.salonProfile;
+      salonLabels = bRes.salonLabels;
+    }
+
+    const branches = await this.getUserBranches(user);
+
+    return {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        businessId: activeBusinessId,
         phone: user.phone,
         vehicleType: user.vehicleType,
         vehiclePlate: user.vehiclePlate,

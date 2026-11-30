@@ -15,6 +15,7 @@ import {
   UserRole,
 } from '@prisma/client';
 import * as crypto from 'crypto';
+import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -24,6 +25,15 @@ import { RegisterWebDeviceDto } from './dto/register-web-device.dto';
 import { PairMobileDeviceDto } from './dto/pair-mobile-device.dto';
 import { PushService } from '../push/push.service';
 import { PushCategory } from '../push/push.constants';
+import { PosAction, PosPermissionsService } from '../permissions/permissions.service';
+import { PoliciesService } from '../policies/policies.service';
+import {
+  deriveDevicePinVerifier,
+  generateDeviceSecret,
+  hashDeviceSecret,
+  signOfflineCredentialsBundle,
+  timingSafeHexEqual,
+} from './offline-pin-crypto.util';
 
 @Injectable()
 export class PosDevicesService {
@@ -33,6 +43,9 @@ export class PosDevicesService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     private readonly pushService: PushService,
+    private readonly configService: ConfigService,
+    private readonly permissionsService: PosPermissionsService,
+    private readonly policiesService: PoliciesService,
   ) {}
 
   /**
@@ -1194,6 +1207,254 @@ export class PosDevicesService {
       businessId: result.businessId,
       businessName: result.businessName,
       deviceSecret: result.deviceSecret,
+    };
+  }
+
+  /**
+   * 326a — Emite el paquete firmado de credenciales offline para una computadora
+   * DESKTOP registrada y activa del negocio.
+   */
+  async getOfflineCredentials(
+    businessId: string,
+    actor: JwtPayload,
+    rawDeviceId?: string,
+    rawDeviceSecret?: string,
+  ) {
+    const cleanDeviceId = (rawDeviceId || '').trim();
+    if (!cleanDeviceId) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_ID_REQUIRED',
+        message: 'Se requiere identificar la computadora para obtener credenciales sin conexión.',
+      });
+    }
+
+    const posSub = await this.prisma.businessProductSubscription.findUnique({
+      where: {
+        businessId_productType: {
+          businessId,
+          productType: BusinessProductType.POS,
+        },
+      },
+      select: {
+        id: true,
+        status: true,
+        offlineLoginEnabled: true,
+        maxOfflineDays: true,
+      },
+    });
+
+    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'MODULE_NOT_ENABLED',
+        message: 'El módulo POS no está habilitado para este negocio.',
+      });
+    }
+
+    if (posSub.offlineLoginEnabled === false) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'OFFLINE_LOGIN_DISABLED',
+        message: 'El inicio de sesión sin internet está deshabilitado para este negocio.',
+      });
+    }
+
+    const device = await this.prisma.posDevice.findUnique({
+      where: {
+        businessId_deviceId: {
+          businessId,
+          deviceId: cleanDeviceId,
+        },
+      },
+    });
+
+    if (!device || device.category !== 'DESKTOP') {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_NOT_REGISTERED',
+        message: 'Esta computadora no está registrada en este negocio.',
+      });
+    }
+
+    if (device.status !== PosDeviceStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_REVOKED',
+        message: 'Este dispositivo ha sido revocado. Contacta al administrador para reactivarlo.',
+      });
+    }
+
+    // Validar o aprovisionar el secreto único de la computadora de escritorio
+    const cleanHeaderSecret = (rawDeviceSecret || '').trim();
+    let effectiveSecretHash = device.secretHash || null;
+    let provisionedSecret: string | null = null;
+
+    if (effectiveSecretHash && cleanHeaderSecret) {
+      const providedHash = hashDeviceSecret(cleanHeaderSecret);
+      if (!timingSafeHexEqual(providedHash, effectiveSecretHash)) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'INVALID_DEVICE_SECRET',
+          message: 'Las credenciales de esta computadora no son válidas.',
+        });
+      }
+      await this.prisma.posDevice.update({
+        where: { id: device.id },
+        data: { lastSeenAt: new Date(), lastUserId: actor.sub },
+      });
+    } else {
+      const generated = generateDeviceSecret();
+      effectiveSecretHash = generated.secretHash;
+      provisionedSecret = generated.secret;
+      await this.prisma.posDevice.update({
+        where: { id: device.id },
+        data: {
+          secretHash: effectiveSecretHash,
+          lastSeenAt: new Date(),
+          lastUserId: actor.sub,
+        },
+      });
+    }
+
+    const desktopRoles: UserRole[] = [
+      UserRole.ENCARGADO,
+      UserRole.CAJERO,
+      UserRole.VENDEDOR,
+    ];
+
+    const [localUsers, businessInfo, policies] = await Promise.all([
+      this.prisma.user.findMany({
+        where: {
+          businessId,
+          isActive: true,
+          role: { in: desktopRoles },
+        },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          pinHash: true,
+        },
+        orderBy: [{ role: 'asc' }, { name: 'asc' }],
+      }),
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { id: true, name: true, organizationId: true },
+      }),
+      this.policiesService.get(businessId),
+    ]);
+
+    // Incluir encargados activos con acceso multi-sucursal a este negocio
+    const usersById = new Map<
+      string,
+      { id: string; name: string; email: string; role: UserRole; pinHash: string | null }
+    >();
+    for (const u of localUsers) {
+      usersById.set(u.id, u);
+    }
+
+    if (businessInfo?.organizationId) {
+      const accesses = await this.prisma.userBusinessAccess.findMany({
+        where: {
+          businessId,
+          user: {
+            isActive: true,
+            role: UserRole.ENCARGADO,
+            business: { organizationId: businessInfo.organizationId },
+          },
+        },
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+              pinHash: true,
+            },
+          },
+        },
+      });
+      for (const acc of accesses) {
+        if (acc.user && !usersById.has(acc.user.id)) {
+          usersById.set(acc.user.id, acc.user);
+        }
+      }
+    }
+
+    const allActions = Object.values(PosAction);
+    const credentialUsers = await Promise.all(
+      Array.from(usersById.values()).map(async (u) => {
+        const permissions: Record<string, boolean> = {};
+        const allowedActions: string[] = [];
+        for (const action of allActions) {
+          const allowed = this.permissionsService.can(u.role, action, policies);
+          permissions[action] = allowed;
+          if (allowed) allowedActions.push(action);
+        }
+
+        const pinVerifier = u.pinHash
+          ? await deriveDevicePinVerifier({
+              userPinHash: u.pinHash,
+              businessId,
+              deviceId: device.deviceId,
+              userId: u.id,
+              deviceSecretHash: effectiveSecretHash!,
+            })
+          : null;
+
+        return {
+          userId: u.id,
+          name: u.name,
+          email: u.email,
+          role: u.role,
+          hasPin: Boolean(pinVerifier),
+          pinVerifier,
+          allowedActions,
+          permissions,
+        };
+      }),
+    );
+
+    const maxOfflineDays = Math.min(15, Math.max(1, Number(posSub.maxOfflineDays ?? 3)));
+    const issuedAtDate = new Date();
+    const expiresAtDate = new Date(issuedAtDate.getTime() + maxOfflineDays * 24 * 60 * 60 * 1000);
+    const issuedAt = issuedAtDate.toISOString();
+    const expiresAt = expiresAtDate.toISOString();
+
+    const signedPayload = {
+      version: 1,
+      businessId,
+      deviceId: device.deviceId,
+      issuedAt,
+      expiresAt,
+      maxOfflineDays,
+      users: credentialUsers,
+    };
+
+    const signingSecret =
+      this.configService.get<string>('OFFLINE_CREDENTIALS_SECRET') ||
+      this.configService.get<string>('JWT_SECRET') ||
+      'trackdeli-offline-fallback-key';
+    const { signatureAlg, signature } = signOfflineCredentialsBundle(signedPayload, signingSecret);
+
+    this.logger.log(
+      `[getOfflineCredentials] Credenciales emitidas para businessId=${businessId} deviceId=${device.deviceId} users=${credentialUsers.length} maxOfflineDays=${maxOfflineDays}`,
+    );
+
+    return {
+      ...signedPayload,
+      ...(provisionedSecret ? { deviceSecret: provisionedSecret } : {}),
+      signatureAlg,
+      signature,
     };
   }
 }

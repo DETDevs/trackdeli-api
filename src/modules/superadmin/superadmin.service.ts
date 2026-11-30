@@ -4323,6 +4323,57 @@ export class SuperAdminService {
       );
     }
 
+    // 326a: Configuración de inicio de sesión sin internet por negocio
+    if (dto.offlineLoginEnabled !== undefined || dto.maxOfflineDays !== undefined) {
+      if (
+        dto.maxOfflineDays !== undefined &&
+        (!Number.isInteger(dto.maxOfflineDays) || dto.maxOfflineDays < 1 || dto.maxOfflineDays > 15)
+      ) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_MAX_OFFLINE_DAYS',
+          message: 'El límite de días sin conexión debe estar entre 1 y 15.',
+        });
+      }
+
+      const prevOfflineLoginEnabled = (updatedSub as any).offlineLoginEnabled ?? true;
+      const prevMaxOfflineDays = (updatedSub as any).maxOfflineDays ?? 3;
+      const nextOfflineLoginEnabled =
+        dto.offlineLoginEnabled !== undefined ? dto.offlineLoginEnabled : prevOfflineLoginEnabled;
+      const nextMaxOfflineDays =
+        dto.maxOfflineDays !== undefined ? dto.maxOfflineDays : prevMaxOfflineDays;
+
+      updatedSub = await this.prisma.businessProductSubscription.update({
+        where: { id: sub.id },
+        data: {
+          offlineLoginEnabled: nextOfflineLoginEnabled,
+          maxOfflineDays: nextMaxOfflineDays,
+        },
+      });
+
+      await this.auditService.record({
+        businessId,
+        userId: actorUser?.sub || 'system-superadmin',
+        userRole: actorUser?.role || 'SUPERADMIN',
+        action: 'OFFLINE_LOGIN_SETTINGS_CHANGED',
+        entityType: 'BusinessProductSubscription',
+        entityId: sub.id,
+        before: {
+          offlineLoginEnabled: prevOfflineLoginEnabled,
+          maxOfflineDays: prevMaxOfflineDays,
+        },
+        after: {
+          offlineLoginEnabled: nextOfflineLoginEnabled,
+          maxOfflineDays: nextMaxOfflineDays,
+        },
+      });
+
+      this.logger.log(
+        `[updatePosSubscription] Configuración offline de businessId=${businessId} cambiada: offlineLoginEnabled=${nextOfflineLoginEnabled}, maxOfflineDays=${nextMaxOfflineDays}`,
+      );
+    }
+
     if (
       dto.webAdminEnabled !== undefined ||
       dto.webBillingEnabled !== undefined ||

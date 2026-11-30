@@ -69,4 +69,14 @@ export class UpdatePosSubscriptionDto {
   @Min(1)
   @Max(500)
   maxRouteSellers?: number | null;
+
+  @IsOptional()
+  @IsBoolean()
+  offlineLoginEnabled?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(15)
+  maxOfflineDays?: number;
 }

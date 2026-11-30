@@ -263,6 +263,41 @@ export class OfflineService {
           const assignedInvoiceCounter = Number(invoiceRows[0].invoiceCounter) - 1;
           const invoiceNumber = `${invoiceRows[0].invoicePrefix}-${String(assignedInvoiceCounter).padStart(4, "0")}`;
 
+          // 326a: Si la venta offline se hizo con sesión de PIN, atribuirla a offlineUserId
+          let effectiveCashierId = cashierId;
+          let offlineUserReviewReason: string | null = null;
+
+          if (saleDto.offlineUserId && saleDto.offlineUserId.trim()) {
+            const targetOfflineUserId = saleDto.offlineUserId.trim();
+            const offlineUser = await tx.user.findUnique({
+              where: { id: targetOfflineUserId },
+              select: { id: true, businessId: true, isActive: true, role: true },
+            });
+
+            let belongsToBusiness = Boolean(offlineUser && offlineUser.businessId === businessId);
+            if (!belongsToBusiness && offlineUser && offlineUser.role === UserRole.ENCARGADO) {
+              const branchAccess = await tx.userBusinessAccess.findUnique({
+                where: {
+                  userId_businessId: {
+                    userId: offlineUser.id,
+                    businessId,
+                  },
+                },
+                select: { id: true },
+              });
+              belongsToBusiness = Boolean(branchAccess);
+            }
+
+            if (belongsToBusiness && offlineUser) {
+              effectiveCashierId = offlineUser.id;
+              if (!offlineUser.isActive) {
+                offlineUserReviewReason = 'Usuario desactivado';
+              }
+            } else {
+              offlineUserReviewReason = 'Usuario offline no pertenece al negocio';
+            }
+          }
+
           const rawItemsForCalc: RawSaleItemCalculationInput[] = [];
           const lineCostData: Array<{
             unitCost: number | null;
@@ -395,7 +430,7 @@ export class OfflineService {
                         data: {
                           businessId,
                           productId: compProd.id,
-                          userId: cashierId,
+                          userId: effectiveCashierId,
                           type: "VENTA",
                           quantity: -a.quantity,
                           stockBefore: expectedStock,
@@ -412,7 +447,7 @@ export class OfflineService {
                         data: {
                           businessId,
                           productId: compProd.id,
-                          userId: cashierId,
+                          userId: effectiveCashierId,
                           type: "VENTA",
                           quantity: -allocRes.unallocatedQty,
                           stockBefore: expectedStock,
@@ -467,7 +502,7 @@ export class OfflineService {
                       data: {
                         businessId,
                         productId: compProd.id,
-                        userId: cashierId,
+                        userId: effectiveCashierId,
                         type: "VENTA",
                         quantity: -deductQty,
                         stockBefore: expectedStock,
@@ -517,7 +552,7 @@ export class OfflineService {
                     data: {
                       businessId,
                       productId: product.id,
-                      userId: cashierId,
+                      userId: effectiveCashierId,
                       type: "VENTA",
                       quantity: -a.quantity,
                       stockBefore: expectedStock,
@@ -534,7 +569,7 @@ export class OfflineService {
                     data: {
                       businessId,
                       productId: product.id,
-                      userId: cashierId,
+                      userId: effectiveCashierId,
                       type: "VENTA",
                       quantity: -allocRes.unallocatedQty,
                       stockBefore: expectedStock,
@@ -589,7 +624,7 @@ export class OfflineService {
                   data: {
                     businessId,
                     productId: product.id,
-                    userId: cashierId,
+                    userId: effectiveCashierId,
                     type: "VENTA",
                     quantity: -baseQty,
                     stockBefore: expectedStock,
@@ -787,7 +822,7 @@ export class OfflineService {
             if (cleanDeviceId) {
               coveringWhere.deviceId = cleanDeviceId;
             } else {
-              coveringWhere.cashierId = cashierId;
+              coveringWhere.cashierId = effectiveCashierId;
             }
 
             const coveringReg = await tx.cashRegister.findFirst({
@@ -877,7 +912,7 @@ export class OfflineService {
                   data: {
                     status: 'CHARGED',
                     chargedAt: validOccurredAt,
-                    chargedById: cashierId,
+                    chargedById: effectiveCashierId,
                   },
                 });
                 const ticketItems = await tx.presaleTicketItem.findMany({
@@ -896,6 +931,13 @@ export class OfflineService {
               needsReview = true;
               reviewReason = `Ticket ${saleDto.presaleTicketId} no encontrado en el servidor`;
             }
+          }
+
+          if (offlineUserReviewReason) {
+            needsReview = true;
+            reviewReason = reviewReason
+              ? `${reviewReason} · ${offlineUserReviewReason}`
+              : offlineUserReviewReason;
           }
 
           if (needsReview) {
@@ -1012,7 +1054,7 @@ export class OfflineService {
             data: {
               businessId,
               cashRegisterId,
-              cashierId,
+              cashierId: effectiveCashierId,
               invoiceNumber,
               invoiceDate: validOccurredAt,
               occurredAt: validOccurredAt,
@@ -1083,7 +1125,7 @@ export class OfflineService {
                     exchangeRate: 1,
                     amountBase: total,
                     shiftId: cashRegisterId,
-                    createdById: cashierId,
+                    createdById: effectiveCashierId,
                   },
                 ],
               },
@@ -1151,7 +1193,7 @@ export class OfflineService {
             await tx.posAuditLog.create({
               data: {
                 businessId,
-                userId: cashierId,
+                userId: effectiveCashierId,
                 userRole: 'CAJERO',
                 action: 'VENTA_OFFLINE_CREDITO_DISCREPANCIA',
                 entityType: 'Sale',
@@ -1166,7 +1208,7 @@ export class OfflineService {
             await tx.posAuditLog.create({
               data: {
                 businessId,
-                userId: cashierId,
+                userId: effectiveCashierId,
                 userRole: 'CAJERO',
                 action: 'VENTA_OFFLINE_STOCK_NEGATIVO',
                 entityType: 'Sale',
