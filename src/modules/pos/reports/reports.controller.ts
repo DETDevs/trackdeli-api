@@ -1,4 +1,5 @@
-import { Controller, Get, Query, Res, UseGuards } from "@nestjs/common";
+import { BadRequestException, Controller, Get, Query, Res, UseGuards } from "@nestjs/common";
+import { Response } from "express";
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard";
 import { PosGuard } from "../../../common/guards/pos.guard";
 import { RolesGuard } from "../../../common/guards/roles.guard";
@@ -78,6 +79,52 @@ export class ReportsController {
   @Get("stock-alerts")
   stockAlerts(@CurrentUser() user: JwtPayload, @Query("businessId") qBid?: string) {
     return this.service.getStockAlerts(resolveBusinessId(user, qBid));
+  }
+
+  /**
+   * 333a — Reporte "Valor del inventario" (solo lectura; ENCARGADO y SUPERADMIN).
+   * Soporta filtros opcionales categoryId, search y format=json|xlsx.
+   */
+  @Get("inventory-value")
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async inventoryValue(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query("categoryId") categoryId?: string,
+    @Query("search") search?: string,
+    @Query("format") format?: string,
+    @Query("businessId") qBid?: string,
+  ) {
+    const businessId = resolveBusinessId(user, qBid);
+    const fmt = (format || "json").trim().toLowerCase();
+    if (fmt !== "json" && fmt !== "xlsx") {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: "Bad Request",
+        code: "INVALID_FORMAT",
+        message: "Formato no válido. Usá json o xlsx.",
+      });
+    }
+
+    if (fmt === "xlsx") {
+      const { filename, buffer } = await this.service.exportInventoryValueXlsx(businessId, {
+        categoryId,
+        search,
+      });
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      );
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.send(buffer);
+      return;
+    }
+
+    const report = await this.service.getInventoryValueReport(businessId, {
+      categoryId,
+      search,
+    });
+    res.json(report);
   }
 
   @Get("cash-registers")

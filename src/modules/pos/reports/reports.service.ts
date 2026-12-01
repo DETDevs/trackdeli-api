@@ -1,5 +1,6 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger } from "@nestjs/common";
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { BusinessProductType, CreditAccountStatus, PosPaymentMethod, Prisma, UserRole } from "@prisma/client";
+import * as ExcelJS from "exceljs";
 import { PrismaService } from "../../../prisma/prisma.service";
 import { BusinessProductsService } from "../../business-products/business-products.service";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
@@ -4147,4 +4148,633 @@ export class ReportsService {
 
     return { filename, csvData: csv };
   }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 333a — Reporte "Valor del inventario" (JSON y Excel .xlsx, solo lectura)
+  // ───────────────────────────────────────────────────────────────────────────
+
+  private slugifyFilenamePart(raw: string): string {
+    const cleaned = (raw || 'negocio')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40);
+    return cleaned || 'negocio';
+  }
+
+  private round2Val(n: number): number {
+    return Math.round((Number(n) || 0) * 100) / 100;
+  }
+
+  private round3Val(n: number): number {
+    return Math.round((Number(n) || 0) * 1000) / 1000;
+  }
+
+  private round4Val(n: number): number {
+    return Math.round((Number(n) || 0) * 10000) / 10000;
+  }
+
+  async getInventoryValueReport(
+    businessId: string,
+    filters?: {
+      categoryId?: string;
+      search?: string;
+    },
+  ) {
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        currency: true,
+        wholesaleEnabled: true,
+      },
+    });
+
+    if (!business) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'BUSINESS_NOT_FOUND',
+        message: 'Negocio no encontrado.',
+      });
+    }
+
+    const currency = (business.currency || 'NIO').trim().toUpperCase();
+    const currencySymbol =
+      currency === 'USD' ? 'US$' : currency === 'NIO' ? 'C$' : currency;
+
+    const categoryFilter = filters?.categoryId?.trim() || undefined;
+    const searchFilter = filters?.search?.trim() || undefined;
+
+    const where: Prisma.ProductWhereInput = {
+      businessId,
+      isActive: true,
+      trackStock: true,
+      isVariantParent: false,
+      type: { not: 'SERVICE' },
+    };
+
+    if (categoryFilter) {
+      if (
+        categoryFilter.toUpperCase() === 'UNCATEGORIZED' ||
+        categoryFilter.toLowerCase() === 'null'
+      ) {
+        where.categoryId = null;
+      } else {
+        where.categoryId = categoryFilter;
+      }
+    }
+
+    if (searchFilter) {
+      where.OR = [
+        { name: { contains: searchFilter, mode: 'insensitive' } },
+        { sku: { contains: searchFilter, mode: 'insensitive' } },
+        { barcode: { contains: searchFilter, mode: 'insensitive' } },
+        { parentProduct: { name: { contains: searchFilter, mode: 'insensitive' } } },
+      ];
+    }
+
+    const rawProducts = await this.prisma.product.findMany({
+      where,
+      select: {
+        id: true,
+        name: true,
+        sku: true,
+        barcode: true,
+        categoryId: true,
+        category: { select: { id: true, name: true } },
+        parentProductId: true,
+        parentProduct: { select: { id: true, name: true } },
+        variantValues: true,
+        unit: true,
+        baseUnitName: true,
+        stock: true,
+        cost: true,
+        price: true,
+        wholesalePrice: true,
+      },
+      orderBy: [{ name: 'asc' }],
+    });
+
+    type InventoryValueProductRow = {
+      id: string;
+      name: string;
+      code: string | null;
+      sku: string | null;
+      barcode: string | null;
+      categoryId: string | null;
+      categoryName: string;
+      parentProductId: string | null;
+      parentProductName: string | null;
+      isVariant: boolean;
+      stock: number;
+      unit: string;
+      cost: number | null;
+      hasCost: boolean;
+      salePrice: number;
+      wholesalePrice: number | null;
+      costValue: number | null;
+      saleValue: number;
+      wholesaleValue: number | null;
+      potentialProfit: number | null;
+      marginPct: number | null;
+      costAbovePrice: boolean;
+    };
+
+    type WarningProductItem = {
+      id: string;
+      name: string;
+      code: string | null;
+      categoryId: string | null;
+      categoryName: string;
+      stock: number;
+      unit: string;
+      cost: number | null;
+      salePrice: number;
+      saleValue: number;
+    };
+
+    const products: InventoryValueProductRow[] = [];
+    const withoutCostItems: WarningProductItem[] = [];
+    const negativeStockItems: WarningProductItem[] = [];
+    const costAbovePriceItems: WarningProductItem[] = [];
+
+    let totalUnits = 0;
+    let totalCostValue = 0;
+    let totalSaleValue = 0;
+    let totalCostedSaleValue = 0;
+    let totalWholesaleValue = 0;
+    let costedProductCount = 0;
+    let productsWithWholesaleCount = 0;
+
+    const categoryBuckets = new Map<
+      string,
+      {
+        categoryId: string | null;
+        categoryName: string;
+        productCount: number;
+        costedProductCount: number;
+        withoutCostCount: number;
+        productsWithWholesaleCount: number;
+        totalUnits: number;
+        costValue: number;
+        saleValue: number;
+        costedSaleValue: number;
+        wholesaleValue: number;
+      }
+    >();
+
+    for (const p of rawProducts) {
+      const stock = this.round3Val(Number(p.stock || 0));
+      if (stock === 0) continue;
+
+      const unit = (p.baseUnitName && p.baseUnitName.trim()) || p.unit || 'UND';
+      const code = p.sku || p.barcode || null;
+      const categoryId = p.category?.id ?? null;
+      const categoryName = p.category?.name || 'Sin categoría';
+      const rawCost = p.cost !== null && p.cost !== undefined ? Number(p.cost) : null;
+      const hasCost = rawCost !== null && !Number.isNaN(rawCost) && rawCost > 0;
+      const cost = hasCost ? this.round4Val(rawCost!) : null;
+      const salePrice = this.round2Val(Number(p.price || 0));
+      const rawWholesale =
+        p.wholesalePrice !== null && p.wholesalePrice !== undefined
+          ? Number(p.wholesalePrice)
+          : null;
+      const hasWholesale =
+        rawWholesale !== null && !Number.isNaN(rawWholesale) && rawWholesale > 0;
+      const wholesalePrice = hasWholesale ? this.round2Val(rawWholesale!) : null;
+
+      if (stock < 0) {
+        negativeStockItems.push({
+          id: p.id,
+          name: p.name,
+          code,
+          categoryId,
+          categoryName,
+          stock,
+          unit,
+          cost,
+          salePrice,
+          saleValue: this.round2Val(stock * salePrice),
+        });
+        continue;
+      }
+
+      // stock > 0
+      const costValue = hasCost ? this.round2Val(stock * rawCost!) : null;
+      const saleValue = this.round2Val(stock * salePrice);
+      const wholesaleValue = hasWholesale ? this.round2Val(stock * rawWholesale!) : null;
+      const potentialProfit =
+        hasCost && costValue !== null ? this.round2Val(saleValue - costValue) : null;
+      const marginPct =
+        hasCost && potentialProfit !== null && saleValue > 0
+          ? this.round2Val((potentialProfit / saleValue) * 100)
+          : null;
+      const costAbovePrice = hasCost && rawCost! > salePrice;
+
+      products.push({
+        id: p.id,
+        name: p.name,
+        code,
+        sku: p.sku || null,
+        barcode: p.barcode || null,
+        categoryId,
+        categoryName,
+        parentProductId: p.parentProductId || null,
+        parentProductName: p.parentProduct?.name || null,
+        isVariant: Boolean(p.parentProductId),
+        stock,
+        unit,
+        cost,
+        hasCost,
+        salePrice,
+        wholesalePrice,
+        costValue,
+        saleValue,
+        wholesaleValue,
+        potentialProfit,
+        marginPct,
+        costAbovePrice,
+      });
+
+      totalUnits += stock;
+      totalSaleValue += saleValue;
+      if (hasCost && costValue !== null) {
+        costedProductCount++;
+        totalCostValue += costValue;
+        totalCostedSaleValue += saleValue;
+      } else {
+        withoutCostItems.push({
+          id: p.id,
+          name: p.name,
+          code,
+          categoryId,
+          categoryName,
+          stock,
+          unit,
+          cost: null,
+          salePrice,
+          saleValue,
+        });
+      }
+
+      if (hasWholesale && wholesaleValue !== null) {
+        productsWithWholesaleCount++;
+        totalWholesaleValue += wholesaleValue;
+      }
+
+      if (costAbovePrice) {
+        costAbovePriceItems.push({
+          id: p.id,
+          name: p.name,
+          code,
+          categoryId,
+          categoryName,
+          stock,
+          unit,
+          cost,
+          salePrice,
+          saleValue,
+        });
+      }
+
+      const catKey = categoryId ?? 'UNCATEGORIZED';
+      let bucket = categoryBuckets.get(catKey);
+      if (!bucket) {
+        bucket = {
+          categoryId,
+          categoryName,
+          productCount: 0,
+          costedProductCount: 0,
+          withoutCostCount: 0,
+          productsWithWholesaleCount: 0,
+          totalUnits: 0,
+          costValue: 0,
+          saleValue: 0,
+          costedSaleValue: 0,
+          wholesaleValue: 0,
+        };
+        categoryBuckets.set(catKey, bucket);
+      }
+      bucket.productCount++;
+      bucket.totalUnits += stock;
+      bucket.saleValue += saleValue;
+      if (hasCost && costValue !== null) {
+        bucket.costedProductCount++;
+        bucket.costValue += costValue;
+        bucket.costedSaleValue += saleValue;
+      } else {
+        bucket.withoutCostCount++;
+      }
+      if (hasWholesale && wholesaleValue !== null) {
+        bucket.productsWithWholesaleCount++;
+        bucket.wholesaleValue += wholesaleValue;
+      }
+    }
+
+    totalUnits = this.round3Val(totalUnits);
+    totalCostValue = this.round2Val(totalCostValue);
+    totalSaleValue = this.round2Val(totalSaleValue);
+    totalCostedSaleValue = this.round2Val(totalCostedSaleValue);
+    totalWholesaleValue = this.round2Val(totalWholesaleValue);
+    const totalPotentialProfit = this.round2Val(totalCostedSaleValue - totalCostValue);
+    const totalMarginPct =
+      totalCostedSaleValue > 0
+        ? this.round2Val((totalPotentialProfit / totalCostedSaleValue) * 100)
+        : 0;
+    const unpricedCostSaleValue = this.round2Val(totalSaleValue - totalCostedSaleValue);
+
+    const byCategory = Array.from(categoryBuckets.values())
+      .map((c) => {
+        const cCost = this.round2Val(c.costValue);
+        const cSale = this.round2Val(c.saleValue);
+        const cCostedSale = this.round2Val(c.costedSaleValue);
+        const cWholesale = this.round2Val(c.wholesaleValue);
+        const cProfit = this.round2Val(cCostedSale - cCost);
+        const cMargin = cCostedSale > 0 ? this.round2Val((cProfit / cCostedSale) * 100) : 0;
+        return {
+          categoryId: c.categoryId,
+          categoryName: c.categoryName,
+          productCount: c.productCount,
+          costedProductCount: c.costedProductCount,
+          withoutCostCount: c.withoutCostCount,
+          productsWithWholesaleCount: c.productsWithWholesaleCount,
+          totalUnits: this.round3Val(c.totalUnits),
+          costValue: cCost,
+          saleValue: cSale,
+          costedSaleValue: cCostedSale,
+          wholesaleValue: cWholesale,
+          potentialProfit: cProfit,
+          marginPct: cMargin,
+        };
+      })
+      .sort((a, b) => b.saleValue - a.saleValue || a.categoryName.localeCompare(b.categoryName));
+
+    // Ordenar productos por valor de venta descendente y luego nombre
+    products.sort((a, b) => b.saleValue - a.saleValue || a.name.localeCompare(b.name));
+
+    const now = new Date();
+    const generatedDate = formatDateInTimezone(now, DEFAULT_BUSINESS_TIMEZONE);
+
+    return {
+      generatedAt: now.toISOString(),
+      generatedDate,
+      business: {
+        id: business.id,
+        name: business.name,
+        slug: business.slug,
+        currency,
+        currencySymbol,
+        wholesaleEnabled: Boolean(business.wholesaleEnabled),
+      },
+      currency,
+      currencySymbol,
+      filters: {
+        categoryId: categoryFilter || null,
+        search: searchFilter || null,
+      },
+      totals: {
+        productCount: products.length,
+        costedProductCount,
+        withoutCostCount: withoutCostItems.length,
+        productsWithWholesaleCount,
+        totalUnits,
+        costValue: totalCostValue,
+        saleValue: totalSaleValue,
+        costedSaleValue: totalCostedSaleValue,
+        unpricedCostSaleValue,
+        wholesaleValue: totalWholesaleValue,
+        potentialProfit: totalPotentialProfit,
+        marginPct: totalMarginPct,
+      },
+      byCategory,
+      products,
+      warnings: {
+        withoutCost: {
+          count: withoutCostItems.length,
+          saleValue: unpricedCostSaleValue,
+          items: withoutCostItems,
+        },
+        negativeStock: {
+          count: negativeStockItems.length,
+          items: negativeStockItems,
+        },
+        costAbovePrice: {
+          count: costAbovePriceItems.length,
+          items: costAbovePriceItems,
+        },
+      },
+    };
+  }
+
+  async exportInventoryValueXlsx(
+    businessId: string,
+    filters?: {
+      categoryId?: string;
+      search?: string;
+    },
+  ): Promise<{ filename: string; buffer: Buffer }> {
+    const report = await this.getInventoryValueReport(businessId, filters);
+    const curFmt = `"${report.currencySymbol.replace(/"/g, '')}" #,##0.00`;
+    const pctFmt = '0.00"%"';
+    const qtyFmt = '#,##0.###';
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'TrackDeli POS';
+    wb.created = new Date();
+
+    // ─── Hoja 1: Resumen (totales + avisos + por categoría) ───
+    const wsResumen = wb.addWorksheet('Resumen', {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+
+    wsResumen.addRow(['REPORTE: VALOR DEL INVENTARIO']);
+    wsResumen.getRow(1).font = { bold: true, size: 14 };
+    wsResumen.addRow(['Negocio', report.business.name]);
+    wsResumen.addRow(['Fecha', report.generatedDate]);
+    wsResumen.addRow(['Moneda', `${report.currency} (${report.currencySymbol})`]);
+    if (report.filters.categoryId || report.filters.search) {
+      wsResumen.addRow([
+        'Filtros',
+        [
+          report.filters.categoryId ? `Categoría: ${report.filters.categoryId}` : null,
+          report.filters.search ? `Búsqueda: ${report.filters.search}` : null,
+        ]
+          .filter(Boolean)
+          .join(' | '),
+      ]);
+    }
+    wsResumen.addRow([]);
+
+    const kpiTitleRow = wsResumen.addRow(['TOTALES GENERALES', 'VALOR']);
+    kpiTitleRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    kpiTitleRow.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    });
+
+    const addKpi = (label: string, value: number, numFmt?: string) => {
+      const r = wsResumen.addRow([label, value]);
+      r.getCell(1).font = { bold: true };
+      if (numFmt) r.getCell(2).numFmt = numFmt;
+    };
+
+    addKpi('Productos con existencia', report.totals.productCount, '#,##0');
+    addKpi('Unidades totales', report.totals.totalUnits, qtyFmt);
+    addKpi('Valor a costo', report.totals.costValue, curFmt);
+    addKpi('Valor a precio de venta', report.totals.saleValue, curFmt);
+    addKpi('Valor a precio de mayor', report.totals.wholesaleValue, curFmt);
+    addKpi('Ganancia posible (productos con costo)', report.totals.potentialProfit, curFmt);
+    addKpi('Margen % (productos con costo)', report.totals.marginPct, pctFmt);
+    wsResumen.addRow([]);
+
+    const warnHeader = wsResumen.addRow(['AVISOS DE INVENTARIO', 'CANTIDAD']);
+    warnHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    warnHeader.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFB45309' } };
+    });
+    addKpi('Productos sin costo (no entran al valor a costo)', report.warnings.withoutCost.count, '#,##0');
+    addKpi('Productos con existencia negativa (excluidos de totales)', report.warnings.negativeStock.count, '#,##0');
+    addKpi('Productos con costo mayor que precio de venta', report.warnings.costAbovePrice.count, '#,##0');
+    wsResumen.addRow([]);
+
+    const catTitleRow = wsResumen.addRow([
+      'Categoría',
+      'Productos',
+      'Unidades',
+      'Valor a costo',
+      'Valor a venta',
+      'Valor a mayor',
+      'Ganancia posible',
+      'Margen %',
+      'Sin costo',
+    ]);
+    catTitleRow.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    catTitleRow.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    });
+
+    for (const c of report.byCategory) {
+      const r = wsResumen.addRow([
+        c.categoryName,
+        c.productCount,
+        c.totalUnits,
+        c.costValue,
+        c.saleValue,
+        c.wholesaleValue,
+        c.potentialProfit,
+        c.marginPct,
+        c.withoutCostCount,
+      ]);
+      r.getCell(2).numFmt = '#,##0';
+      r.getCell(3).numFmt = qtyFmt;
+      r.getCell(4).numFmt = curFmt;
+      r.getCell(5).numFmt = curFmt;
+      r.getCell(6).numFmt = curFmt;
+      r.getCell(7).numFmt = curFmt;
+      r.getCell(8).numFmt = pctFmt;
+      r.getCell(9).numFmt = '#,##0';
+    }
+
+    wsResumen.columns = [
+      { width: 42 },
+      { width: 16 },
+      { width: 14 },
+      { width: 18 },
+      { width: 18 },
+      { width: 18 },
+      { width: 18 },
+      { width: 12 },
+      { width: 12 },
+    ];
+
+    // ─── Hoja 2: Productos (detalle completo) ───
+    const wsProd = wb.addWorksheet('Productos', {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+
+    const prodHeader = wsProd.addRow([
+      'Nombre',
+      'Código',
+      'Categoría',
+      'Existencia',
+      'Unidad',
+      'Costo unit.',
+      'Precio venta',
+      'Precio mayor',
+      'Valor a costo',
+      'Valor a venta',
+      'Valor a mayor',
+      'Ganancia posible',
+      'Margen %',
+      'Aviso',
+    ]);
+    prodHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    prodHeader.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    });
+
+    for (const p of report.products) {
+      const avisos: string[] = [];
+      if (!p.hasCost) avisos.push('Sin costo');
+      if (p.costAbovePrice) avisos.push('Costo > venta');
+
+      const r = wsProd.addRow([
+        p.name,
+        p.code || '',
+        p.categoryName,
+        p.stock,
+        p.unit,
+        p.cost,
+        p.salePrice,
+        p.wholesalePrice,
+        p.costValue,
+        p.saleValue,
+        p.wholesaleValue,
+        p.potentialProfit,
+        p.marginPct,
+        avisos.join(' / '),
+      ]);
+      r.getCell(4).numFmt = qtyFmt;
+      if (p.cost !== null) r.getCell(6).numFmt = curFmt;
+      r.getCell(7).numFmt = curFmt;
+      if (p.wholesalePrice !== null) r.getCell(8).numFmt = curFmt;
+      if (p.costValue !== null) r.getCell(9).numFmt = curFmt;
+      r.getCell(10).numFmt = curFmt;
+      if (p.wholesaleValue !== null) r.getCell(11).numFmt = curFmt;
+      if (p.potentialProfit !== null) r.getCell(12).numFmt = curFmt;
+      if (p.marginPct !== null) r.getCell(13).numFmt = pctFmt;
+    }
+
+    wsProd.columns = [
+      { width: 34 },
+      { width: 16 },
+      { width: 22 },
+      { width: 12 },
+      { width: 12 },
+      { width: 14 },
+      { width: 14 },
+      { width: 14 },
+      { width: 16 },
+      { width: 16 },
+      { width: 16 },
+      { width: 16 },
+      { width: 12 },
+      { width: 22 },
+    ];
+
+    const arrayBuffer = await wb.xlsx.writeBuffer();
+    const buffer = Buffer.from(arrayBuffer as ArrayBuffer);
+    const bizSlug = this.slugifyFilenamePart(businessNameSlugSource(report.business));
+    const filename = `valor-inventario-${bizSlug}-${report.generatedDate}.xlsx`;
+
+    return { filename, buffer };
+  }
+}
+
+function businessNameSlugSource(b: { slug?: string | null; name?: string | null }): string {
+  return b.slug || b.name || 'negocio';
 }
