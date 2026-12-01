@@ -2390,6 +2390,13 @@ model BusinessProductSubscription {
   ownPeriodStart          DateTime?
   ownPeriodEnd            DateTime?
 
+  // 331a - Primera activación real + prueba gratis por producto
+  firstActivatedAt        DateTime?
+  isProductTrial          Boolean                @default(false)
+  productTrialEndsAt      DateTime?
+  postTrialBillingMode    String?                @db.VarChar(20)
+  trialUsedAt             DateTime?
+
   activatedAt             DateTime?
   activatedBy             String?                // userId del SuperAdmin que activó
   deactivatedAt           DateTime?

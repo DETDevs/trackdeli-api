@@ -2336,6 +2336,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePreorderDeliverySchema();
       await this.ensureOfflineLoginSettingsSchema();
       await this.ensureProductOwnBillingSchema();
+      await this.ensureProductTrialAndFirstActivatedSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
       await this.ensureQuotesSchema();
       await this.ensureQuoteReceiptLinksSchema();
@@ -5201,6 +5202,67 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 328a - Advertencia sincronizando esquema de cobro propio por producto: ${err.message}`);
+    }
+  }
+
+  /**
+   * 331a - Primera activación real (firstActivatedAt) + prueba gratis por producto
+   * (isProductTrial, productTrialEndsAt, postTrialBillingMode, trialUsedAt) en
+   * business_product_subscriptions. DDL idempotente con advisory lock 331001.
+   */
+  private async ensureProductTrialAndFirstActivatedSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(331001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "firstActivatedAt" TIMESTAMP(3);
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "isProductTrial" BOOLEAN NOT NULL DEFAULT false;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "productTrialEndsAt" TIMESTAMP(3);
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "postTrialBillingMode" VARCHAR(20);
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "trialUsedAt" TIMESTAMP(3);
+        `);
+        // Backfill idempotente solo donde firstActivatedAt es NULL:
+        // usa el primer pago válido que incluya ese producto o, si no existe, activatedAt actual.
+        await this.$executeRawUnsafe(`
+          UPDATE "business_product_subscriptions" s
+          SET "firstActivatedAt" = COALESCE(
+            (
+              SELECT MIN(m."startDate")
+              FROM "membership_payment_products" mpp
+              JOIN "memberships" m ON m."id" = mpp."membershipPaymentId"
+              WHERE mpp."businessProductSubscriptionId" = s."id"
+                AND m."status" <> 'CANCELLED'
+            ),
+            s."activatedAt"
+          )
+          WHERE s."firstActivatedAt" IS NULL
+            AND (
+              s."activatedAt" IS NOT NULL
+              OR EXISTS (
+                SELECT 1
+                FROM "membership_payment_products" mpp
+                WHERE mpp."businessProductSubscriptionId" = s."id"
+              )
+            );
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(331001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 331a - Advertencia sincronizando esquema de detalle y prueba por producto: ${err.message}`);
     }
   }
 

@@ -82,8 +82,17 @@ export class SuperAdminController {
   }
 
   @Get('businesses/:id/payments')
-  async getBusinessUnifiedPayments(@Param('id') id: string) {
-    return this.superAdminService.getBusinessUnifiedPayments(id);
+  async getBusinessUnifiedPayments(
+    @Param('id') id: string,
+    @Query('scope') scope?: string,
+    @Query('productType') productType?: string,
+    @Query('includeVoided') includeVoided?: string,
+  ) {
+    return this.superAdminService.getBusinessUnifiedPayments(id, {
+      scope,
+      productType,
+      includeVoided,
+    });
   }
 
   @Get('businesses/:id/memberships/preview')

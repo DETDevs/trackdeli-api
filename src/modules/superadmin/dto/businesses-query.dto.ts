@@ -28,4 +28,8 @@ export class BusinessesQueryDto {
   @IsString()
   @IsOptional()
   accountType?: string;
+
+  @IsString()
+  @IsOptional()
+  hasProductTrial?: string;
 }

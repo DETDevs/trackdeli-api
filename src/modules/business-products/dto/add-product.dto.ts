@@ -1,4 +1,4 @@
-import { IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
 import { BusinessProductType } from '@prisma/client';
 
 export class AddProductDto {
@@ -23,6 +23,16 @@ export class AddProductDto {
   @IsOptional()
   @IsString()
   startsAt?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  trialDays?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  force?: boolean;
 
   @IsOptional()
   @IsString()

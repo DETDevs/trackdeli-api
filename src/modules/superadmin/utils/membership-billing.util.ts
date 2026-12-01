@@ -383,17 +383,18 @@ export function computeBusinessMembershipBilling(
     };
   }
 
-  // Ordenar por endDate desc, startDate desc
-  const sorted = [...validMemberships].sort(
-    (a, b) =>
-      b.endDate.getTime() - a.endDate.getTime() ||
-      b.startDate.getTime() - a.startDate.getTime(),
-  );
-  const latest = sorted[0];
-
-  const hasPaid = validMemberships.some((m) => (m as any).type !== 'TRIAL');
+  // 331a (A1): Separar pagos PAID de pruebas TRIAL para que una prueba no desplace
+  // el current_period_start del pago válido vigente del negocio.
+  const paidMemberships = validMemberships.filter((m) => (m as any).type !== 'TRIAL');
+  const hasPaid = paidMemberships.length > 0;
 
   if (!hasPaid) {
+    const sortedTrials = [...validMemberships].sort(
+      (a, b) =>
+        b.endDate.getTime() - a.endDate.getTime() ||
+        a.startDate.getTime() - b.startDate.getTime(),
+    );
+    const latest = sortedTrials[0];
     const periodStart = latest.startDate;
     const startParts = getManaguaDateParts(periodStart);
     const currentPeriodStartDate = createManaguaDate(
@@ -425,10 +426,18 @@ export function computeBusinessMembershipBilling(
     };
   }
 
-  // La membresía más antigua para derivar ancla si no está guardado
-  const oldest = [...validMemberships]
-    .filter((m) => (m as any).type !== 'TRIAL')
-    .sort((a, b) => a.startDate.getTime() - b.startDate.getTime())[0] || latest;
+  // Ordenar pagos PAID por endDate desc y, ante mismo vencimiento, startDate asc
+  // (toma el inicio canónico del período, ej. 9 nov antes que un pago superpuesto del 30 nov).
+  const sortedPaid = [...paidMemberships].sort(
+    (a, b) =>
+      b.endDate.getTime() - a.endDate.getTime() ||
+      a.startDate.getTime() - b.startDate.getTime(),
+  );
+
+  // La membresía PAID más antigua para derivar ancla si no está guardado
+  const oldest = [...paidMemberships].sort(
+    (a, b) => a.startDate.getTime() - b.startDate.getTime(),
+  )[0];
 
   // Regla 4: El ancla es el día del pago registrado (paidAt) en America/Managua.
   // Si no hay paidAt, se recurre a startDate o a createdAt del negocio.
@@ -437,7 +446,13 @@ export function computeBusinessMembershipBilling(
     business.billingAnchorDay ??
     getManaguaDateParts(anchorSource).day;
 
-  // El período actual inicia en la fecha de inicio del último pago registrado
+  // Preferir el pago válido vigente más alto que ya haya iniciado (startDate <= now);
+  // si hay una renovación adelantada (startDate > now) y también uno vigente hoy, usar
+  // el último pago con endDate mayor como vencimiento de cobertura, pero si un pago
+  // tiene startDate <= now y el mismo endDate, siempre gana el inicio canónico.
+  const latest = sortedPaid[0];
+
+  // El período actual inicia en la fecha de inicio del pago válido vigente
   const periodStart = latest.startDate;
   const startParts = getManaguaDateParts(periodStart);
   const currentPeriodStartDate = createManaguaDate(
@@ -864,12 +879,59 @@ export interface ProductBillingSummary {
   daysUntilDue: number | null;
   isActive: boolean;
   isInGrace: boolean;
+  isTrial: boolean;
+  trialEndsAt: string | null;
+  trialDaysLeft: number | null;
+  postTrialBillingMode: ProductBillingMode | null;
   nextChargeDate: string | null;
   nextChargeAmount: number | null;
 }
 
+const SPANISH_MONTHS_SHORT = [
+  'ene',
+  'feb',
+  'mar',
+  'abr',
+  'may',
+  'jun',
+  'jul',
+  'ago',
+  'sep',
+  'oct',
+  'nov',
+  'dic',
+];
+
+export function formatShortSpanishDate(ymd: string): string {
+  const parts = String(ymd || '').split('-');
+  if (parts.length !== 3) return ymd;
+  const day = Number(parts[2]);
+  const monthIdx = Number(parts[1]) - 1;
+  const mon = SPANISH_MONTHS_SHORT[monthIdx] || parts[1];
+  return `${day} ${mon}`;
+}
+
 /**
- * Calcula vigencia, gracia (3 días, igual que el negocio) y estado de un producto OWN_PERIOD.
+ * 331a (A3): Determina si dos períodos semiabiertos [start, end) se solapan
+ * comparando fechas calendario en America/Managua.
+ * Períodos consecutivos (ej. 9 nov -> 9 dic y 9 dic -> 9 ene) NO se solapan.
+ */
+export function doPeriodsOverlap(
+  aStart: Date | string,
+  aEnd: Date | string,
+  bStart: Date | string,
+  bEnd: Date | string,
+): boolean {
+  const aS = toManaguaDateString(aStart instanceof Date ? aStart : parseManaguaDate(aStart) || new Date(aStart));
+  const aE = toManaguaDateString(aEnd instanceof Date ? aEnd : parseManaguaDate(aEnd) || new Date(aEnd));
+  const bS = toManaguaDateString(bStart instanceof Date ? bStart : parseManaguaDate(bStart) || new Date(bStart));
+  const bE = toManaguaDateString(bEnd instanceof Date ? bEnd : parseManaguaDate(bEnd) || new Date(bEnd));
+  if (!aS || !aE || !bS || !bE) return false;
+  return aS < bE && bS < aE;
+}
+
+/**
+ * Calcula vigencia, gracia (3 días en pagado; 0 días extra al terminar prueba gratis) y estado de un producto OWN_PERIOD o en prueba.
  */
 export function computeOwnPeriodProductBilling(
   sub: {
@@ -879,6 +941,9 @@ export function computeOwnPeriodProductBilling(
     ownBillingAnchorDay?: number | null;
     ownPeriodStart?: Date | string | null;
     ownPeriodEnd?: Date | string | null;
+    isProductTrial?: boolean | null;
+    productTrialEndsAt?: Date | string | null;
+    postTrialBillingMode?: string | null;
     autoRenew?: boolean | null;
     posMonthlyFee?: any;
     deliveryMonthlyFee?: any;
@@ -890,7 +955,15 @@ export function computeOwnPeriodProductBilling(
   } | null | undefined,
   now: Date = new Date(),
 ): ProductBillingSummary {
-  if (!sub || !sub.ownPeriodEnd) {
+  const isTrial = Boolean(sub?.isProductTrial);
+  const rawTargetEnd = isTrial
+    ? (sub?.productTrialEndsAt ?? sub?.ownPeriodEnd)
+    : sub?.ownPeriodEnd;
+  const postTrialBillingMode = isTrial
+    ? normalizeProductBillingMode(sub?.postTrialBillingMode)
+    : null;
+
+  if (!sub || !rawTargetEnd) {
     return {
       billingMode: 'OWN_PERIOD',
       billingAnchorDay: sub?.ownBillingAnchorDay ?? null,
@@ -902,21 +975,22 @@ export function computeOwnPeriodProductBilling(
       daysUntilDue: null,
       isActive: false,
       isInGrace: false,
+      isTrial,
+      trialEndsAt: null,
+      trialDaysLeft: null,
+      postTrialBillingMode,
       nextChargeDate: null,
       nextChargeAmount: null,
     };
   }
 
   const rawDue =
-    sub.ownPeriodEnd instanceof Date
-      ? sub.ownPeriodEnd
-      : parseManaguaDate(sub.ownPeriodEnd) || new Date(sub.ownPeriodEnd);
+    rawTargetEnd instanceof Date
+      ? rawTargetEnd
+      : parseManaguaDate(rawTargetEnd) || new Date(rawTargetEnd);
   const dueParts = getManaguaDateParts(rawDue);
   const dueDate = createManaguaDate(dueParts.year, dueParts.month, dueParts.day, 0, 0, 0, 0);
-  const graceEndsAt = calculateGraceEndsAt(dueDate);
   const daysUntilDue = calculateDaysUntilDue(dueDate, now);
-  const status = calculateMembershipStatus(daysUntilDue);
-  const isActive = sub.status === 'ACTIVE' && now < graceEndsAt;
   const dueStr = toManaguaDateString(dueDate);
   const periodStartStr = sub.ownPeriodStart
     ? toManaguaDateString(
@@ -925,6 +999,37 @@ export function computeOwnPeriodProductBilling(
           : parseManaguaDate(sub.ownPeriodStart) || new Date(sub.ownPeriodStart),
       )
     : null;
+
+  if (isTrial) {
+    const expired = now >= dueDate;
+    const status: DerivedMembershipStatus = expired
+      ? 'VENCIDO'
+      : daysUntilDue <= 5
+        ? 'POR_VENCER'
+        : 'VIGENTE';
+    return {
+      billingMode: 'OWN_PERIOD',
+      billingAnchorDay: null,
+      periodStart: periodStartStr,
+      periodEnd: dueStr,
+      dueDate: dueStr,
+      graceEndsAt: dueDate.toISOString(),
+      status,
+      daysUntilDue,
+      isActive: sub.status === 'ACTIVE' && !expired,
+      isInGrace: false,
+      isTrial: true,
+      trialEndsAt: dueStr,
+      trialDaysLeft: expired ? 0 : Math.max(0, daysUntilDue),
+      postTrialBillingMode,
+      nextChargeDate: null,
+      nextChargeAmount: null,
+    };
+  }
+
+  const graceEndsAt = calculateGraceEndsAt(dueDate);
+  const status = calculateMembershipStatus(daysUntilDue);
+  const isActive = sub.status === 'ACTIVE' && now < graceEndsAt;
   const anchorDay =
     sub.ownBillingAnchorDay ??
     (sub.ownPeriodStart ? getManaguaDateParts(new Date(sub.ownPeriodStart)).day : dueParts.day);
@@ -942,13 +1047,17 @@ export function computeOwnPeriodProductBilling(
     daysUntilDue,
     isActive,
     isInGrace: status === 'EN_GRACIA',
+    isTrial: false,
+    trialEndsAt: null,
+    trialDaysLeft: null,
+    postTrialBillingMode: null,
     nextChargeDate: willRenew ? dueStr : null,
     nextChargeAmount: willRenew ? fee : null,
   };
 }
 
 /**
- * Resumen unificado de facturación para un producto (OWN_PERIOD o WITH_MEMBERSHIP).
+ * Resumen unificado de facturación para un producto (OWN_PERIOD, prueba gratis o WITH_MEMBERSHIP).
  */
 export function computeProductBillingSummary(
   sub: any,
@@ -971,12 +1080,16 @@ export function computeProductBillingSummary(
       daysUntilDue: null,
       isActive: isEffectivelyActive,
       isInGrace: false,
+      isTrial: false,
+      trialEndsAt: null,
+      trialDaysLeft: null,
+      postTrialBillingMode: null,
       nextChargeDate: null,
       nextChargeAmount: null,
     };
   }
 
-  if (mode === 'OWN_PERIOD') {
+  if (mode === 'OWN_PERIOD' || Boolean(sub?.isProductTrial)) {
     const own = computeOwnPeriodProductBilling(sub, now);
     if (sub?.status !== 'ACTIVE') {
       return {
@@ -1005,6 +1118,10 @@ export function computeProductBillingSummary(
     daysUntilDue: isEffectivelyActive ? businessBilling.days_until_due : null,
     isActive: isEffectivelyActive,
     isInGrace: isEffectivelyActive && businessBilling.is_in_grace,
+    isTrial: false,
+    trialEndsAt: null,
+    trialDaysLeft: null,
+    postTrialBillingMode: null,
     nextChargeDate: willRenew ? businessBilling.due_date : null,
     nextChargeAmount: willRenew ? fee : null,
   };

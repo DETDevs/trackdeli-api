@@ -14,6 +14,8 @@ import {
   CreditAccountStatus,
   DispatchStatus,
   MembershipStatus,
+  MembershipType,
+  PaymentMethod,
   Prisma,
   UserRole,
 } from '@prisma/client';
@@ -151,6 +153,9 @@ export class BusinessProductsService {
         ownBillingAnchorDay: true,
         ownPeriodStart: true,
         ownPeriodEnd: true,
+        isProductTrial: true,
+        productTrialEndsAt: true,
+        postTrialBillingMode: true,
         autoRenew: true,
         trialEndsAt: true,
         deactivatedAt: true,
@@ -173,8 +178,11 @@ export class BusinessProductsService {
       return false;
     }
 
-    // 328a: Si el producto tiene fecha de cobro propia (OWN_PERIOD)
-    if (normalizeProductBillingMode(subscription.billingMode) === 'OWN_PERIOD') {
+    // 328a / 331a: Si el producto tiene fecha de cobro propia (OWN_PERIOD) o está en prueba gratis
+    if (
+      normalizeProductBillingMode(subscription.billingMode) === 'OWN_PERIOD' ||
+      Boolean((subscription as any).isProductTrial)
+    ) {
       // Si el negocio entero está bloqueado (cuota vencida o membresía del negocio vencida),
       // todo sigue bloqueado como hoy.
       const coverage = await resolveBusinessCoverage(db, businessId, now);
@@ -303,7 +311,10 @@ export class BusinessProductsService {
       if (!sub || sub.status !== BusinessProductStatus.ACTIVE) {
         return false;
       }
-      if (normalizeProductBillingMode(sub.billingMode) === 'OWN_PERIOD') {
+      if (
+        normalizeProductBillingMode(sub.billingMode) === 'OWN_PERIOD' ||
+        Boolean(sub.isProductTrial)
+      ) {
         if (!isBusinessOperationallyCovered) return false;
         return computeOwnPeriodProductBilling(sub, now).isActive;
       }
@@ -369,18 +380,29 @@ export class BusinessProductsService {
     const buildOwnBillingFields = (sub: any, effectiveActive: boolean) => {
       if (!sub) return {};
       const mode = normalizeProductBillingMode(sub.billingMode);
-      if (mode !== 'OWN_PERIOD') {
+      const summary = computeProductBillingSummary(sub, billing, isNonBilling, effectiveActive, now);
+      const firstActivatedAt = sub.firstActivatedAt ?? sub.activatedAt ?? null;
+      const baseTrialFields = {
+        firstActivatedAt,
+        isTrial: summary.isTrial,
+        trialEndsAt: summary.trialEndsAt,
+        trialDaysLeft: summary.trialDaysLeft,
+        postTrialBillingMode: summary.postTrialBillingMode,
+        trialUsedAt: sub.trialUsedAt ?? null,
+      };
+      if (mode !== 'OWN_PERIOD' && !sub.isProductTrial) {
         return {
           billingMode: 'WITH_MEMBERSHIP' as const,
+          ...baseTrialFields,
         };
       }
-      const summary = computeProductBillingSummary(sub, billing, isNonBilling, effectiveActive, now);
       return {
         billingMode: 'OWN_PERIOD' as const,
         ownBillingAnchorDay: summary.billingAnchorDay,
         ownPeriodStart: summary.periodStart,
         ownPeriodEnd: summary.periodEnd,
         billing: summary,
+        ...baseTrialFields,
       };
     };
 
@@ -459,11 +481,16 @@ export class BusinessProductsService {
               autoRenew: posSub.autoRenew ?? true,
               renewalCanceledAt: posSub.renewalCanceledAt ?? null,
               activatedAt: posSub.activatedAt,
+              firstActivatedAt: (posSub as any).firstActivatedAt ?? posSub.activatedAt,
               activatedBy: posSub.activatedBy,
               deactivatedAt: posSub.deactivatedAt,
               deactivatedBy: posSub.deactivatedBy,
               createdAt: posSub.createdAt,
               updatedAt: posSub.updatedAt,
+              billingMode: 'WITH_MEMBERSHIP' as const,
+              isTrial: false,
+              trialEndsAt: null,
+              trialDaysLeft: null,
             }
           : {
               productType: BusinessProductType.POS,
@@ -690,14 +717,36 @@ export class BusinessProductsService {
       });
     }
 
-    const billingMode = normalizeProductBillingMode(dto.billingMode);
-    if (productType === BusinessProductType.POS && billingMode === 'OWN_PERIOD') {
+    const requestedBillingMode = normalizeProductBillingMode(dto.billingMode);
+    const isTrialRequest = dto.trialDays !== undefined && dto.trialDays !== null;
+
+    if (productType === BusinessProductType.POS && requestedBillingMode === 'OWN_PERIOD') {
       throw new BadRequestException({
         statusCode: 400,
         error: 'Bad Request',
         code: 'INVALID_BILLING_MODE',
         message: 'POS siempre se cobra junto con la membresía del negocio.',
       });
+    }
+
+    if (isTrialRequest) {
+      if (productType === BusinessProductType.POS) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'POS_TRIAL_NOT_SUPPORTED',
+          message: 'El POS usa la prueba gratis general del negocio.',
+        });
+      }
+      const days = Number(dto.trialDays);
+      if (!Number.isInteger(days) || days < 1 || days > 30) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_TRIAL_DAYS',
+          message: 'Los días de prueba deben estar entre 1 y 30.',
+        });
+      }
     }
 
     if (productType === BusinessProductType.PREVENTA && dto.maxRouteSellers !== undefined) {
@@ -757,6 +806,16 @@ export class BusinessProductsService {
           });
         }
 
+        const isRiders = business.businessType === BusinessType.EMPRESA_RIDERS;
+        if (isTrialRequest && productType === BusinessProductType.DELIVERY && isRiders) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'TRIAL_NOT_APPLICABLE',
+            message: 'Delivery para empresas de riders no usa prueba gratis por período.',
+          });
+        }
+
         const existingSub = await tx.businessProductSubscription.findUnique({
           where: {
             businessId_productType: { businessId, productType },
@@ -764,11 +823,52 @@ export class BusinessProductsService {
         });
 
         const isNonBillingBusiness = isNonBillingAccountType((business as any).accountType);
-        const alreadyActive = isNonBillingBusiness
-          ? isSubscriptionActiveForNonBilling(existingSub)
-          : existingSub?.status === BusinessProductStatus.ACTIVE;
 
-        if (alreadyActive) {
+        // 331a (B4): Validar "una sola prueba por producto y negocio" antes de evaluar duplicado
+        let forcedTrial = false;
+        if (isTrialRequest) {
+          const priorTrialMembership = await tx.membership.findFirst({
+            where: {
+              businessId,
+              productType,
+              type: MembershipType.TRIAL,
+            },
+            select: { id: true },
+          });
+          const trialAlreadyUsed = Boolean(
+            (existingSub as any)?.trialUsedAt || priorTrialMembership,
+          );
+          if (trialAlreadyUsed) {
+            if (!dto.force) {
+              throw new ConflictException({
+                statusCode: 409,
+                error: 'Conflict',
+                code: 'PRODUCT_TRIAL_ALREADY_USED',
+                message: `El producto ${getProductDisplayName(productType)} ya usó su prueba gratis en este negocio.`,
+              });
+            }
+            if (!dto.reason || !dto.reason.trim()) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'FORCE_REASON_REQUIRED',
+                message: 'Indicá un motivo para otorgar una nueva prueba gratis.',
+              });
+            }
+            forcedTrial = true;
+          }
+        }
+
+        const alreadyActivePaidOrRunning = isNonBillingBusiness
+          ? isSubscriptionActiveForNonBilling(existingSub)
+          : existingSub?.status === BusinessProductStatus.ACTIVE &&
+            !(
+              isTrialRequest &&
+              forcedTrial &&
+              (existingSub as any)?.isProductTrial
+            );
+
+        if (alreadyActivePaidOrRunning) {
           throw new ConflictException({
             statusCode: 409,
             error: 'Conflict',
@@ -777,17 +877,46 @@ export class BusinessProductsService {
           });
         }
 
-        const isRiders = business.businessType === BusinessType.EMPRESA_RIDERS;
         const isMembershipProduct = productType !== BusinessProductType.DELIVERY || !isRiders;
+        const effectiveBillingMode: 'WITH_MEMBERSHIP' | 'OWN_PERIOD' = isTrialRequest
+          ? 'OWN_PERIOD'
+          : requestedBillingMode;
 
         let ownPeriodData: {
           billingMode: 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
           ownBillingAnchorDay: number | null;
           ownPeriodStart: Date | null;
           ownPeriodEnd: Date | null;
+          isProductTrial: boolean;
+          productTrialEndsAt: Date | null;
+          postTrialBillingMode: string | null;
+          trialUsedAt?: Date | null;
         };
 
-        if (billingMode === 'OWN_PERIOD') {
+        if (isTrialRequest) {
+          const days = Number(dto.trialDays);
+          const rawEnd = new Date(startDateDate.getTime() + days * 24 * 60 * 60 * 1000);
+          const endParts = getManaguaDateParts(rawEnd);
+          const trialEndDate = createManaguaDate(
+            endParts.year,
+            endParts.month,
+            endParts.day,
+            0,
+            0,
+            0,
+            0,
+          );
+          ownPeriodData = {
+            billingMode: 'OWN_PERIOD',
+            ownBillingAnchorDay: null,
+            ownPeriodStart: startDateDate,
+            ownPeriodEnd: trialEndDate,
+            isProductTrial: true,
+            productTrialEndsAt: trialEndDate,
+            postTrialBillingMode: requestedBillingMode,
+            trialUsedAt: (existingSub as any)?.trialUsedAt ?? now,
+          };
+        } else if (requestedBillingMode === 'OWN_PERIOD') {
           const anchorDay = getManaguaDateParts(startDateDate).day;
           const endDateDate = calculateDueDate(startDateDate, anchorDay);
           ownPeriodData = {
@@ -795,6 +924,9 @@ export class BusinessProductsService {
             ownBillingAnchorDay: anchorDay,
             ownPeriodStart: startDateDate,
             ownPeriodEnd: endDateDate,
+            isProductTrial: false,
+            productTrialEndsAt: null,
+            postTrialBillingMode: null,
           };
         } else {
           if (isMembershipProduct && !isNonBillingBusiness) {
@@ -814,6 +946,9 @@ export class BusinessProductsService {
             ownBillingAnchorDay: null,
             ownPeriodStart: null,
             ownPeriodEnd: null,
+            isProductTrial: false,
+            productTrialEndsAt: null,
+            postTrialBillingMode: null,
           };
         }
 
@@ -824,14 +959,19 @@ export class BusinessProductsService {
               : undefined,
         });
 
+        const preservedFirstActivatedAt =
+          (existingSub as any)?.firstActivatedAt ?? existingSub?.activatedAt ?? now;
+        const preservedActivatedAt = existingSub?.activatedAt ?? now;
+
         const upsertedSub = await tx.businessProductSubscription.upsert({
           where: {
             businessId_productType: { businessId, productType },
           },
           update: {
             status: BusinessProductStatus.ACTIVE,
-            activatedAt: now,
-            activatedBy: superAdminId,
+            firstActivatedAt: preservedFirstActivatedAt,
+            activatedAt: preservedActivatedAt,
+            activatedBy: existingSub?.activatedBy ?? superAdminId,
             deactivatedAt: null,
             deactivatedBy: null,
             autoRenew: true,
@@ -843,6 +983,7 @@ export class BusinessProductsService {
             businessId,
             productType,
             status: BusinessProductStatus.ACTIVE,
+            firstActivatedAt: now,
             activatedAt: now,
             activatedBy: superAdminId,
             deactivatedAt: null,
@@ -854,10 +995,44 @@ export class BusinessProductsService {
           },
         });
 
-        // Si se suma a la membresía del negocio (WITH_MEMBERSHIP), enlazarlo a la membresía vigente
+        // 331a (B1): Si es prueba gratis por producto, registrar membresía TRIAL de ese producto (monto 0, no ingreso)
+        let trialMembershipId: string | null = null;
+        if (isTrialRequest && ownPeriodData.ownPeriodStart && ownPeriodData.productTrialEndsAt) {
+          const trialMem = await tx.membership.create({
+            data: {
+              businessId,
+              productType,
+              type: MembershipType.TRIAL,
+              startDate: ownPeriodData.ownPeriodStart,
+              endDate: ownPeriodData.productTrialEndsAt,
+              amount: new Prisma.Decimal(0),
+              currency: 'USD',
+              paymentMethod: PaymentMethod.OTRO,
+              paidAt: null,
+              notes:
+                dto.reason?.trim() ||
+                `Prueba gratis de ${getProductDisplayName(productType)} (${dto.trialDays} días)`,
+              status: MembershipStatus.ACTIVE,
+              createdBy: superAdminId,
+              paymentProducts: {
+                create: [
+                  {
+                    businessProductSubscriptionId: upsertedSub.id,
+                    amountAttributed: new Prisma.Decimal(0),
+                  },
+                ],
+              },
+            },
+            select: { id: true },
+          });
+          trialMembershipId = trialMem.id;
+        }
+
+        // Si se suma a la membresía del negocio (WITH_MEMBERSHIP y no es prueba), enlazarlo a la membresía vigente
         // sin modificar su monto, fechas ni día de cobro del negocio.
         if (
-          billingMode === 'WITH_MEMBERSHIP' &&
+          !isTrialRequest &&
+          requestedBillingMode === 'WITH_MEMBERSHIP' &&
           isMembershipProduct &&
           !isNonBillingBusiness
         ) {
@@ -905,12 +1080,23 @@ export class BusinessProductsService {
             action: BusinessProductAction.ACTIVATED,
             performedBy: superAdminId,
             reason:
-              dto.reason ||
-              (billingMode === 'OWN_PERIOD'
-                ? 'Producto agregado con su propia fecha de cobro'
-                : 'Producto agregado junto con la membresía del negocio'),
+              dto.reason?.trim() ||
+              (isTrialRequest
+                ? `Prueba gratis de ${dto.trialDays} días para ${getProductDisplayName(productType)}`
+                : requestedBillingMode === 'OWN_PERIOD'
+                  ? 'Producto agregado con su propia fecha de cobro'
+                  : 'Producto agregado junto con la membresía del negocio'),
             metadata: {
-              billingMode,
+              event: isTrialRequest ? 'PRODUCT_TRIAL_STARTED' : 'PRODUCT_ADDED',
+              billingMode: effectiveBillingMode,
+              postTrialBillingMode: ownPeriodData.postTrialBillingMode,
+              isTrial: isTrialRequest,
+              trialDays: isTrialRequest ? Number(dto.trialDays) : null,
+              trialEndsAt: ownPeriodData.productTrialEndsAt
+                ? toManaguaDateString(ownPeriodData.productTrialEndsAt)
+                : null,
+              trialMembershipId,
+              forcedTrial,
               monthlyPrice: effectiveMonthlyPrice,
               maxRouteSellers:
                 productType === BusinessProductType.PREVENTA
@@ -930,20 +1116,27 @@ export class BusinessProductsService {
         await this.syncLegacyBusinessFields(tx, businessId, productType, true);
 
         const productBilling =
-          billingMode === 'OWN_PERIOD'
+          effectiveBillingMode === 'OWN_PERIOD'
             ? computeOwnPeriodProductBilling(upsertedSub, now)
             : null;
 
         this.logger.log(
-          `[BusinessProductsService] [addProduct] businessId=${businessId} productType=${productType} billingMode=${billingMode} by=${superAdminId} result=OK`,
+          `[BusinessProductsService] [addProduct] businessId=${businessId} productType=${productType} billingMode=${effectiveBillingMode} isTrial=${isTrialRequest} forced=${forcedTrial} by=${superAdminId} result=OK`,
         );
 
         return {
           status: 'ACTIVE',
-          billingMode,
-          message: `Producto ${getProductDisplayName(productType)} agregado correctamente.`,
+          billingMode: effectiveBillingMode,
+          isTrial: isTrialRequest,
+          trialEndsAt: productBilling?.trialEndsAt ?? null,
+          trialDaysLeft: productBilling?.trialDaysLeft ?? null,
+          postTrialBillingMode: ownPeriodData.postTrialBillingMode,
+          message: isTrialRequest
+            ? `Prueba gratis de ${getProductDisplayName(productType)} activada por ${dto.trialDays} días.`
+            : `Producto ${getProductDisplayName(productType)} agregado correctamente.`,
           subscription: {
             ...upsertedSub,
+            firstActivatedAt: (upsertedSub as any).firstActivatedAt ?? upsertedSub.activatedAt,
             monthlyPrice: effectiveMonthlyPrice,
             preventaMonthlyFee:
               (upsertedSub as any).preventaMonthlyFee != null
@@ -955,6 +1148,8 @@ export class BusinessProductsService {
             ownPeriodEnd: ownPeriodData.ownPeriodEnd
               ? toManaguaDateString(ownPeriodData.ownPeriodEnd)
               : null,
+            trialEndsAt: productBilling?.trialEndsAt ?? null,
+            trialDaysLeft: productBilling?.trialDaysLeft ?? null,
           },
           billing: productBilling,
         };
@@ -1328,14 +1523,19 @@ export class BusinessProductsService {
           };
         }
 
+        const activationTime = new Date();
         const upsertedSub = await tx.businessProductSubscription.upsert({
           where: {
             businessId_productType: { businessId, productType },
           },
           update: {
             status: BusinessProductStatus.ACTIVE,
-            activatedAt: new Date(),
-            activatedBy: superAdminId,
+            firstActivatedAt:
+              (existingSub as any)?.firstActivatedAt ??
+              existingSub?.activatedAt ??
+              activationTime,
+            activatedAt: existingSub?.activatedAt ?? activationTime,
+            activatedBy: existingSub?.activatedBy ?? superAdminId,
             deactivatedAt: null,
             deactivatedBy: null,
             ...deliveryConfig,
@@ -1348,7 +1548,8 @@ export class BusinessProductsService {
             businessId,
             productType,
             status: BusinessProductStatus.ACTIVE,
-            activatedAt: new Date(),
+            firstActivatedAt: activationTime,
+            activatedAt: activationTime,
             activatedBy: superAdminId,
             deactivatedAt: null,
             deactivatedBy: null,

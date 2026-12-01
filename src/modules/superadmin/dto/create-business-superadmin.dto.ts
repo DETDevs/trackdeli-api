@@ -1,12 +1,38 @@
-import { IsBoolean, IsDateString, IsEmail, IsEnum, IsIn, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, Max, Min, MinLength, ValidateIf, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsDateString, IsEmail, IsEnum, IsIn, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, Max, Min, MinLength, ValidateIf, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
-import { BusinessType, PosVertical, PaymentMethod } from '@prisma/client';
+import { BusinessProductType, BusinessType, PosVertical, PaymentMethod } from '@prisma/client';
 import { SanitizeText } from '../../../common/decorators/sanitize-text.decorator';
 import {
   ALLOWED_SALE_MODALITIES,
   SaleModalityInput,
   UpsertCommercialAgreementDto,
 } from '../commercial/dto/upsert-commercial-agreement.dto';
+
+export class InitialProductConfigDto {
+  @IsEnum(BusinessProductType)
+  productType: BusinessProductType;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  monthlyPrice?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(4)
+  maxRouteSellers?: number;
+
+  @IsOptional()
+  @IsIn(['WITH_MEMBERSHIP', 'OWN_PERIOD'])
+  billingMode?: 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  trialDays?: number;
+}
 
 export class FirstPaymentDto {
   @IsOptional()
@@ -188,7 +214,54 @@ export class CreateBusinessSuperAdminDto {
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(4)
   maxRouteSellers?: number;
+
+  @IsOptional()
+  @IsIn(['WITH_MEMBERSHIP', 'OWN_PERIOD'])
+  preventaBillingMode?: 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  preventaTrialDays?: number;
+
+  @IsOptional()
+  @IsIn(['WITH_MEMBERSHIP', 'OWN_PERIOD'])
+  carteraBillingMode?: 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  carteraTrialDays?: number;
+
+  @IsOptional()
+  @IsIn(['WITH_MEMBERSHIP', 'OWN_PERIOD'])
+  citasBillingMode?: 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  citasTrialDays?: number;
+
+  @IsOptional()
+  @IsIn(['WITH_MEMBERSHIP', 'OWN_PERIOD'])
+  deliveryBillingMode?: 'WITH_MEMBERSHIP' | 'OWN_PERIOD';
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  deliveryTrialDays?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => InitialProductConfigDto)
+  productConfigs?: InitialProductConfigDto[];
 
   @IsOptional()
   @IsBoolean()
