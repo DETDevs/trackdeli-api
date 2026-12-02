@@ -34,6 +34,11 @@ import {
   signOfflineCredentialsBundle,
   timingSafeHexEqual,
 } from './offline-pin-crypto.util';
+import {
+  formatOfflineInvoiceNumber,
+  normalizeOfflineCapabilities,
+  normalizeSeriesPrefix,
+} from '../offline/offline-capabilities.util';
 
 @Injectable()
 export class PosDevicesService {
@@ -311,6 +316,9 @@ export class PosDevicesService {
       },
     });
 
+    // 332a: asignar serie de comprobantes por computadora (C1, C2, ...)
+    const assignedSeries = await this.ensureDesktopSeriesPrefix(user.businessId, newDevice.id);
+
     await this.auditService.record({
       businessId: user.businessId,
       userId: user.id,
@@ -324,6 +332,7 @@ export class PosDevicesService {
         platform: newDevice.platform,
         appVersion: newDevice.appVersion,
         status: newDevice.status,
+        offlineSeriesPrefix: assignedSeries.offlineSeriesPrefix,
       },
       ipAddress,
     });
@@ -331,6 +340,102 @@ export class PosDevicesService {
     this.logger.log(
       `[validateAndRegisterOnLogin] Dispositivo registrado: id=${newDevice.id} deviceId=${deviceId} en businessId=${user.businessId}`,
     );
+  }
+
+  /**
+   * 332a: Garantiza que la computadora de escritorio tenga serie propia de comprobantes (C1, C2, ...)
+   * por orden de registro dentro del negocio.
+   */
+  async ensureDesktopSeriesPrefix(
+    businessId: string,
+    deviceDbId: string,
+  ): Promise<{ offlineSeriesPrefix: string; offlineInvoiceCounter: number }> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:device_series`}))`;
+
+      const target = await tx.posDevice.findFirst({
+        where: { id: deviceDbId, businessId },
+        select: {
+          id: true,
+          category: true,
+          offlineSeriesPrefix: true,
+          offlineInvoiceCounter: true,
+        },
+      });
+      if (!target) {
+        throw new NotFoundException('Dispositivo no encontrado');
+      }
+
+      if (target.offlineSeriesPrefix) {
+        return {
+          offlineSeriesPrefix: target.offlineSeriesPrefix,
+          offlineInvoiceCounter: Math.max(1, Number(target.offlineInvoiceCounter || 1)),
+        };
+      }
+
+      const desktopDevices = await tx.posDevice.findMany({
+        where: { businessId, category: 'DESKTOP' },
+        orderBy: [{ firstSeenAt: 'asc' }, { createdAt: 'asc' }],
+        select: {
+          id: true,
+          offlineSeriesPrefix: true,
+          offlineInvoiceCounter: true,
+        },
+      });
+
+      const used = new Set<string>();
+      for (const d of desktopDevices) {
+        if (d.offlineSeriesPrefix) {
+          used.add(d.offlineSeriesPrefix.trim().toUpperCase());
+        }
+      }
+
+      let nextNum = 1;
+      let targetPrefix = '';
+      let targetCounter = Math.max(1, Number(target.offlineInvoiceCounter || 1));
+
+      for (const d of desktopDevices) {
+        if (d.offlineSeriesPrefix) continue;
+        while (used.has(`C${nextNum}`)) {
+          nextNum += 1;
+        }
+        const assigned = `C${nextNum}`;
+        used.add(assigned);
+        const counter = Math.max(1, Number(d.offlineInvoiceCounter || 1));
+
+        await tx.posDevice.update({
+          where: { id: d.id },
+          data: {
+            offlineSeriesPrefix: assigned,
+            offlineInvoiceCounter: counter,
+          },
+        });
+
+        if (d.id === target.id) {
+          targetPrefix = assigned;
+          targetCounter = counter;
+        }
+      }
+
+      if (!targetPrefix) {
+        while (used.has(`C${nextNum}`)) {
+          nextNum += 1;
+        }
+        targetPrefix = `C${nextNum}`;
+        await tx.posDevice.update({
+          where: { id: target.id },
+          data: {
+            offlineSeriesPrefix: targetPrefix,
+            offlineInvoiceCounter: targetCounter,
+          },
+        });
+      }
+
+      return {
+        offlineSeriesPrefix: targetPrefix,
+        offlineInvoiceCounter: targetCounter,
+      };
+    });
   }
 
   async getBusinessDevices(businessId: string) {
@@ -361,11 +466,44 @@ export class PosDevicesService {
     const isRevokingMobile =
       device.category === 'MOBILE' && dto.status === PosDeviceStatus.REVOKED;
 
+    let normalizedSeriesPrefix: string | undefined;
+    if (dto.offlineSeriesPrefix !== undefined) {
+      const cleaned = normalizeSeriesPrefix(dto.offlineSeriesPrefix);
+      if (!cleaned) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_SERIES_PREFIX',
+          message: 'La serie de comprobantes debe tener entre 1 y 12 letras o números (por ejemplo, C1 o CAJA1).',
+        });
+      }
+      const existingPrefix = await this.prisma.posDevice.findFirst({
+        where: {
+          businessId,
+          id: { not: device.id },
+          offlineSeriesPrefix: cleaned,
+        },
+        select: { id: true, name: true },
+      });
+      if (existingPrefix) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'SERIES_PREFIX_TAKEN',
+          message: `Otra computadora del negocio ya usa la serie "${cleaned}".`,
+        });
+      }
+      normalizedSeriesPrefix = cleaned;
+    }
+
     const updated = await this.prisma.posDevice.update({
       where: { id: device.id },
       data: {
         ...(dto.status !== undefined && { status: dto.status }),
         ...(dto.name !== undefined && { name: dto.name.trim() }),
+        ...(normalizedSeriesPrefix !== undefined && {
+          offlineSeriesPrefix: normalizedSeriesPrefix,
+        }),
         ...(isRevokingMobile && { secretHash: null }),
         ...(dto.status === PosDeviceStatus.ACTIVE && { archivedAt: null }),
       },
@@ -421,8 +559,16 @@ export class PosDevicesService {
       action,
       entityType: 'PosDevice',
       entityId: device.id,
-      before: { status: device.status, name: device.name },
-      after: { status: updated.status, name: updated.name },
+      before: {
+        status: device.status,
+        name: device.name,
+        offlineSeriesPrefix: device.offlineSeriesPrefix,
+      },
+      after: {
+        status: updated.status,
+        name: updated.name,
+        offlineSeriesPrefix: updated.offlineSeriesPrefix,
+      },
     });
 
     this.logger.log(
@@ -1242,6 +1388,7 @@ export class PosDevicesService {
         status: true,
         offlineLoginEnabled: true,
         maxOfflineDays: true,
+        offlineCapabilities: true,
       },
     });
 
@@ -1425,6 +1572,8 @@ export class PosDevicesService {
     );
 
     const maxOfflineDays = Math.min(15, Math.max(1, Number(posSub.maxOfflineDays ?? 3)));
+    const offlineCapabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
+    const series = await this.ensureDesktopSeriesPrefix(businessId, device.id);
     const issuedAtDate = new Date();
     const expiresAtDate = new Date(issuedAtDate.getTime() + maxOfflineDays * 24 * 60 * 60 * 1000);
     const issuedAt = issuedAtDate.toISOString();
@@ -1434,6 +1583,13 @@ export class PosDevicesService {
       version: 1,
       businessId,
       deviceId: device.deviceId,
+      offlineSeriesPrefix: series.offlineSeriesPrefix,
+      nextOfflineInvoiceNumber: series.offlineInvoiceCounter,
+      nextOfflineInvoiceFormatted: formatOfflineInvoiceNumber(
+        series.offlineSeriesPrefix,
+        series.offlineInvoiceCounter,
+      ),
+      offlineCapabilities,
       issuedAt,
       expiresAt,
       maxOfflineDays,

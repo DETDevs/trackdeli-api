@@ -25,6 +25,10 @@ import { AuditService } from '../pos/audit/audit.service';
 import { UpdateDeviceDto } from '../pos/devices/dto/update-device.dto';
 import { UpdatePosSubscriptionDto } from '../pos/devices/dto/update-pos-subscription.dto';
 import { getSalonLabels } from '../pos/salon/salon-profile.util';
+import {
+  normalizeOfflineCapabilities,
+  normalizeSeriesPrefix,
+} from '../pos/offline/offline-capabilities.util';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import * as bcrypt from 'bcrypt';
 import {
@@ -5572,11 +5576,45 @@ export class SuperAdminService {
     const isRevokingMobile =
       device.category === 'MOBILE' && dto.status === PosDeviceStatus.REVOKED;
 
+    let normalizedSeriesPrefix: string | undefined;
+    if (dto.offlineSeriesPrefix !== undefined) {
+      const cleaned = normalizeSeriesPrefix(dto.offlineSeriesPrefix);
+      if (!cleaned) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_SERIES_PREFIX',
+          message:
+            'La serie de comprobantes debe tener entre 1 y 12 letras o números (por ejemplo, C1 o CAJA1).',
+        });
+      }
+      const existingPrefix = await this.prisma.posDevice.findFirst({
+        where: {
+          businessId,
+          id: { not: device.id },
+          offlineSeriesPrefix: cleaned,
+        },
+        select: { id: true },
+      });
+      if (existingPrefix) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'SERIES_PREFIX_TAKEN',
+          message: `Otra computadora del negocio ya usa la serie "${cleaned}".`,
+        });
+      }
+      normalizedSeriesPrefix = cleaned;
+    }
+
     const updated = await this.prisma.posDevice.update({
       where: { id: device.id },
       data: {
         ...(dto.status !== undefined && { status: dto.status }),
         ...(dto.name !== undefined && { name: dto.name.trim() }),
+        ...(normalizedSeriesPrefix !== undefined && {
+          offlineSeriesPrefix: normalizedSeriesPrefix,
+        }),
         ...(isRevokingMobile && { secretHash: null }),
         ...(dto.status === PosDeviceStatus.ACTIVE && { archivedAt: null }),
       },
@@ -5633,8 +5671,16 @@ export class SuperAdminService {
       action,
       entityType: 'PosDevice',
       entityId: device.id,
-      before: { status: device.status, name: device.name },
-      after: { status: updated.status, name: updated.name },
+      before: {
+        status: device.status,
+        name: device.name,
+        offlineSeriesPrefix: device.offlineSeriesPrefix,
+      },
+      after: {
+        status: updated.status,
+        name: updated.name,
+        offlineSeriesPrefix: updated.offlineSeriesPrefix,
+      },
     });
 
     this.logger.log(
@@ -5699,11 +5745,45 @@ export class SuperAdminService {
     const isRevokingMobile =
       device.category === 'MOBILE' && dto.status === PosDeviceStatus.REVOKED;
 
+    let normalizedSeriesPrefix: string | undefined;
+    if (dto.offlineSeriesPrefix !== undefined) {
+      const cleaned = normalizeSeriesPrefix(dto.offlineSeriesPrefix);
+      if (!cleaned) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_SERIES_PREFIX',
+          message:
+            'La serie de comprobantes debe tener entre 1 y 12 letras o números (por ejemplo, C1 o CAJA1).',
+        });
+      }
+      const existingPrefix = await this.prisma.posDevice.findFirst({
+        where: {
+          businessId,
+          id: { not: device.id },
+          offlineSeriesPrefix: cleaned,
+        },
+        select: { id: true },
+      });
+      if (existingPrefix) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'SERIES_PREFIX_TAKEN',
+          message: `Otra computadora del negocio ya usa la serie "${cleaned}".`,
+        });
+      }
+      normalizedSeriesPrefix = cleaned;
+    }
+
     const updated = await this.prisma.posDevice.update({
       where: { id: device.id },
       data: {
         ...(dto.status !== undefined && { status: dto.status }),
         ...(dto.name !== undefined && { name: dto.name.trim() }),
+        ...(normalizedSeriesPrefix !== undefined && {
+          offlineSeriesPrefix: normalizedSeriesPrefix,
+        }),
         ...(isRevokingMobile && { secretHash: null }),
         ...(dto.status === PosDeviceStatus.ACTIVE && { archivedAt: null }),
       },
@@ -5721,8 +5801,16 @@ export class SuperAdminService {
       action,
       entityType: 'PosDevice',
       entityId: device.id,
-      before: { status: device.status, name: device.name },
-      after: { status: updated.status, name: updated.name },
+      before: {
+        status: device.status,
+        name: device.name,
+        offlineSeriesPrefix: device.offlineSeriesPrefix,
+      },
+      after: {
+        status: updated.status,
+        name: updated.name,
+        offlineSeriesPrefix: updated.offlineSeriesPrefix,
+      },
     });
 
     this.logger.log(
@@ -5871,8 +5959,12 @@ export class SuperAdminService {
       );
     }
 
-    // 326a: Configuración de inicio de sesión sin internet por negocio
-    if (dto.offlineLoginEnabled !== undefined || dto.maxOfflineDays !== undefined) {
+    // 326a / 332a: Configuración de inicio de sesión y capacidades sin internet por negocio
+    if (
+      dto.offlineLoginEnabled !== undefined ||
+      dto.maxOfflineDays !== undefined ||
+      dto.offlineCapabilities !== undefined
+    ) {
       if (
         dto.maxOfflineDays !== undefined &&
         (!Number.isInteger(dto.maxOfflineDays) || dto.maxOfflineDays < 1 || dto.maxOfflineDays > 15)
@@ -5887,16 +5979,29 @@ export class SuperAdminService {
 
       const prevOfflineLoginEnabled = (updatedSub as any).offlineLoginEnabled ?? true;
       const prevMaxOfflineDays = (updatedSub as any).maxOfflineDays ?? 3;
+      const prevOfflineCapabilities = normalizeOfflineCapabilities(
+        (updatedSub as any).offlineCapabilities,
+      );
       const nextOfflineLoginEnabled =
         dto.offlineLoginEnabled !== undefined ? dto.offlineLoginEnabled : prevOfflineLoginEnabled;
       const nextMaxOfflineDays =
         dto.maxOfflineDays !== undefined ? dto.maxOfflineDays : prevMaxOfflineDays;
+      const nextOfflineCapabilities =
+        dto.offlineCapabilities !== undefined
+          ? normalizeOfflineCapabilities({
+              ...prevOfflineCapabilities,
+              ...dto.offlineCapabilities,
+            })
+          : prevOfflineCapabilities;
 
       updatedSub = await this.prisma.businessProductSubscription.update({
         where: { id: sub.id },
         data: {
           offlineLoginEnabled: nextOfflineLoginEnabled,
           maxOfflineDays: nextMaxOfflineDays,
+          ...(dto.offlineCapabilities !== undefined && {
+            offlineCapabilities: nextOfflineCapabilities as any,
+          }),
         },
       });
 
@@ -5910,10 +6015,12 @@ export class SuperAdminService {
         before: {
           offlineLoginEnabled: prevOfflineLoginEnabled,
           maxOfflineDays: prevMaxOfflineDays,
+          offlineCapabilities: prevOfflineCapabilities,
         },
         after: {
           offlineLoginEnabled: nextOfflineLoginEnabled,
           maxOfflineDays: nextMaxOfflineDays,
+          offlineCapabilities: nextOfflineCapabilities,
         },
       });
 
@@ -6319,6 +6426,7 @@ export class SuperAdminService {
       salonProfile: updatedSalonProfile,
       salonLabels: getSalonLabels(updatedSalonProfile),
       backofficeTier: (updatedSub as any).backofficeTier ?? 'BASIC',
+      offlineCapabilities: normalizeOfflineCapabilities((updatedSub as any).offlineCapabilities),
       trialHours: (updatedSub as any).trialHours ?? null,
       trialStartedAt: (updatedSub as any).trialStartedAt ?? null,
       trialEndsAt: (updatedSub as any).trialEndsAt ?? null,

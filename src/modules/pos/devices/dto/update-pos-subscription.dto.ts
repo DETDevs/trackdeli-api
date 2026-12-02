@@ -1,4 +1,27 @@
-import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, Max, Min, ValidateIf } from 'class-validator';
+import { Type } from 'class-transformer';
+import { IsBoolean, IsIn, IsInt, IsNumber, IsObject, IsOptional, Max, Min, ValidateIf, ValidateNested } from 'class-validator';
+
+export class OfflineCapabilitiesDto {
+  @IsOptional()
+  @IsBoolean()
+  openShift?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  closeShift?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  void?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  return?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  cashMovements?: boolean;
+}
 
 export class UpdatePosSubscriptionDto {
   @IsOptional()
@@ -79,4 +102,10 @@ export class UpdatePosSubscriptionDto {
   @Min(1)
   @Max(15)
   maxOfflineDays?: number;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => OfflineCapabilitiesDto)
+  offlineCapabilities?: OfflineCapabilitiesDto;
 }

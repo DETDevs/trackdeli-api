@@ -452,6 +452,10 @@ model Business {
   posPreorderCounter           PosPreorderCounter?
   posPreorders                 PosPreorder[]
 
+  // 332a - Cola única offline (idempotencia + localId->serverId) y cola de revisión
+  offlineOperations            PosOfflineOperation[]
+  offlineReviewItems           PosOfflineReviewItem[]
+
   // 307a - Tipo de cuenta (CLIENTE | DEMO | INTERNO) y datos de contacto del cliente para NEXOL
   accountType                  String                  @default("CLIENTE") @map("account_type") @db.VarChar(20)
   contactName                  String?                 @map("contact_name") @db.VarChar(150)
@@ -1303,6 +1307,10 @@ model Sale {
   quoteId                      String?                 @unique
   quote                        PosQuote?               @relation("QuoteConvertedSale", fields: [quoteId], references: [id], onDelete: SetNull)
 
+  // 332a - Serie de comprobante por computadora para ventas offline (unicidad negocio + prefijo + secuencia)
+  offlineSeriesPrefix          String?                 @db.VarChar(16)
+  offlineInvoiceSeq            Int?
+
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
@@ -1727,6 +1735,14 @@ model CashRegister {
   notes         String?
   status        CashStatus @default(OPEN)
   closingBreakdown Json?
+
+  // 332a - Turnos abiertos/cerrados sin internet y comparación de esperado
+  openedOffline          Boolean   @default(false)
+  closedOffline          Boolean   @default(false)
+  desktopExpectedCash    Decimal?  @db.Decimal(12, 2)
+  desktopExpectedCashUsd Decimal?  @db.Decimal(12, 2)
+  needsReview            Boolean   @default(false)
+  reviewReason           String?
 
   sales         Sale[]
   movements     CashMovement[]
@@ -2314,6 +2330,9 @@ model PosDevice {
   firstSeenAt DateTime        @default(now())
   lastSeenAt  DateTime        @default(now())
   lastUserId  String?         @db.VarChar(100)
+  // 332a - Serie propia de comprobantes offline por computadora DESKTOP (ej. C1, C2...)
+  offlineSeriesPrefix   String? @db.VarChar(16)
+  offlineInvoiceCounter Int     @default(1)
   createdAt   DateTime        @default(now())
   updatedAt   DateTime        @updatedAt
 
@@ -2373,9 +2392,10 @@ model BusinessProductSubscription {
   trialHours              Int?
   trialStartedAt          DateTime?
   trialEndsAt             DateTime?
-  // OFFLINE FASE 1 (326a):
+  // OFFLINE FASE 1 (326a) y FASE 2 (332a):
   offlineLoginEnabled     Boolean                @default(true)
   maxOfflineDays          Int                    @default(3)
+  offlineCapabilities     Json?
   // CARTERA_COBRO:
   carteraMonthlyFee       Decimal?               @db.Decimal(10, 2)
   // CITAS:
@@ -3602,4 +3622,58 @@ model PosQuoteItem {
   @@index([quoteId, sortOrder])
   @@index([productId])
   @@map("pos_quote_items")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 332a — OFFLINE FASE 2: COLA ÚNICA (IDEMPOTENCIA + LOCALID->SERVERID) Y REVISIÓN
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model PosOfflineOperation {
+  id              String    @id @default(uuid())
+  businessId      String
+  business        Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  deviceId        String    @db.VarChar(100)
+  clientRequestId String    @db.VarChar(100)
+  type            String    @db.VarChar(20)
+  localId         String?   @db.VarChar(100)
+  serverId        String?   @db.VarChar(100)
+  status          String    @db.VarChar(20)
+  code            String?   @db.VarChar(60)
+  message         String?
+  offlineUserId   String?   @db.VarChar(100)
+  createdAtLocal  DateTime?
+  payloadSummary  Json?
+  createdAt       DateTime  @default(now())
+
+  @@unique([businessId, clientRequestId])
+  @@index([businessId, deviceId, localId])
+  @@index([businessId, deviceId, createdAt])
+  @@map("pos_offline_operations")
+}
+
+model PosOfflineReviewItem {
+  id              String    @id @default(uuid())
+  businessId      String
+  business        Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  entityType      String    @db.VarChar(20)
+  entityId        String    @db.VarChar(100)
+  operationType   String    @db.VarChar(20)
+  clientRequestId String?   @db.VarChar(100)
+  deviceId        String?   @db.VarChar(100)
+  deviceName      String?   @db.VarChar(100)
+  userId          String?   @db.VarChar(100)
+  userName        String?   @db.VarChar(120)
+  code            String    @db.VarChar(60)
+  reason          String
+  conflictData    Json?
+  status          String    @default("PENDING") @db.VarChar(20)
+  resolvedAt      DateTime?
+  resolvedById    String?   @db.VarChar(100)
+  resolutionNote  String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([businessId, status, createdAt])
+  @@index([businessId, entityType, entityId])
+  @@map("pos_offline_review_items")
 }

@@ -19,19 +19,27 @@ import { Roles } from "../../../common/decorators/roles.decorator";
 import { UserRole } from "@prisma/client";
 import { resolveBusinessId } from "../pos.utils";
 import { OfflineService } from "./offline.service";
+import { OfflineBatchService } from "./offline-batch.service";
 import {
   RegisterTerminalDto,
   UpdateTerminalStatusDto,
   SyncOfflineBatchDto,
   ResolveDiscrepancyDto,
 } from "./dto/offline.dto";
+import {
+  ResolveOfflineReviewDto,
+  SyncOfflineQueueBatchDto,
+} from "./dto/offline-batch.dto";
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
 @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
 @Controller("pos")
 export class OfflineController {
-  constructor(private readonly service: OfflineService) {}
+  constructor(
+    private readonly service: OfflineService,
+    private readonly batchService: OfflineBatchService,
+  ) {}
 
   @Get("offline-eligibility")
   checkEligibility(
@@ -55,6 +63,56 @@ export class OfflineController {
     @Headers("x-device-id") hDeviceId?: string,
   ) {
     return this.service.syncOfflineSales(resolveBusinessId(user, qBid), user.sub, dto, hDeviceId);
+  }
+
+  @Post("sync-offline-batch")
+  @UseGuards(NoWebPlatformGuard)
+  syncOfflineBatch(
+    @Body() dto: SyncOfflineQueueBatchDto,
+    @CurrentUser() user: JwtPayload,
+    @Query("businessId") qBid?: string,
+    @Headers("x-device-id") hDeviceId?: string,
+    @Headers("x-device-secret") hDeviceSecret?: string,
+  ) {
+    return this.batchService.syncBatch(
+      resolveBusinessId(user, qBid),
+      user,
+      dto,
+      hDeviceId,
+      hDeviceSecret,
+    );
+  }
+
+  @Get("offline-review")
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getOfflineReview(
+    @CurrentUser() user: JwtPayload,
+    @Query("businessId") qBid?: string,
+    @Query("status") status?: string,
+    @Query("entityType") entityType?: string,
+    @Query("deviceId") deviceId?: string,
+  ) {
+    return this.batchService.getOfflineReview(resolveBusinessId(user, qBid), {
+      status,
+      entityType,
+      deviceId,
+    });
+  }
+
+  @Post("offline-review/:id/resolve")
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  resolveOfflineReview(
+    @Param("id") id: string,
+    @Body() dto: ResolveOfflineReviewDto,
+    @CurrentUser() user: JwtPayload,
+    @Query("businessId") qBid?: string,
+  ) {
+    return this.batchService.resolveOfflineReview(
+      resolveBusinessId(user, qBid),
+      id,
+      user,
+      dto,
+    );
   }
 
   @Get("catalog-snapshot")

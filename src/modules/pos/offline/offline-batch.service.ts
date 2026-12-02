@@ -1,0 +1,3308 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common";
+import {
+  BusinessProductStatus,
+  BusinessProductType,
+  CreditAccountStatus,
+  CreditInstallmentStatus,
+  PosDeviceStatus,
+  PosPaymentMethod,
+  Prisma,
+  UserRole,
+} from "@prisma/client";
+import { PrismaService } from "../../../prisma/prisma.service";
+import { JwtPayload } from "../../../common/types/jwt-payload.interface";
+import { PosDevicesService } from "../devices/pos-devices.service";
+import { hashDeviceSecret, timingSafeHexEqual } from "../devices/offline-pin-crypto.util";
+import { PoliciesService } from "../policies/policies.service";
+import { AuditService } from "../audit/audit.service";
+import { BatchesService } from "../batches/batches.service";
+import { ExchangeRateService } from "../exchange-rate/exchange-rate.service";
+import { getSalePaymentBreakdown } from "../cash-register/pos-cash.utils";
+import {
+  calculateSaleTotals,
+  RawSaleItemCalculationInput,
+} from "../sales/utils/sale-calculation.util";
+import { round3, validateProductQuantity } from "../products/product-unit.util";
+import { assertNotVariantParent } from "../products/variant.utils";
+import {
+  formatOfflineInvoiceNumber,
+  normalizeOfflineCapabilities,
+  OfflineCapabilities,
+  parseOfflineInvoiceNumber,
+} from "./offline-capabilities.util";
+import {
+  OfflineBatchOperationDto,
+  OfflineOperationType,
+  ResolveOfflineReviewDto,
+  SyncOfflineQueueBatchDto,
+} from "./dto/offline-batch.dto";
+
+export type OfflineOpResultStatus =
+  | "APPLIED"
+  | "ALREADY_APPLIED"
+  | "NEEDS_REVIEW"
+  | "REJECTED";
+
+export interface OfflineBatchOperationResult {
+  clientRequestId: string;
+  type: OfflineOperationType;
+  localId?: string;
+  status: OfflineOpResultStatus;
+  serverId?: string;
+  invoiceNumber?: string;
+  code?: string;
+  message?: string;
+  conflictData?: Record<string, any>;
+}
+
+class OpRejectedError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "OpRejectedError";
+  }
+}
+
+interface ResolvedOpUser {
+  id: string;
+  name: string;
+  role: UserRole;
+  isActive: boolean;
+}
+
+interface HandlerOutcome {
+  status: "APPLIED" | "ALREADY_APPLIED" | "NEEDS_REVIEW";
+  serverId?: string;
+  invoiceNumber?: string;
+  code?: string;
+  message?: string;
+  conflictData?: Record<string, any>;
+  reviewEntityType?: "SHIFT" | "SALE" | "VOID" | "RETURN";
+  reviewReason?: string;
+}
+
+@Injectable()
+export class OfflineBatchService {
+  private readonly logger = new Logger(OfflineBatchService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly posDevicesService: PosDevicesService,
+    private readonly policiesService: PoliciesService,
+    private readonly auditService: AuditService,
+    private readonly batchesService: BatchesService,
+    private readonly exchangeRateService: ExchangeRateService,
+  ) {}
+
+  async syncBatch(
+    businessId: string,
+    actor: JwtPayload,
+    dto: SyncOfflineQueueBatchDto,
+    headerDeviceId?: string,
+    headerDeviceSecret?: string,
+  ) {
+    const rawDeviceId = (headerDeviceId || dto.deviceIdentifier || "").trim();
+    if (!rawDeviceId) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: "Bad Request",
+        code: "DEVICE_ID_REQUIRED",
+        message: "Se requiere identificar la computadora (x-device-id o deviceIdentifier).",
+      });
+    }
+
+    const posSub = await this.prisma.businessProductSubscription.findUnique({
+      where: {
+        businessId_productType: {
+          businessId,
+          productType: BusinessProductType.POS,
+        },
+      },
+      select: {
+        id: true,
+        status: true,
+        offlineCapabilities: true,
+      },
+    });
+
+    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: "Forbidden",
+        code: "MODULE_NOT_ENABLED",
+        message: "El módulo POS no está habilitado para este negocio.",
+      });
+    }
+
+    const device = await this.prisma.posDevice.findUnique({
+      where: {
+        businessId_deviceId: {
+          businessId,
+          deviceId: rawDeviceId,
+        },
+      },
+    });
+
+    if (!device || device.category !== "DESKTOP") {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: "Forbidden",
+        code: "DEVICE_NOT_REGISTERED",
+        message: "Esta computadora no está registrada en este negocio.",
+      });
+    }
+
+    if (device.status !== PosDeviceStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: "Forbidden",
+        code: "DEVICE_REVOKED",
+        message: "Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.",
+      });
+    }
+
+    const cleanSecret = (headerDeviceSecret || "").trim();
+    if (cleanSecret && device.secretHash) {
+      const providedHash = hashDeviceSecret(cleanSecret);
+      if (!timingSafeHexEqual(providedHash, device.secretHash)) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: "Forbidden",
+          code: "INVALID_DEVICE_SECRET",
+          message: "Las credenciales de esta computadora no son válidas.",
+        });
+      }
+    }
+
+    const series = await this.posDevicesService.ensureDesktopSeriesPrefix(
+      businessId,
+      device.id,
+    );
+    const deviceSeriesPrefix = series.offlineSeriesPrefix;
+
+    const capabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
+    const policies = await this.policiesService.get(businessId);
+
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: {
+        id: true,
+        organizationId: true,
+        taxEnabled: true,
+        taxRate: true,
+        taxIncluded: true,
+        tracksBatches: true,
+      },
+    });
+
+    if (!business) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: "Not Found",
+        code: "BUSINESS_NOT_FOUND",
+        message: "Negocio no encontrado.",
+      });
+    }
+
+    await this.prisma.posDevice.update({
+      where: { id: device.id },
+      data: { lastSeenAt: new Date(), lastUserId: actor.sub },
+    });
+
+    const batchLocalIdToServerId = new Map<string, string>();
+    const rejectedLocalIds = new Set<string>();
+    const results: OfflineBatchOperationResult[] = [];
+
+    for (const op of dto.operations) {
+      const result = await this.processSingleOperation({
+        businessId,
+        business,
+        actor,
+        device: {
+          id: device.id,
+          deviceId: device.deviceId,
+          name: device.name,
+          offlineSeriesPrefix: deviceSeriesPrefix,
+        },
+        capabilities,
+        policies,
+        op,
+        batchLocalIdToServerId,
+        rejectedLocalIds,
+      });
+      results.push(result);
+    }
+
+    const refreshedDevice = await this.prisma.posDevice.findUnique({
+      where: { id: device.id },
+      select: { offlineSeriesPrefix: true, offlineInvoiceCounter: true },
+    });
+    const nextCounter = Math.max(1, Number(refreshedDevice?.offlineInvoiceCounter || 1));
+    const finalPrefix = refreshedDevice?.offlineSeriesPrefix || deviceSeriesPrefix;
+
+    this.logger.log(
+      `[syncBatch] businessId=${businessId} deviceId=${device.deviceId} totalOps=${results.length} applied=${results.filter((r) => r.status === "APPLIED").length} alreadyApplied=${results.filter((r) => r.status === "ALREADY_APPLIED").length} needsReview=${results.filter((r) => r.status === "NEEDS_REVIEW").length} rejected=${results.filter((r) => r.status === "REJECTED").length}`,
+    );
+
+    return {
+      deviceId: device.deviceId,
+      offlineSeriesPrefix: finalPrefix,
+      nextOfflineInvoiceNumber: nextCounter,
+      nextOfflineInvoiceFormatted: formatOfflineInvoiceNumber(finalPrefix, nextCounter),
+      offlineCapabilities: capabilities,
+      results,
+    };
+  }
+
+  private isCapabilityEnabled(
+    type: OfflineOperationType,
+    capabilities: OfflineCapabilities,
+  ): boolean {
+    switch (type) {
+      case "SHIFT_OPEN":
+        return capabilities.openShift;
+      case "SHIFT_CLOSE":
+        return capabilities.closeShift;
+      case "VOID":
+        return capabilities.void;
+      case "RETURN":
+        return capabilities.return;
+      case "CASH_IN":
+      case "CASH_OUT":
+        return capabilities.cashMovements;
+      case "SALE":
+      default:
+        return true;
+    }
+  }
+
+  private parseLocalDate(raw: string): Date {
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) {
+      throw new OpRejectedError(
+        "INVALID_TIMESTAMP",
+        "La fecha local (createdAtLocal) no es válida.",
+      );
+    }
+    return d;
+  }
+
+  private async resolveOperationUser(
+    tx: Prisma.TransactionClient,
+    businessId: string,
+    organizationId: string | null,
+    actor: JwtPayload,
+    offlineUserId?: string,
+  ): Promise<{ user: ResolvedOpUser; inactiveWarning: boolean }> {
+    const targetId = (offlineUserId || actor.sub || "").trim();
+    if (!targetId) {
+      throw new OpRejectedError(
+        "USER_REQUIRED",
+        "No se pudo determinar el usuario de la operación.",
+      );
+    }
+
+    const found = await tx.user.findUnique({
+      where: { id: targetId },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        businessId: true,
+        isActive: true,
+        business: { select: { organizationId: true } },
+      },
+    });
+
+    if (!found) {
+      throw new OpRejectedError(
+        "USER_NOT_IN_BUSINESS",
+        "El usuario indicado no existe o no pertenece a este negocio.",
+      );
+    }
+
+    let belongs =
+      found.businessId === businessId || found.role === UserRole.SUPERADMIN;
+
+    if (
+      !belongs &&
+      found.role === UserRole.ENCARGADO &&
+      organizationId &&
+      found.business?.organizationId === organizationId
+    ) {
+      const access = await tx.userBusinessAccess.findUnique({
+        where: { userId_businessId: { userId: found.id, businessId } },
+        select: { id: true },
+      });
+      if (access) belongs = true;
+    }
+
+    if (!belongs) {
+      throw new OpRejectedError(
+        "USER_NOT_IN_BUSINESS",
+        "El usuario indicado no pertenece a este negocio.",
+      );
+    }
+
+    return {
+      user: {
+        id: found.id,
+        name: found.name,
+        role: found.role,
+        isActive: found.isActive,
+      },
+      inactiveWarning: !found.isActive,
+    };
+  }
+
+  private async validateApproverUser(
+    tx: Prisma.TransactionClient,
+    businessId: string,
+    organizationId: string | null,
+    approverId?: string | null,
+  ): Promise<string | null> {
+    const cleanId = (approverId || "").trim();
+    if (!cleanId) return null;
+
+    const approver = await tx.user.findUnique({
+      where: { id: cleanId },
+      select: {
+        id: true,
+        role: true,
+        businessId: true,
+        isActive: true,
+        business: { select: { organizationId: true } },
+      },
+    });
+
+    if (!approver || !approver.isActive) return null;
+    if (
+      approver.role !== UserRole.ENCARGADO &&
+      approver.role !== UserRole.SUPERADMIN
+    ) {
+      return null;
+    }
+
+    if (
+      approver.role === UserRole.SUPERADMIN ||
+      approver.businessId === businessId
+    ) {
+      return approver.id;
+    }
+
+    if (
+      organizationId &&
+      approver.business?.organizationId === organizationId
+    ) {
+      const access = await tx.userBusinessAccess.findUnique({
+        where: { userId_businessId: { userId: approver.id, businessId } },
+        select: { id: true },
+      });
+      if (access) return approver.id;
+    }
+
+    return null;
+  }
+
+  private async resolveLocalRef(
+    tx: Prisma.TransactionClient,
+    businessId: string,
+    deviceId: string,
+    serverIdInput: string | undefined | null,
+    localIdInput: string | undefined | null,
+    batchMap: Map<string, string>,
+    rejectedLocalIds: Set<string>,
+    label: string,
+  ): Promise<string | null> {
+    const cleanServerId = (serverIdInput || "").trim();
+    if (cleanServerId) return cleanServerId;
+
+    const cleanLocalId = (localIdInput || "").trim();
+    if (!cleanLocalId) return null;
+
+    if (rejectedLocalIds.has(cleanLocalId)) {
+      throw new OpRejectedError(
+        "DEPENDENCY_REJECTED",
+        `La operación previa (${label}) fue rechazada, por lo que esta operación tampoco puede aplicarse.`,
+      );
+    }
+
+    const fromBatch = batchMap.get(cleanLocalId);
+    if (fromBatch) return fromBatch;
+
+    const existingOp = await tx.posOfflineOperation.findFirst({
+      where: {
+        businessId,
+        deviceId,
+        localId: cleanLocalId,
+      },
+      orderBy: { createdAt: "desc" },
+      select: { status: true, serverId: true },
+    });
+
+    if (existingOp) {
+      if (existingOp.status === "REJECTED") {
+        rejectedLocalIds.add(cleanLocalId);
+        throw new OpRejectedError(
+          "DEPENDENCY_REJECTED",
+          `La operación previa (${label}) fue rechazada, por lo que esta operación tampoco puede aplicarse.`,
+        );
+      }
+      if (existingOp.serverId) {
+        batchMap.set(cleanLocalId, existingOp.serverId);
+        return existingOp.serverId;
+      }
+    }
+
+    throw new OpRejectedError(
+      "DEPENDENCY_NOT_FOUND",
+      `No se encontró el registro previo (${label}) para el identificador local indicado.`,
+    );
+  }
+
+  private async processSingleOperation(ctx: {
+    businessId: string;
+    business: {
+      id: string;
+      organizationId: string | null;
+      taxEnabled: boolean;
+      taxRate: number;
+      taxIncluded: boolean;
+      tracksBatches: boolean;
+    };
+    actor: JwtPayload;
+    device: {
+      id: string;
+      deviceId: string;
+      name: string;
+      offlineSeriesPrefix: string;
+    };
+    capabilities: OfflineCapabilities;
+    policies: any;
+    op: OfflineBatchOperationDto;
+    batchLocalIdToServerId: Map<string, string>;
+    rejectedLocalIds: Set<string>;
+  }): Promise<OfflineBatchOperationResult> {
+    const {
+      businessId,
+      business,
+      actor,
+      device,
+      capabilities,
+      policies,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+
+    const cleanClientReqId = op.clientRequestId.trim();
+    const cleanLocalId = op.localId?.trim() || undefined;
+
+    // 1. Idempotencia por (businessId, clientRequestId)
+    const already = await this.prisma.posOfflineOperation.findUnique({
+      where: {
+        businessId_clientRequestId: {
+          businessId,
+          clientRequestId: cleanClientReqId,
+        },
+      },
+    });
+
+    if (already) {
+      if (already.status === "REJECTED") {
+        if (cleanLocalId) rejectedLocalIds.add(cleanLocalId);
+        return {
+          clientRequestId: cleanClientReqId,
+          type: op.type,
+          localId: cleanLocalId,
+          status: "REJECTED",
+          code: already.code || "PREVIOUSLY_REJECTED",
+          message: already.message || "Operación rechazada anteriormente.",
+        };
+      }
+
+      if (cleanLocalId && already.serverId) {
+        batchLocalIdToServerId.set(cleanLocalId, already.serverId);
+      }
+      const summary = (already.payloadSummary as any) || {};
+      return {
+        clientRequestId: cleanClientReqId,
+        type: op.type,
+        localId: cleanLocalId,
+        status: "ALREADY_APPLIED",
+        serverId: already.serverId || undefined,
+        ...(summary.invoiceNumber ? { invoiceNumber: summary.invoiceNumber } : {}),
+        ...(already.code ? { code: already.code } : {}),
+        message: "Operación ya aplicada anteriormente.",
+      };
+    }
+
+    // 2. Validar capacidad habilitada para el negocio
+    if (!this.isCapabilityEnabled(op.type, capabilities)) {
+      const msg = "Esta operación sin internet está deshabilitada para este negocio.";
+      await this.recordRejectedOp({
+        businessId,
+        deviceId: device.deviceId,
+        op,
+        code: "OFFLINE_CAPABILITY_DISABLED",
+        message: msg,
+        rejectedLocalIds,
+      });
+      return {
+        clientRequestId: cleanClientReqId,
+        type: op.type,
+        localId: cleanLocalId,
+        status: "REJECTED",
+        code: "OFFLINE_CAPABILITY_DISABLED",
+        message: msg,
+      };
+    }
+
+    try {
+      const outcome = await this.prisma.$transaction(
+        async (tx) => {
+          const occurredAt = this.parseLocalDate(op.createdAtLocal);
+          const { user: opUser, inactiveWarning } =
+            await this.resolveOperationUser(
+              tx,
+              businessId,
+              business.organizationId,
+              actor,
+              op.offlineUserId,
+            );
+
+          let handlerRes: HandlerOutcome;
+          switch (op.type) {
+            case "SHIFT_OPEN":
+              handlerRes = await this.handleShiftOpen(tx, {
+                businessId,
+                device,
+                opUser,
+                inactiveWarning,
+                occurredAt,
+                op,
+              });
+              break;
+            case "SALE":
+              handlerRes = await this.handleSale(tx, {
+                businessId,
+                business,
+                device,
+                opUser,
+                inactiveWarning,
+                occurredAt,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "VOID":
+              handlerRes = await this.handleVoid(tx, {
+                businessId,
+                business,
+                device,
+                opUser,
+                inactiveWarning,
+                occurredAt,
+                policies,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "RETURN":
+              handlerRes = await this.handleReturn(tx, {
+                businessId,
+                business,
+                device,
+                opUser,
+                inactiveWarning,
+                occurredAt,
+                policies,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "CASH_IN":
+            case "CASH_OUT":
+              handlerRes = await this.handleCashMovement(tx, {
+                businessId,
+                device,
+                opUser,
+                occurredAt,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "SHIFT_CLOSE":
+              handlerRes = await this.handleShiftClose(tx, {
+                businessId,
+                device,
+                opUser,
+                inactiveWarning,
+                occurredAt,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            default:
+              throw new OpRejectedError(
+                "UNSUPPORTED_OPERATION",
+                `Tipo de operación no soportado: ${op.type}`,
+              );
+          }
+
+          // Si el usuario estaba inactivo y no se creó ya un review item específico, registrar revisión
+          if (
+            inactiveWarning &&
+            handlerRes.status === "APPLIED" &&
+            handlerRes.serverId
+          ) {
+            handlerRes = {
+              ...handlerRes,
+              status: "NEEDS_REVIEW",
+              code: "OFFLINE_USER_INACTIVE",
+              message: "Operación aplicada, pero el usuario estaba desactivado.",
+              conflictData: {
+                ...(handlerRes.conflictData || {}),
+                offlineUserId: opUser.id,
+                offlineUserName: opUser.name,
+              },
+            };
+            await tx.posOfflineReviewItem.create({
+              data: {
+                businessId,
+                entityType: handlerRes.reviewEntityType || this.defaultEntityType(op.type),
+                entityId: handlerRes.serverId,
+                operationType: op.type,
+                clientRequestId: cleanClientReqId,
+                deviceId: device.deviceId,
+                deviceName: device.name,
+                userId: opUser.id,
+                userName: opUser.name,
+                code: "OFFLINE_USER_INACTIVE",
+                reason: "Usuario desactivado al sincronizar operación offline",
+                conflictData: handlerRes.conflictData as any,
+              },
+            });
+          }
+
+          await tx.posOfflineOperation.create({
+            data: {
+              businessId,
+              deviceId: device.deviceId,
+              clientRequestId: cleanClientReqId,
+              type: op.type,
+              localId: cleanLocalId ?? null,
+              serverId: handlerRes.serverId ?? null,
+              status: handlerRes.status,
+              code: handlerRes.code ?? null,
+              message: handlerRes.message ?? null,
+              offlineUserId: opUser.id,
+              createdAtLocal: occurredAt,
+              payloadSummary: handlerRes.invoiceNumber
+                ? ({ invoiceNumber: handlerRes.invoiceNumber } as any)
+                : Prisma.JsonNull,
+            },
+          });
+
+          return handlerRes;
+        },
+        { timeout: 15000 },
+      );
+
+      if (cleanLocalId && outcome.serverId) {
+        batchLocalIdToServerId.set(cleanLocalId, outcome.serverId);
+      }
+
+      return {
+        clientRequestId: cleanClientReqId,
+        type: op.type,
+        localId: cleanLocalId,
+        status: outcome.status,
+        serverId: outcome.serverId,
+        ...(outcome.invoiceNumber ? { invoiceNumber: outcome.invoiceNumber } : {}),
+        ...(outcome.code ? { code: outcome.code } : {}),
+        ...(outcome.message ? { message: outcome.message } : {}),
+        ...(outcome.conflictData ? { conflictData: outcome.conflictData } : {}),
+      };
+    } catch (err: any) {
+      const code =
+        err instanceof OpRejectedError ? err.code : "OPERATION_FAILED";
+      const message =
+        err instanceof OpRejectedError
+          ? err.message
+          : "No se pudo aplicar la operación en el servidor.";
+
+      if (!(err instanceof OpRejectedError)) {
+        this.logger.warn(
+          `[syncBatch] Error inesperado en op=${op.type} clientRequestId=${cleanClientReqId}: ${err?.message || "desconocido"}`,
+        );
+      }
+
+      await this.recordRejectedOp({
+        businessId,
+        deviceId: device.deviceId,
+        op,
+        code,
+        message,
+        rejectedLocalIds,
+      });
+
+      return {
+        clientRequestId: cleanClientReqId,
+        type: op.type,
+        localId: cleanLocalId,
+        status: "REJECTED",
+        code,
+        message,
+      };
+    }
+  }
+
+  private defaultEntityType(
+    type: OfflineOperationType,
+  ): "SHIFT" | "SALE" | "VOID" | "RETURN" {
+    switch (type) {
+      case "SHIFT_OPEN":
+      case "SHIFT_CLOSE":
+      case "CASH_IN":
+      case "CASH_OUT":
+        return "SHIFT";
+      case "VOID":
+        return "VOID";
+      case "RETURN":
+        return "RETURN";
+      case "SALE":
+      default:
+        return "SALE";
+    }
+  }
+
+  private async recordRejectedOp(params: {
+    businessId: string;
+    deviceId: string;
+    op: OfflineBatchOperationDto;
+    code: string;
+    message: string;
+    rejectedLocalIds: Set<string>;
+  }) {
+    const cleanLocalId = params.op.localId?.trim() || undefined;
+    if (cleanLocalId) {
+      params.rejectedLocalIds.add(cleanLocalId);
+    }
+    const parsedDate = new Date(params.op.createdAtLocal);
+    const createdAtLocal = Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
+    try {
+      await this.prisma.posOfflineOperation.create({
+        data: {
+          businessId: params.businessId,
+          deviceId: params.deviceId,
+          clientRequestId: params.op.clientRequestId.trim(),
+          type: params.op.type,
+          localId: cleanLocalId ?? null,
+          serverId: null,
+          status: "REJECTED",
+          code: params.code,
+          message: params.message,
+          offlineUserId: params.op.offlineUserId?.trim() || null,
+          createdAtLocal,
+        },
+      });
+    } catch {
+      // Si ya existía por carrera concurrente, ignorar
+    }
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 1. SHIFT_OPEN
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleShiftOpen(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      inactiveWarning: boolean;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+    },
+  ): Promise<HandlerOutcome> {
+    const { businessId, device, opUser, occurredAt, op } = ctx;
+    const payload = op.payload || {};
+
+    const openingCashNum = Number(payload.openingCash ?? 0);
+    if (!Number.isFinite(openingCashNum) || openingCashNum < 0) {
+      throw new OpRejectedError(
+        "INVALID_OPENING_CASH",
+        "El monto de apertura de caja debe ser cero o mayor.",
+      );
+    }
+
+    const existingOpenShifts = await tx.cashRegister.findMany({
+      where: {
+        businessId,
+        deviceId: device.deviceId,
+        status: "OPEN",
+      },
+      select: { id: true, openedAt: true, cashierId: true },
+    });
+
+    const hasConflict = existingOpenShifts.length > 0;
+    const reasonConflict = "Dos turnos abiertos en la misma computadora";
+
+    const created = await tx.cashRegister.create({
+      data: {
+        businessId,
+        cashierId: opUser.id,
+        deviceId: device.deviceId,
+        deviceName: device.name,
+        registerSource: "DESKTOP",
+        openingCash: new Prisma.Decimal(openingCashNum.toFixed(2)),
+        openedAt: occurredAt,
+        createdAt: occurredAt,
+        openedOffline: true,
+        status: "OPEN",
+        notes:
+          typeof payload.notes === "string"
+            ? payload.notes.trim() || null
+            : typeof payload.openingNotes === "string"
+              ? payload.openingNotes.trim() || null
+              : null,
+        needsReview: hasConflict,
+        reviewReason: hasConflict ? reasonConflict : null,
+      },
+    });
+
+    if (hasConflict) {
+      const existingIds = existingOpenShifts.map((s) => s.id);
+      await tx.cashRegister.updateMany({
+        where: { id: { in: existingIds } },
+        data: {
+          needsReview: true,
+          reviewReason: reasonConflict,
+        },
+      });
+
+      const conflictData = {
+        newShiftId: created.id,
+        existingOpenShiftIds: existingIds,
+        deviceId: device.deviceId,
+        deviceName: device.name,
+      };
+
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "SHIFT",
+          entityId: created.id,
+          operationType: "SHIFT_OPEN",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "DUPLICATE_OPEN_SHIFT",
+          reason: reasonConflict,
+          conflictData: conflictData as any,
+        },
+      });
+
+      await this.auditService.record({
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "APERTURA_CAJA",
+        entityType: "CashRegister",
+        entityId: created.id,
+        after: {
+          openedOffline: true,
+          openingCash: openingCashNum,
+          needsReview: true,
+          code: "DUPLICATE_OPEN_SHIFT",
+        },
+        reason: "Apertura de caja sincronizada offline con turno abierto previo",
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: created.id,
+        code: "DUPLICATE_OPEN_SHIFT",
+        message: reasonConflict,
+        conflictData,
+        reviewEntityType: "SHIFT",
+      };
+    }
+
+    await this.auditService.record({
+      businessId,
+      userId: opUser.id,
+      userRole: opUser.role,
+      action: "APERTURA_CAJA",
+      entityType: "CashRegister",
+      entityId: created.id,
+      after: {
+        openedOffline: true,
+        openingCash: openingCashNum,
+        deviceId: device.deviceId,
+      },
+      reason: "Apertura de caja sincronizada offline",
+    });
+
+    return {
+      status: "APPLIED",
+      serverId: created.id,
+      reviewEntityType: "SHIFT",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 2. SALE
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleSale(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      business: {
+        id: string;
+        taxEnabled: boolean;
+        taxRate: number;
+        taxIncluded: boolean;
+        tracksBatches: boolean;
+      };
+      device: {
+        id: string;
+        deviceId: string;
+        name: string;
+        offlineSeriesPrefix: string;
+      };
+      opUser: ResolvedOpUser;
+      inactiveWarning: boolean;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      business,
+      device,
+      opUser,
+      occurredAt,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    // Verificar si ya existe por clientGeneratedId (compatibilidad con sync-offline-sales)
+    const existingSaleByClientId = await tx.sale.findFirst({
+      where: { businessId, clientGeneratedId: op.clientRequestId.trim() },
+      select: { id: true, invoiceNumber: true },
+    });
+    if (existingSaleByClientId) {
+      return {
+        status: "ALREADY_APPLIED",
+        serverId: existingSaleByClientId.id,
+        invoiceNumber: existingSaleByClientId.invoiceNumber,
+        message: "La venta ya estaba registrada en el servidor.",
+      };
+    }
+
+    const rawItems = Array.isArray(payload.items) ? payload.items : [];
+    if (rawItems.length === 0) {
+      throw new OpRejectedError(
+        "EMPTY_SALE_ITEMS",
+        "La venta debe incluir al menos un producto.",
+      );
+    }
+
+    // Resolver turno si se indicó por serverId o localId
+    let resolvedShiftId: string | null = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.cashRegisterId,
+      payload.cashRegisterLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "turno de caja",
+    );
+
+    if (resolvedShiftId) {
+      const shiftExists = await tx.cashRegister.findFirst({
+        where: { id: resolvedShiftId, businessId },
+        select: { id: true },
+      });
+      if (!shiftExists) {
+        resolvedShiftId = null;
+      }
+    }
+
+    if (!resolvedShiftId) {
+      const openDeviceShift = await tx.cashRegister.findFirst({
+        where: {
+          businessId,
+          deviceId: device.deviceId,
+          status: "OPEN",
+        },
+        orderBy: { openedAt: "desc" },
+        select: { id: true },
+      });
+      resolvedShiftId = openDeviceShift?.id || null;
+    }
+
+    const soldWithoutOpenShift = !resolvedShiftId;
+
+    // Cargar productos y validar
+    const productIds: string[] = Array.from(
+      new Set(
+        rawItems
+          .map((i: any) => String(i?.productId || "").trim())
+          .filter(Boolean),
+      ),
+    );
+    if (productIds.length === 0) {
+      throw new OpRejectedError(
+        "PRODUCT_NOT_FOUND",
+        "Todos los artículos de la venta deben tener productId.",
+      );
+    }
+
+    const products = await tx.product.findMany({
+      where: { id: { in: productIds }, businessId },
+      include: {
+        presentations: true,
+        recipeComponents: {
+          include: { componentProduct: true },
+        },
+      },
+    });
+    const productMap = new Map(products.map((p) => [p.id, p]));
+
+    const calcInputs: RawSaleItemCalculationInput[] = [];
+    const preparedLines: Array<{
+      product: any;
+      presentation: any | null;
+      quantity: number;
+      conversionFactor: number;
+      unitPrice: number;
+      discount: number;
+      taxable: boolean;
+      notes: string | null;
+    }> = [];
+
+    for (const item of rawItems) {
+      const pid = String(item?.productId || "").trim();
+      const prod = productMap.get(pid);
+      if (!prod) {
+        throw new OpRejectedError(
+          "PRODUCT_NOT_FOUND",
+          `El producto "${pid}" no existe en el catálogo de este negocio.`,
+        );
+      }
+
+      try {
+        assertNotVariantParent(prod as any);
+      } catch {
+        throw new OpRejectedError(
+          "VARIANT_PARENT_NOT_SELLABLE",
+          `El producto "${prod.name}" es un padre de variantes y no se puede vender directamente.`,
+        );
+      }
+
+      const qty = Number(item.quantity ?? item.qty);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        throw new OpRejectedError(
+          "INVALID_QUANTITY",
+          `Cantidad inválida para "${prod.name}".`,
+        );
+      }
+
+      let presentation: any = null;
+      if (item.presentationId) {
+        presentation = (prod.presentations || []).find(
+          (pr: any) => pr.id === item.presentationId,
+        );
+        if (!presentation) {
+          throw new OpRejectedError(
+            "PRESENTATION_NOT_FOUND",
+            `Presentación no encontrada para "${prod.name}".`,
+          );
+        }
+        if (!Number.isInteger(qty)) {
+          throw new OpRejectedError(
+            "QUANTITY_MUST_BE_INTEGER",
+            `La cantidad de la presentación "${presentation.name}" debe ser entera.`,
+          );
+        }
+      } else {
+        try {
+          validateProductQuantity(prod.unit, qty, prod.name);
+        } catch (qErr: any) {
+          throw new OpRejectedError(
+            "INVALID_QUANTITY",
+            qErr?.message || `Cantidad inválida para "${prod.name}".`,
+          );
+        }
+      }
+
+      const conversionFactor = presentation
+        ? Number(presentation.factor)
+        : 1;
+      const defaultPrice = presentation
+        ? Number(presentation.price)
+        : Number(prod.price);
+      const unitPrice =
+        item.unitPrice !== undefined && item.unitPrice !== null
+          ? Number(item.unitPrice)
+          : defaultPrice;
+      const discount = Number(item.discount ?? 0);
+
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        throw new OpRejectedError(
+          "INVALID_PRICE",
+          `Precio unitario inválido para "${prod.name}".`,
+        );
+      }
+
+      const taxable =
+        item.taxable !== undefined ? Boolean(item.taxable) : Boolean((prod as any).taxable);
+
+      preparedLines.push({
+        product: prod,
+        presentation,
+        quantity: qty,
+        conversionFactor,
+        unitPrice,
+        discount: Number.isFinite(discount) && discount > 0 ? discount : 0,
+        taxable,
+        notes: typeof item.notes === "string" ? item.notes.trim() || null : null,
+      });
+
+      calcInputs.push({
+        productId: prod.id,
+        productName: prod.name,
+        quantity: qty,
+        unitPrice,
+        discount: Number.isFinite(discount) && discount > 0 ? discount : 0,
+        taxable,
+      });
+    }
+
+    const globalDiscount = Number(payload.discountAmount ?? payload.discount ?? 0);
+    const calcResult = calculateSaleTotals(
+      calcInputs,
+      Number.isFinite(globalDiscount) && globalDiscount > 0 ? globalDiscount : 0,
+      {
+        taxEnabled: business.taxEnabled,
+        taxRate: business.taxRate,
+        taxIncluded: business.taxIncluded,
+      },
+    );
+
+    // ── Numeración por serie de la computadora ──
+    const prefix = device.offlineSeriesPrefix;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:series:${prefix}`}))`;
+
+    const devRow = await tx.posDevice.findUnique({
+      where: { id: device.id },
+      select: { offlineInvoiceCounter: true },
+    });
+    let currentCounter = Math.max(1, Number(devRow?.offlineInvoiceCounter || 1));
+
+    const requestedInvoiceRaw =
+      typeof payload.invoiceNumber === "string"
+        ? payload.invoiceNumber.trim()
+        : "";
+    const parsedRequested = parseOfflineInvoiceNumber(requestedInvoiceRaw);
+
+    let chosenSeq = currentCounter;
+    let needsInvoiceReview = false;
+    let invoiceReviewCode: string | undefined;
+    let invoiceReviewReason: string | undefined;
+    let invoiceConflictData: Record<string, any> | undefined;
+
+    const isSeqTaken = async (seqToCheck: number) => {
+      const formatted = formatOfflineInvoiceNumber(prefix, seqToCheck);
+      const exists = await tx.sale.findFirst({
+        where: {
+          businessId,
+          OR: [
+            { offlineSeriesPrefix: prefix, offlineInvoiceSeq: seqToCheck },
+            { invoiceNumber: formatted },
+          ],
+        },
+        select: { id: true },
+      });
+      return Boolean(exists);
+    };
+
+    const findNextFreeSeq = async (startFrom: number) => {
+      let candidate = Math.max(1, startFrom);
+      while (await isSeqTaken(candidate)) {
+        candidate += 1;
+      }
+      return candidate;
+    };
+
+    if (parsedRequested && parsedRequested.prefix === prefix) {
+      if (!(await isSeqTaken(parsedRequested.seq))) {
+        chosenSeq = parsedRequested.seq;
+      } else {
+        chosenSeq = await findNextFreeSeq(
+          Math.max(currentCounter, parsedRequested.seq + 1),
+        );
+        needsInvoiceReview = true;
+        invoiceReviewCode = "DUPLICATE_INVOICE_NUMBER";
+        invoiceReviewReason = "Número de comprobante repetido";
+        invoiceConflictData = {
+          requestedInvoiceNumber: requestedInvoiceRaw,
+          assignedInvoiceNumber: formatOfflineInvoiceNumber(prefix, chosenSeq),
+          offlineSeriesPrefix: prefix,
+        };
+      }
+    } else {
+      chosenSeq = await findNextFreeSeq(currentCounter);
+      if (requestedInvoiceRaw) {
+        needsInvoiceReview = true;
+        invoiceReviewCode = "INVALID_SERIES_PREFIX";
+        invoiceReviewReason =
+          "La serie del comprobante no coincide con la serie asignada a esta computadora";
+        invoiceConflictData = {
+          requestedInvoiceNumber: requestedInvoiceRaw,
+          assignedInvoiceNumber: formatOfflineInvoiceNumber(prefix, chosenSeq),
+          expectedPrefix: prefix,
+        };
+      }
+    }
+
+    const finalInvoiceNumber = formatOfflineInvoiceNumber(prefix, chosenSeq);
+    const nextCounterToPersist = Math.max(currentCounter, chosenSeq + 1);
+    await tx.posDevice.update({
+      where: { id: device.id },
+      data: { offlineInvoiceCounter: nextCounterToPersist },
+    });
+
+    // ── Pagos ──
+    const rawPayments = Array.isArray(payload.payments) ? payload.payments : [];
+    const normalizedPayments: Array<{
+      method: PosPaymentMethod;
+      amount: number;
+      currency: string;
+      exchangeRate: number;
+      amountBase: number;
+      amountTendered: number | null;
+      change: number;
+      reference: string | null;
+    }> = [];
+
+    if (rawPayments.length > 0) {
+      for (const p of rawPayments) {
+        const methodStr = String(p?.method || "EFECTIVO").toUpperCase();
+        const method = (Object.values(PosPaymentMethod).includes(
+          methodStr as PosPaymentMethod,
+        )
+          ? methodStr
+          : PosPaymentMethod.EFECTIVO) as PosPaymentMethod;
+        const currency =
+          String(p?.currency || "NIO").toUpperCase() === "USD" ? "USD" : "NIO";
+        let rate = Number(p?.exchangeRate || 1);
+        if (currency === "USD" && (!Number.isFinite(rate) || rate <= 0)) {
+          const currentRate = await this.exchangeRateService.getCurrentRate(
+            businessId,
+            tx,
+          );
+          rate = currentRate?.rate || 36.6243;
+        }
+        const amount = Number(p?.amount ?? calcResult.total);
+        const amountTendered =
+          p?.amountTendered !== undefined && p?.amountTendered !== null
+            ? Number(p.amountTendered)
+            : null;
+        const change = Number(p?.change ?? 0);
+        const amountBase =
+          p?.amountBase !== undefined && p?.amountBase !== null
+            ? Number(p.amountBase)
+            : currency === "USD"
+              ? Number((amount * rate).toFixed(2))
+              : amount;
+
+        normalizedPayments.push({
+          method,
+          amount,
+          currency,
+          exchangeRate: currency === "USD" ? rate : 1,
+          amountBase,
+          amountTendered,
+          change: Number.isFinite(change) && change > 0 ? change : 0,
+          reference: typeof p?.reference === "string" ? p.reference.trim() || null : null,
+        });
+      }
+    } else {
+      const pmStr = String(payload.paymentMethod || "EFECTIVO").toUpperCase();
+      const method = (Object.values(PosPaymentMethod).includes(
+        pmStr as PosPaymentMethod,
+      )
+        ? pmStr
+        : PosPaymentMethod.EFECTIVO) as PosPaymentMethod;
+      normalizedPayments.push({
+        method,
+        amount: calcResult.total,
+        currency: "NIO",
+        exchangeRate: 1,
+        amountBase: calcResult.total,
+        amountTendered: calcResult.total,
+        change: 0,
+        reference: null,
+      });
+    }
+
+    const distinctMethods = Array.from(
+      new Set(normalizedPayments.map((p) => p.method)),
+    );
+    const salePaymentMethod: PosPaymentMethod =
+      distinctMethods.length > 1
+        ? PosPaymentMethod.MIXTO
+        : distinctMethods[0] || PosPaymentMethod.EFECTIVO;
+
+    const totalTenderedNio = normalizedPayments.reduce(
+      (sum, p) => sum + (p.amountTendered != null ? p.amountTendered : p.amountBase),
+      0,
+    );
+    const totalChangeNio = normalizedPayments.reduce(
+      (sum, p) => sum + (p.change || 0),
+      0,
+    );
+
+    const sale = await tx.sale.create({
+      data: {
+        businessId,
+        cashierId: opUser.id,
+        cashRegisterId: resolvedShiftId,
+        customerId:
+          typeof payload.customerId === "string" && payload.customerId.trim()
+            ? payload.customerId.trim()
+            : null,
+        customerName:
+          typeof payload.customerName === "string"
+            ? payload.customerName.trim() || null
+            : null,
+        invoiceNumber: finalInvoiceNumber,
+        invoiceDate: occurredAt,
+        offlineSeriesPrefix: prefix,
+        offlineInvoiceSeq: chosenSeq,
+        subtotal: calcResult.subtotal,
+        discountAmount: calcResult.discountAmount,
+        taxAmount: calcResult.taxAmount,
+        total: calcResult.total,
+        taxEnabled: business.taxEnabled,
+        taxRate: business.taxRate,
+        taxIncluded: business.taxIncluded,
+        taxModel: "PER_LINE",
+        paymentMethod: salePaymentMethod,
+        amountPaid: Number(totalTenderedNio.toFixed(2)),
+        change: Number(totalChangeNio.toFixed(2)),
+        notes: typeof payload.notes === "string" ? payload.notes.trim() || null : null,
+        status: "COMPLETED",
+        clientGeneratedId: op.clientRequestId.trim(),
+        isOffline: true,
+        occurredAt,
+        syncedAt: new Date(),
+        deviceId: device.deviceId,
+        soldWithoutOpenShift,
+        needsReview: needsInvoiceReview,
+        reviewReason: invoiceReviewReason ?? null,
+        createdAt: occurredAt,
+        items: {
+          create: preparedLines.map((line, idx) => {
+            const calcLine = calcResult.lines[idx];
+            return {
+              productId: line.product.id,
+              productName: line.product.name,
+              barcode: line.product.barcode || null,
+              unit: line.product.unit || "UND",
+              quantity: line.quantity,
+              unitPrice: line.unitPrice,
+              unitCost:
+                line.product.cost != null
+                  ? Number(line.product.cost) * line.conversionFactor
+                  : null,
+              costSource: line.product.cost != null ? "PRODUCT" : "NONE",
+              discount: line.discount,
+              subtotal: calcLine.subtotal,
+              manualDiscountShare: calcLine.manualDiscountShare,
+              taxable: calcLine.taxable,
+              taxRate: calcLine.taxRate,
+              taxAmount: calcLine.taxAmount,
+              presentationId: line.presentation?.id || null,
+              presentationName: line.presentation?.name || null,
+              conversionFactor: new Prisma.Decimal(line.conversionFactor),
+            };
+          }),
+        },
+        payments: {
+          create: normalizedPayments.map((p) => ({
+            method: p.method,
+            amount: new Prisma.Decimal(p.amount.toFixed(2)),
+            currency: p.currency,
+            exchangeRate: new Prisma.Decimal(p.exchangeRate.toFixed(4)),
+            amountBase: new Prisma.Decimal(p.amountBase.toFixed(2)),
+            amountTendered:
+              p.amountTendered !== null
+                ? new Prisma.Decimal(p.amountTendered.toFixed(2))
+                : null,
+            change: new Prisma.Decimal(p.change.toFixed(2)),
+            reference: p.reference,
+            shiftId: resolvedShiftId,
+            createdById: opUser.id,
+            createdAt: occurredAt,
+          })),
+        },
+      },
+      include: { items: true },
+    });
+
+    // ── Descuento de inventario + StockMovement + InventoryDiscrepancy ──
+    for (let idx = 0; idx < preparedLines.length; idx++) {
+      const line = preparedLines[idx];
+      const saleItem = sale.items[idx];
+      const baseQty = round3(line.quantity * line.conversionFactor);
+
+      if (
+        line.product.isRecipe &&
+        Array.isArray(line.product.recipeComponents) &&
+        line.product.recipeComponents.length > 0
+      ) {
+        for (const comp of line.product.recipeComponents) {
+          const compProd = comp.componentProduct;
+          if (!compProd?.trackStock) continue;
+          const compQty = round3(baseQty * Number(comp.quantity));
+          const freshComp = await tx.product.findUnique({
+            where: { id: compProd.id },
+            select: { stock: true, name: true },
+          });
+          const stockBefore = freshComp ? Number(freshComp.stock) : 0;
+          const stockAfter = round3(stockBefore - compQty);
+
+          const isCompTracked = this.batchesService.isTracked(business, compProd);
+          if (isCompTracked) {
+            const allocRes = await this.batchesService.allocateOffline(tx, {
+              businessId,
+              productId: compProd.id,
+              qty: compQty,
+            });
+            if (allocRes.allocations.length > 0) {
+              await tx.saleItemBatch.createMany({
+                data: allocRes.allocations.map((a: any) => ({
+                  saleItemId: saleItem.id,
+                  batchId: a.batchId,
+                  quantity: a.quantity,
+                  createdAt: occurredAt,
+                })),
+              });
+            }
+          } else {
+            await tx.product.update({
+              where: { id: compProd.id },
+              data: { stock: { decrement: compQty } },
+            });
+          }
+
+          await tx.stockMovement.create({
+            data: {
+              businessId,
+              productId: compProd.id,
+              userId: opUser.id,
+              type: "VENTA",
+              quantity: -compQty,
+              stockBefore,
+              stockAfter,
+              concept: `Venta offline ${finalInvoiceNumber} (receta: ${line.product.name})`,
+              reference: sale.id,
+              createdAt: occurredAt,
+            },
+          });
+
+          if (stockAfter < 0) {
+            await tx.inventoryDiscrepancy.create({
+              data: {
+                businessId,
+                saleId: sale.id,
+                productId: compProd.id,
+                expectedStock: stockBefore,
+                resultingStock: stockAfter,
+                notes: `Venta offline ${finalInvoiceNumber}: stock negativo en insumo "${compProd.name}" (disponible: ${stockBefore}, vendido: ${compQty})`,
+                createdAt: occurredAt,
+              },
+            });
+          }
+        }
+      } else if (line.product.trackStock) {
+        const freshProd = await tx.product.findUnique({
+          where: { id: line.product.id },
+          select: { stock: true },
+        });
+        const stockBefore = freshProd ? Number(freshProd.stock) : 0;
+        const stockAfter = round3(stockBefore - baseQty);
+
+        const isTracked = this.batchesService.isTracked(business, line.product);
+        if (isTracked) {
+          const allocRes = await this.batchesService.allocateOffline(tx, {
+            businessId,
+            productId: line.product.id,
+            qty: baseQty,
+          });
+          if (allocRes.allocations.length > 0) {
+            await tx.saleItemBatch.createMany({
+              data: allocRes.allocations.map((a: any) => ({
+                saleItemId: saleItem.id,
+                batchId: a.batchId,
+                quantity: a.quantity,
+                createdAt: occurredAt,
+              })),
+            });
+          }
+        } else {
+          await tx.product.update({
+            where: { id: line.product.id },
+            data: { stock: { decrement: baseQty } },
+          });
+        }
+
+        await tx.stockMovement.create({
+          data: {
+            businessId,
+            productId: line.product.id,
+            userId: opUser.id,
+            type: "VENTA",
+            quantity: -baseQty,
+            stockBefore,
+            stockAfter,
+            concept: line.presentation
+              ? `Venta offline ${finalInvoiceNumber} (${line.quantity} × ${line.presentation.name})`
+              : `Venta offline ${finalInvoiceNumber}`,
+            reference: sale.id,
+            createdAt: occurredAt,
+          },
+        });
+
+        if (stockAfter < 0) {
+          await tx.inventoryDiscrepancy.create({
+            data: {
+              businessId,
+              saleId: sale.id,
+              productId: line.product.id,
+              expectedStock: stockBefore,
+              resultingStock: stockAfter,
+              notes: `Venta offline ${finalInvoiceNumber}: stock negativo en "${line.product.name}" (disponible: ${stockBefore}, vendido: ${baseQty})`,
+              createdAt: occurredAt,
+            },
+          });
+        }
+      }
+    }
+
+    if (needsInvoiceReview && invoiceReviewCode && invoiceReviewReason) {
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "SALE",
+          entityId: sale.id,
+          operationType: "SALE",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: invoiceReviewCode,
+          reason: invoiceReviewReason,
+          conflictData: invoiceConflictData as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: sale.id,
+        invoiceNumber: finalInvoiceNumber,
+        code: invoiceReviewCode,
+        message: invoiceReviewReason,
+        conflictData: invoiceConflictData,
+        reviewEntityType: "SALE",
+      };
+    }
+
+    return {
+      status: "APPLIED",
+      serverId: sale.id,
+      invoiceNumber: finalInvoiceNumber,
+      reviewEntityType: "SALE",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 3. VOID
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleVoid(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      business: {
+        id: string;
+        organizationId: string | null;
+        tracksBatches: boolean;
+      };
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      inactiveWarning: boolean;
+      occurredAt: Date;
+      policies: any;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      business,
+      device,
+      opUser,
+      occurredAt,
+      policies,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    const saleId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.saleId,
+      payload.saleLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "venta",
+    );
+    if (!saleId) {
+      throw new OpRejectedError(
+        "SALE_ID_REQUIRED",
+        "Debés indicar saleId o saleLocalId para anular una venta.",
+      );
+    }
+
+    const sale = await tx.sale.findFirst({
+      where: { id: saleId, businessId },
+      include: {
+        items: {
+          include: {
+            product: {
+              include: {
+                recipeComponents: {
+                  include: { componentProduct: true },
+                },
+              },
+            },
+          },
+        },
+        payments: true,
+        returns: { select: { id: true } },
+      },
+    });
+
+    if (!sale) {
+      throw new OpRejectedError(
+        "SALE_NOT_FOUND",
+        "La venta a anular no existe en este negocio.",
+      );
+    }
+
+    // Si la venta ya estaba anulada en el servidor -> ALREADY_APPLIED sin doble efecto
+    if (sale.status === "VOIDED" || sale.status === "CANCELLED") {
+      return {
+        status: "ALREADY_APPLIED",
+        serverId: sale.id,
+        invoiceNumber: sale.invoiceNumber,
+        code: "SALE_ALREADY_VOIDED",
+        message: "La venta ya estaba anulada en el servidor.",
+        reviewEntityType: "VOID",
+      };
+    }
+
+    if (policies?.voidsCompletedEnabled === false) {
+      throw new OpRejectedError(
+        "VOIDS_DISABLED",
+        "Las anulaciones de ventas están deshabilitadas por política del negocio.",
+      );
+    }
+
+    const reason = String(payload.reason || "").trim();
+    if (!reason) {
+      throw new OpRejectedError(
+        "REASON_REQUIRED",
+        "Debés indicar el motivo de la anulación.",
+      );
+    }
+
+    let approvedById: string | null = null;
+    const isCashierOrSeller =
+      opUser.role === UserRole.CAJERO || opUser.role === UserRole.VENDEDOR;
+    if (isCashierOrSeller && policies?.voidsRequireApproval) {
+      approvedById = await this.validateApproverUser(
+        tx,
+        businessId,
+        business.organizationId,
+        payload.authorizedByUserId,
+      );
+      if (!approvedById) {
+        throw new OpRejectedError(
+          "APPROVAL_REQUIRED",
+          "La anulación requiere aprobación de un encargado o administrador activo.",
+        );
+      }
+    } else if (payload.authorizedByUserId) {
+      approvedById = await this.validateApproverUser(
+        tx,
+        businessId,
+        business.organizationId,
+        payload.authorizedByUserId,
+      );
+    }
+
+    if (sale.returns && sale.returns.length > 0) {
+      throw new OpRejectedError(
+        "SALE_HAS_RETURNS",
+        "La venta tiene devoluciones previas; debés devolver el resto en lugar de anular.",
+      );
+    }
+
+    if (sale.status !== "COMPLETED") {
+      throw new OpRejectedError(
+        "SALE_NOT_VOIDABLE",
+        "Solo se pueden anular ventas completadas.",
+      );
+    }
+
+    // Reposición de stock
+    for (const item of sale.items) {
+      const factor =
+        item.conversionFactor != null ? Number(item.conversionFactor) : 1;
+      const baseQty = round3(Number(item.quantity) * factor);
+      if (
+        item.productId &&
+        item.product?.isRecipe &&
+        item.product.recipeComponents &&
+        item.product.recipeComponents.length > 0
+      ) {
+        for (const comp of item.product.recipeComponents) {
+          const compProd = comp.componentProduct;
+          if (!compProd?.trackStock) continue;
+          const returnQty = round3(baseQty * Number(comp.quantity));
+          const currentComp = await tx.product.findUnique({
+            where: { id: compProd.id },
+            select: { stock: true },
+          });
+          const stockBefore = currentComp ? Number(currentComp.stock) : 0;
+          const stockAfter = round3(stockBefore + returnQty);
+          const isCompTracked = this.batchesService.isTracked(business, compProd);
+          if (isCompTracked) {
+            await this.batchesService.returnToBatches(tx, item.id, returnQty);
+          } else {
+            await tx.product.update({
+              where: { id: compProd.id },
+              data: { stock: { increment: returnQty } },
+            });
+          }
+          await tx.stockMovement.create({
+            data: {
+              businessId,
+              productId: compProd.id,
+              userId: opUser.id,
+              type: "DEVOLUCION",
+              quantity: returnQty,
+              stockBefore,
+              stockAfter,
+              concept: `Anulación offline venta ${sale.invoiceNumber} (receta: ${item.productName})`,
+              reference: sale.id,
+              createdAt: occurredAt,
+            },
+          });
+        }
+      } else if (item.productId && item.product?.trackStock) {
+        const currentProd = await tx.product.findUnique({
+          where: { id: item.productId },
+          select: { stock: true },
+        });
+        const stockBefore = currentProd ? Number(currentProd.stock) : 0;
+        const stockAfter = round3(stockBefore + baseQty);
+        const isTracked = this.batchesService.isTracked(business, item.product);
+        if (isTracked) {
+          await this.batchesService.returnToBatches(tx, item.id, baseQty);
+        } else {
+          await tx.product.update({
+            where: { id: item.productId },
+            data: { stock: { increment: baseQty } },
+          });
+        }
+        await tx.stockMovement.create({
+          data: {
+            businessId,
+            productId: item.productId,
+            userId: opUser.id,
+            type: "DEVOLUCION",
+            quantity: baseQty,
+            stockBefore,
+            stockAfter,
+            concept: item.presentationName
+              ? `Anulación offline venta ${sale.invoiceNumber} (${item.quantity} × ${item.presentationName})`
+              : `Anulación offline venta ${sale.invoiceNumber}`,
+            reference: sale.id,
+            createdAt: occurredAt,
+          },
+        });
+      }
+    }
+
+    // Reverso de efectivo
+    let netCashPaidDec = new Prisma.Decimal(0);
+    if (sale.payments && sale.payments.length > 0) {
+      for (const p of sale.payments) {
+        if (p.method === PosPaymentMethod.EFECTIVO) {
+          const tendered = new Prisma.Decimal(
+            p.amountTendered != null
+              ? p.amountTendered.toString()
+              : p.amount.toString(),
+          );
+          const change = new Prisma.Decimal(
+            p.change != null ? p.change.toString() : 0,
+          );
+          const isUsd = (p.currency || "").toUpperCase() === "USD";
+          if (isUsd) {
+            const rate = new Prisma.Decimal(
+              p.exchangeRate != null ? p.exchangeRate.toString() : 1,
+            );
+            const baseTendered =
+              p.amountBase != null
+                ? new Prisma.Decimal(p.amountBase.toString())
+                : tendered.times(rate).toDecimalPlaces(2);
+            netCashPaidDec = netCashPaidDec.plus(baseTendered.minus(change));
+          } else {
+            netCashPaidDec = netCashPaidDec.plus(tendered.minus(change));
+          }
+        }
+      }
+    } else if (sale.paymentMethod === PosPaymentMethod.EFECTIVO) {
+      netCashPaidDec = new Prisma.Decimal(
+        sale.total != null ? sale.total.toString() : 0,
+      );
+    }
+
+    if (netCashPaidDec.greaterThan(0)) {
+      let targetShiftId = await this.resolveLocalRef(
+        tx,
+        businessId,
+        device.deviceId,
+        payload.cashRegisterId,
+        payload.cashRegisterLocalId,
+        batchLocalIdToServerId,
+        rejectedLocalIds,
+        "turno de caja",
+      );
+      if (!targetShiftId && sale.cashRegisterId) {
+        const saleShift = await tx.cashRegister.findFirst({
+          where: { id: sale.cashRegisterId, businessId, status: "OPEN" },
+          select: { id: true },
+        });
+        targetShiftId = saleShift?.id || null;
+      }
+      if (!targetShiftId) {
+        const openDeviceShift = await tx.cashRegister.findFirst({
+          where: { businessId, deviceId: device.deviceId, status: "OPEN" },
+          orderBy: { openedAt: "desc" },
+          select: { id: true },
+        });
+        targetShiftId = openDeviceShift?.id || null;
+      }
+
+      if (targetShiftId) {
+        await tx.cashMovement.create({
+          data: {
+            businessId,
+            cashRegisterId: targetShiftId,
+            userId: opUser.id,
+            type: "SALIDA",
+            amount: netCashPaidDec,
+            concept: `Anulación venta ${sale.invoiceNumber}`,
+            currency: "NIO",
+            exchangeRate: new Prisma.Decimal(1),
+            amountBase: netCashPaidDec,
+            createdAt: occurredAt,
+          },
+        });
+      }
+    }
+
+    await tx.sale.update({
+      where: { id: sale.id },
+      data: {
+        status: "VOIDED",
+        voidedAt: occurredAt,
+        voidedById: opUser.id,
+        voidReason: reason,
+        voidApprovedById: approvedById,
+      },
+    });
+
+    await this.auditService.record({
+      businessId,
+      userId: opUser.id,
+      userRole: opUser.role,
+      action: "ANULAR_VENTA",
+      entityType: "Sale",
+      entityId: sale.id,
+      after: {
+        status: "VOIDED",
+        reason,
+        approvedById,
+        syncedFromOfflineBatch: true,
+      },
+      reason,
+    });
+
+    return {
+      status: "APPLIED",
+      serverId: sale.id,
+      invoiceNumber: sale.invoiceNumber,
+      reviewEntityType: "VOID",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 4. RETURN
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleReturn(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      business: {
+        id: string;
+        organizationId: string | null;
+        tracksBatches: boolean;
+      };
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      inactiveWarning: boolean;
+      occurredAt: Date;
+      policies: any;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      business,
+      device,
+      opUser,
+      occurredAt,
+      policies,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    if (policies?.returnsEnabled === false) {
+      throw new OpRejectedError(
+        "RETURNS_DISABLED",
+        "Las devoluciones están deshabilitadas por política del negocio.",
+      );
+    }
+
+    const reason = String(payload.reason || "").trim();
+    if (!reason) {
+      throw new OpRejectedError(
+        "REASON_REQUIRED",
+        "Debés indicar el motivo de la devolución.",
+      );
+    }
+
+    let approvedById: string | null = null;
+    const isCashierOrSeller =
+      opUser.role === UserRole.CAJERO || opUser.role === UserRole.VENDEDOR;
+    if (isCashierOrSeller && policies?.returnsRequireApproval) {
+      approvedById = await this.validateApproverUser(
+        tx,
+        businessId,
+        business.organizationId,
+        payload.authorizedByUserId,
+      );
+      if (!approvedById) {
+        throw new OpRejectedError(
+          "APPROVAL_REQUIRED",
+          "La devolución requiere aprobación de un encargado o administrador activo.",
+        );
+      }
+    } else if (payload.authorizedByUserId) {
+      approvedById = await this.validateApproverUser(
+        tx,
+        businessId,
+        business.organizationId,
+        payload.authorizedByUserId,
+      );
+    }
+
+    const saleId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.saleId,
+      payload.saleLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "venta",
+    );
+    if (!saleId) {
+      throw new OpRejectedError(
+        "SALE_ID_REQUIRED",
+        "Debés indicar saleId o saleLocalId para registrar una devolución.",
+      );
+    }
+
+    const sale = await tx.sale.findFirst({
+      where: { id: saleId, businessId },
+      include: {
+        items: {
+          include: {
+            product: {
+              include: {
+                recipeComponents: {
+                  include: { componentProduct: true },
+                },
+              },
+            },
+          },
+        },
+        payments: true,
+        returns: true,
+        creditAccount: true,
+      },
+    });
+
+    if (!sale) {
+      throw new OpRejectedError(
+        "SALE_NOT_FOUND",
+        "La venta para devolución no existe en este negocio.",
+      );
+    }
+
+    if (sale.status === "VOIDED" || sale.status === "CANCELLED") {
+      throw new OpRejectedError(
+        "SALE_VOIDED",
+        "No se puede devolver una venta que ya fue anulada.",
+      );
+    }
+
+    if (sale.status === "RETURNED") {
+      return {
+        status: "ALREADY_APPLIED",
+        serverId: sale.id,
+        invoiceNumber: sale.invoiceNumber,
+        code: "SALE_ALREADY_RETURNED",
+        message: "La venta ya había sido devuelta en su totalidad.",
+        reviewEntityType: "RETURN",
+      };
+    }
+
+    if (policies?.returnsMaxDays && policies.returnsMaxDays > 0) {
+      const diffDays =
+        (occurredAt.getTime() - new Date(sale.createdAt).getTime()) /
+        (1000 * 60 * 60 * 24);
+      if (diffDays > policies.returnsMaxDays) {
+        throw new OpRejectedError(
+          "RETURN_WINDOW_EXCEEDED",
+          `La venta supera el plazo máximo de ${policies.returnsMaxDays} días para devoluciones.`,
+        );
+      }
+    }
+
+    const reqItems = Array.isArray(payload.items) ? payload.items : [];
+    if (reqItems.length === 0) {
+      throw new OpRejectedError(
+        "EMPTY_RETURN_ITEMS",
+        "Debés indicar al menos un artículo para devolver.",
+      );
+    }
+
+    const previouslyRefundedDec = (sale.returns || []).reduce(
+      (s, r) => s.plus(new Prisma.Decimal(r.refundAmount.toString())),
+      new Prisma.Decimal(0),
+    );
+    const remainingSaleRefundableDec = new Prisma.Decimal(
+      sale.total.toString(),
+    ).minus(previouslyRefundedDec);
+
+    let totalReturnRefundDec = new Prisma.Decimal(0);
+    let totalReturnTaxDec = new Prisma.Decimal(0);
+    const cappedAdjustments: Array<Record<string, any>> = [];
+    const returnLinesData: Array<{
+      saleItem: any;
+      qty: number;
+      restock: boolean;
+      discountProrated: number;
+      taxRate: number;
+      taxIncluded: boolean;
+      taxAmount: number;
+      refundAmount: number;
+    }> = [];
+
+    const appliedBySaleItemId = new Map<string, number>();
+
+    for (const itemInput of reqItems) {
+      const saleItem =
+        (itemInput.saleItemId
+          ? sale.items.find((si) => si.id === itemInput.saleItemId)
+          : undefined) ||
+        sale.items.find(
+          (si) =>
+            si.productId === itemInput.productId &&
+            (itemInput.presentationId
+              ? si.presentationId === itemInput.presentationId
+              : true),
+        );
+
+      if (!saleItem) {
+        throw new OpRejectedError(
+          "SALE_ITEM_NOT_FOUND",
+          "Uno de los artículos a devolver no pertenece a la venta indicada.",
+        );
+      }
+
+      const requestedQty = Number(itemInput.qty ?? itemInput.quantity);
+      if (!Number.isFinite(requestedQty) || requestedQty <= 0) {
+        throw new OpRejectedError(
+          "INVALID_QUANTITY",
+          `Cantidad a devolver inválida para ${saleItem.productName}.`,
+        );
+      }
+
+      const alreadyInThisReq = appliedBySaleItemId.get(saleItem.id) || 0;
+      const availableQty = round3(
+        Number(saleItem.quantity) -
+          Number(saleItem.returnedQty || 0) -
+          alreadyInThisReq,
+      );
+
+      let effectiveQty = requestedQty;
+      if (effectiveQty > availableQty) {
+        effectiveQty = Math.max(0, availableQty);
+        cappedAdjustments.push({
+          saleItemId: saleItem.id,
+          productId: saleItem.productId,
+          productName: saleItem.productName,
+          requestedQty,
+          appliedQty: effectiveQty,
+          alreadyReturnedQty: Number(saleItem.returnedQty || 0),
+          soldQty: Number(saleItem.quantity),
+        });
+      }
+
+      if (effectiveQty <= 0) {
+        continue;
+      }
+
+      appliedBySaleItemId.set(saleItem.id, alreadyInThisReq + effectiveQty);
+
+      const returningQtyDec = new Prisma.Decimal(effectiveQty.toString());
+      const qtyRatio = returningQtyDec.dividedBy(
+        new Prisma.Decimal(saleItem.quantity.toString()),
+      );
+      const lineChargedSubtotalDec = new Prisma.Decimal(
+        saleItem.subtotal.toString(),
+      ).times(qtyRatio);
+
+      let lineTaxDec = new Prisma.Decimal(0);
+      let lineRefundDec = new Prisma.Decimal(0);
+      let proratedDiscountDec = new Prisma.Decimal(0);
+
+      if (sale.taxModel === "PER_LINE") {
+        proratedDiscountDec = new Prisma.Decimal(
+          saleItem.manualDiscountShare || 0,
+        )
+          .times(qtyRatio)
+          .toDecimalPlaces(2);
+        const netBaseDec = lineChargedSubtotalDec.minus(proratedDiscountDec);
+
+        if (saleItem.taxable && (saleItem.taxAmount || 0) > 0) {
+          lineTaxDec = new Prisma.Decimal(saleItem.taxAmount.toString())
+            .times(qtyRatio)
+            .toDecimalPlaces(2);
+        }
+        lineRefundDec = sale.taxIncluded
+          ? netBaseDec.toDecimalPlaces(2)
+          : netBaseDec.plus(lineTaxDec).toDecimalPlaces(2);
+      } else {
+        const saleSubtotalDec = new Prisma.Decimal(sale.subtotal.toString());
+        const saleDiscountDec = new Prisma.Decimal(
+          sale.discountAmount.toString(),
+        );
+        if (
+          saleSubtotalDec.greaterThan(0) &&
+          saleDiscountDec.greaterThan(0)
+        ) {
+          proratedDiscountDec = lineChargedSubtotalDec
+            .dividedBy(saleSubtotalDec)
+            .times(saleDiscountDec)
+            .toDecimalPlaces(2);
+        }
+        const netBaseDec = lineChargedSubtotalDec.minus(proratedDiscountDec);
+        if (sale.taxEnabled && sale.taxRate > 0) {
+          const rateDec = new Prisma.Decimal(sale.taxRate.toString()).dividedBy(
+            100,
+          );
+          if (sale.taxIncluded) {
+            lineTaxDec = netBaseDec
+              .minus(netBaseDec.dividedBy(new Prisma.Decimal(1).plus(rateDec)))
+              .toDecimalPlaces(2);
+            lineRefundDec = netBaseDec.toDecimalPlaces(2);
+          } else {
+            lineTaxDec = netBaseDec.times(rateDec).toDecimalPlaces(2);
+            lineRefundDec = netBaseDec.plus(lineTaxDec).toDecimalPlaces(2);
+          }
+        } else {
+          lineRefundDec = netBaseDec.toDecimalPlaces(2);
+        }
+      }
+
+      totalReturnRefundDec = totalReturnRefundDec.plus(lineRefundDec);
+      totalReturnTaxDec = totalReturnTaxDec.plus(lineTaxDec);
+
+      returnLinesData.push({
+        saleItem,
+        qty: effectiveQty,
+        restock: itemInput.restock !== false,
+        discountProrated: Number(proratedDiscountDec),
+        taxRate:
+          sale.taxModel === "PER_LINE"
+            ? saleItem.taxable
+              ? saleItem.taxRate
+              : 0
+            : sale.taxRate,
+        taxIncluded: sale.taxModel === "PER_LINE" ? false : sale.taxIncluded,
+        taxAmount: Number(lineTaxDec),
+        refundAmount: Number(lineRefundDec),
+      });
+    }
+
+    if (returnLinesData.length === 0) {
+      throw new OpRejectedError(
+        "NOTHING_TO_RETURN",
+        "Los artículos indicados ya no tienen cantidad disponible para devolver.",
+      );
+    }
+
+    let allItemsFullyReturned = true;
+    for (const item of sale.items) {
+      const added = appliedBySaleItemId.get(item.id) || 0;
+      if (Number(item.returnedQty || 0) + added < Number(item.quantity)) {
+        allItemsFullyReturned = false;
+        break;
+      }
+    }
+
+    if (allItemsFullyReturned) {
+      if (!totalReturnRefundDec.equals(remainingSaleRefundableDec)) {
+        totalReturnRefundDec = remainingSaleRefundableDec;
+        if (returnLinesData.length > 0) {
+          const othersSum = returnLinesData
+            .slice(0, -1)
+            .reduce(
+              (s, l) => s.plus(new Prisma.Decimal(l.refundAmount)),
+              new Prisma.Decimal(0),
+            );
+          returnLinesData[returnLinesData.length - 1].refundAmount = Number(
+            remainingSaleRefundableDec.minus(othersSum),
+          );
+        }
+      }
+    } else if (totalReturnRefundDec.greaterThan(remainingSaleRefundableDec)) {
+      totalReturnRefundDec = remainingSaleRefundableDec;
+    }
+
+    const rawRefundMethod = String(
+      payload.refundMethod ||
+        (sale.paymentMethod === PosPaymentMethod.CREDITO
+          ? PosPaymentMethod.CREDITO
+          : PosPaymentMethod.EFECTIVO),
+    ).toUpperCase();
+    const refundMethod = (Object.values(PosPaymentMethod).includes(
+      rawRefundMethod as PosPaymentMethod,
+    )
+      ? rawRefundMethod
+      : PosPaymentMethod.EFECTIVO) as PosPaymentMethod;
+
+    // Movimiento de caja si es efectivo
+    let openShiftId: string | null = null;
+    if (
+      refundMethod === PosPaymentMethod.EFECTIVO &&
+      totalReturnRefundDec.greaterThan(0) &&
+      payload.affectCashRegister !== false
+    ) {
+      let targetShiftId = await this.resolveLocalRef(
+        tx,
+        businessId,
+        device.deviceId,
+        payload.cashRegisterId,
+        payload.cashRegisterLocalId,
+        batchLocalIdToServerId,
+        rejectedLocalIds,
+        "turno de caja",
+      );
+      if (!targetShiftId && sale.cashRegisterId) {
+        const saleShift = await tx.cashRegister.findFirst({
+          where: { id: sale.cashRegisterId, businessId, status: "OPEN" },
+          select: { id: true },
+        });
+        targetShiftId = saleShift?.id || null;
+      }
+      if (!targetShiftId) {
+        const openDeviceShift = await tx.cashRegister.findFirst({
+          where: { businessId, deviceId: device.deviceId, status: "OPEN" },
+          orderBy: { openedAt: "desc" },
+          select: { id: true },
+        });
+        targetShiftId = openDeviceShift?.id || null;
+      }
+      if (targetShiftId) {
+        openShiftId = targetShiftId;
+        await tx.cashMovement.create({
+          data: {
+            businessId,
+            cashRegisterId: targetShiftId,
+            userId: opUser.id,
+            type: "SALIDA",
+            amount: totalReturnRefundDec,
+            concept: `Reembolso devolución venta ${sale.invoiceNumber}`,
+            currency: "NIO",
+            exchangeRate: new Prisma.Decimal(1),
+            amountBase: totalReturnRefundDec,
+            createdAt: occurredAt,
+          },
+        });
+      }
+    }
+
+    if (refundMethod === PosPaymentMethod.CREDITO && sale.creditAccount) {
+      const currentBalDec = new Prisma.Decimal(
+        sale.creditAccount.balance.toString(),
+      );
+      if (totalReturnRefundDec.greaterThanOrEqualTo(currentBalDec)) {
+        await tx.creditAccount.update({
+          where: { id: sale.creditAccount.id },
+          data: { balance: 0, status: CreditAccountStatus.CANCELLED },
+        });
+        await tx.creditInstallment.updateMany({
+          where: { creditAccountId: sale.creditAccount.id },
+          data: { status: CreditInstallmentStatus.CANCELLED },
+        });
+      } else {
+        const newBalDec = currentBalDec.minus(totalReturnRefundDec);
+        await tx.creditAccount.update({
+          where: { id: sale.creditAccount.id },
+          data: {
+            balance: Number(newBalDec),
+            status: newBalDec.equals(0)
+              ? CreditAccountStatus.PAID
+              : CreditAccountStatus.PARTIALLY_PAID,
+          },
+        });
+      }
+    }
+
+    // Reposición de stock y actualización de returnedQty
+    for (const line of returnLinesData) {
+      const saleItem = line.saleItem;
+      const factor =
+        saleItem.conversionFactor != null
+          ? Number(saleItem.conversionFactor)
+          : 1;
+      const baseRestockQty = round3(line.qty * factor);
+
+      await tx.saleItem.update({
+        where: { id: saleItem.id },
+        data: { returnedQty: { increment: line.qty } },
+      });
+
+      if (
+        saleItem.productId &&
+        saleItem.product?.isRecipe &&
+        saleItem.product.recipeComponents &&
+        saleItem.product.recipeComponents.length > 0
+      ) {
+        for (const comp of saleItem.product.recipeComponents) {
+          const compProd = comp.componentProduct;
+          if (!compProd?.trackStock) continue;
+          const compQty = round3(baseRestockQty * Number(comp.quantity));
+          const currentProd = await tx.product.findUnique({
+            where: { id: compProd.id },
+            select: { stock: true },
+          });
+          const stockBefore = currentProd ? Number(currentProd.stock) : 0;
+          if (line.restock) {
+            const stockAfter = round3(stockBefore + compQty);
+            const isCompTracked = this.batchesService.isTracked(
+              business,
+              compProd,
+            );
+            if (isCompTracked) {
+              await this.batchesService.returnToBatches(
+                tx,
+                saleItem.id,
+                compQty,
+              );
+            } else {
+              await tx.product.update({
+                where: { id: compProd.id },
+                data: { stock: { increment: compQty } },
+              });
+            }
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: compProd.id,
+                userId: opUser.id,
+                type: "DEVOLUCION",
+                quantity: compQty,
+                stockBefore,
+                stockAfter,
+                concept: `Devolución offline receta: ${saleItem.productName}`,
+                reference: sale.id,
+                createdAt: occurredAt,
+              },
+            });
+          }
+        }
+      } else if (saleItem.productId && saleItem.product?.trackStock) {
+        const currentProd = await tx.product.findUnique({
+          where: { id: saleItem.productId },
+          select: { stock: true },
+        });
+        const stockBefore = currentProd ? Number(currentProd.stock) : 0;
+        if (line.restock) {
+          const stockAfter = round3(stockBefore + baseRestockQty);
+          const isTracked = this.batchesService.isTracked(
+            business,
+            saleItem.product,
+          );
+          if (isTracked) {
+            await this.batchesService.returnToBatches(
+              tx,
+              saleItem.id,
+              baseRestockQty,
+            );
+          } else {
+            await tx.product.update({
+              where: { id: saleItem.productId },
+              data: { stock: { increment: baseRestockQty } },
+            });
+          }
+          await tx.stockMovement.create({
+            data: {
+              businessId,
+              productId: saleItem.productId,
+              userId: opUser.id,
+              type: "DEVOLUCION",
+              quantity: baseRestockQty,
+              stockBefore,
+              stockAfter,
+              concept: saleItem.presentationName
+                ? `Devolución offline venta ${sale.invoiceNumber} (${line.qty} × ${saleItem.presentationName})`
+                : `Devolución offline venta ${sale.invoiceNumber}`,
+              reference: sale.id,
+              createdAt: occurredAt,
+            },
+          });
+        } else {
+          await tx.stockMovement.create({
+            data: {
+              businessId,
+              productId: saleItem.productId,
+              userId: opUser.id,
+              type: "AJUSTE",
+              quantity: 0,
+              stockBefore,
+              stockAfter: stockBefore,
+              concept: `Merma/daño devolución offline venta ${sale.invoiceNumber}`,
+              reference: sale.id,
+              createdAt: occurredAt,
+            },
+          });
+        }
+      }
+    }
+
+    const returnCount = await tx.saleReturn.count({ where: { businessId } });
+    const returnNumber = `DEV-${String(returnCount + 1).padStart(4, "0")}`;
+
+    const returnRecord = await tx.saleReturn.create({
+      data: {
+        saleId: sale.id,
+        businessId,
+        returnNumber,
+        reason,
+        notes:
+          typeof payload.notes === "string" ? payload.notes.trim() || null : null,
+        refundMethod,
+        refundAmount: Number(totalReturnRefundDec),
+        taxRefunded: Number(totalReturnTaxDec),
+        createdById: opUser.id,
+        approvedById,
+        shiftId: openShiftId,
+        createdAt: occurredAt,
+        items: {
+          create: returnLinesData.map((l) => ({
+            saleItemId: l.saleItem.id,
+            productId: l.saleItem.productId,
+            productName: l.saleItem.productName,
+            quantity: l.qty,
+            unitPrice: l.saleItem.unitPrice,
+            discountProrated: l.discountProrated,
+            taxRate: l.taxRate,
+            taxIncluded: l.taxIncluded,
+            taxAmount: l.taxAmount,
+            refundAmount: l.refundAmount,
+            restock: l.restock,
+          })),
+        },
+      },
+    });
+
+    await tx.sale.update({
+      where: { id: sale.id },
+      data: {
+        status: allItemsFullyReturned ? "RETURNED" : "PARTIALLY_RETURNED",
+      },
+    });
+
+    await this.auditService.record({
+      businessId,
+      userId: opUser.id,
+      userRole: opUser.role,
+      action: "DEVOLUCION_VENTA",
+      entityType: "SaleReturn",
+      entityId: returnRecord.id,
+      after: {
+        saleId: sale.id,
+        returnNumber,
+        refundMethod,
+        refundAmount: Number(totalReturnRefundDec),
+        capped: cappedAdjustments.length > 0,
+        syncedFromOfflineBatch: true,
+      },
+      reason,
+    });
+
+    if (cappedAdjustments.length > 0) {
+      const reviewReason =
+        "La cantidad a devolver superó lo disponible y se ajustó al máximo devolvible";
+      const conflictData = {
+        saleId: sale.id,
+        invoiceNumber: sale.invoiceNumber,
+        returnId: returnRecord.id,
+        returnNumber,
+        adjustments: cappedAdjustments,
+      };
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "RETURN",
+          entityId: returnRecord.id,
+          operationType: "RETURN",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "RETURN_QTY_CAPPED",
+          reason: reviewReason,
+          conflictData: conflictData as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: returnRecord.id,
+        invoiceNumber: sale.invoiceNumber,
+        code: "RETURN_QTY_CAPPED",
+        message: reviewReason,
+        conflictData,
+        reviewEntityType: "RETURN",
+      };
+    }
+
+    return {
+      status: "APPLIED",
+      serverId: returnRecord.id,
+      invoiceNumber: sale.invoiceNumber,
+      reviewEntityType: "RETURN",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 5. CASH_IN / CASH_OUT
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleCashMovement(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      device,
+      opUser,
+      occurredAt,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    const amountNum = Number(payload.amount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      throw new OpRejectedError(
+        "INVALID_AMOUNT",
+        "El monto del movimiento de efectivo debe ser mayor que cero.",
+      );
+    }
+
+    const concept = String(payload.concept || payload.reason || "").trim();
+    if (!concept) {
+      throw new OpRejectedError(
+        "REASON_REQUIRED",
+        "Debés indicar el motivo o concepto del movimiento de efectivo.",
+      );
+    }
+
+    let shiftId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.cashRegisterId,
+      payload.cashRegisterLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "turno de caja",
+    );
+
+    if (!shiftId) {
+      const openDeviceShift = await tx.cashRegister.findFirst({
+        where: { businessId, deviceId: device.deviceId, status: "OPEN" },
+        orderBy: { openedAt: "desc" },
+        select: { id: true },
+      });
+      shiftId = openDeviceShift?.id || null;
+    }
+
+    if (!shiftId) {
+      throw new OpRejectedError(
+        "SHIFT_NOT_FOUND",
+        "No hay turno de caja abierto para registrar este movimiento de efectivo.",
+      );
+    }
+
+    const shift = await tx.cashRegister.findFirst({
+      where: { id: shiftId, businessId },
+      select: { id: true, status: true },
+    });
+    if (!shift) {
+      throw new OpRejectedError(
+        "SHIFT_NOT_FOUND",
+        "El turno de caja indicado no existe.",
+      );
+    }
+    if (shift.status !== "OPEN") {
+      throw new OpRejectedError(
+        "SHIFT_CLOSED",
+        "No se pueden registrar movimientos en un turno que ya está cerrado.",
+      );
+    }
+
+    const currency =
+      String(payload.currency || "NIO").toUpperCase() === "USD" ? "USD" : "NIO";
+    let exchangeRateNum = 1;
+    if (currency === "USD") {
+      const payloadRate = Number(payload.exchangeRate);
+      if (Number.isFinite(payloadRate) && payloadRate > 0) {
+        exchangeRateNum = payloadRate;
+      } else {
+        const currentRate = await this.exchangeRateService.getCurrentRate(
+          businessId,
+          tx,
+        );
+        exchangeRateNum = currentRate?.rate || 36.6243;
+      }
+    }
+
+    const amountDec = new Prisma.Decimal(amountNum.toFixed(2));
+    const rateDec = new Prisma.Decimal(exchangeRateNum.toFixed(4));
+    const amountBaseDec =
+      currency === "USD"
+        ? amountDec.times(rateDec).toDecimalPlaces(2)
+        : amountDec;
+
+    const movementType = op.type === "CASH_IN" ? "ENTRADA" : "SALIDA";
+
+    const movement = await tx.cashMovement.create({
+      data: {
+        businessId,
+        cashRegisterId: shift.id,
+        userId: opUser.id,
+        type: movementType,
+        amount: amountDec,
+        concept,
+        currency,
+        exchangeRate: rateDec,
+        amountBase: amountBaseDec,
+        createdAt: occurredAt,
+      },
+    });
+
+    await this.auditService.record({
+      businessId,
+      userId: opUser.id,
+      userRole: opUser.role,
+      action: "MOVIMIENTO_CAJA",
+      entityType: "CashMovement",
+      entityId: movement.id,
+      after: {
+        cashRegisterId: shift.id,
+        type: movementType,
+        amount: Number(amountDec),
+        currency,
+        concept,
+        syncedFromOfflineBatch: true,
+      },
+      reason: concept,
+    });
+
+    return {
+      status: "APPLIED",
+      serverId: movement.id,
+      reviewEntityType: "SHIFT",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 6. SHIFT_CLOSE
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleShiftClose(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      inactiveWarning: boolean;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      device,
+      opUser,
+      occurredAt,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    let shiftId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.cashRegisterId,
+      payload.cashRegisterLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "turno de caja",
+    );
+
+    if (!shiftId) {
+      const openDeviceShift = await tx.cashRegister.findFirst({
+        where: { businessId, deviceId: device.deviceId, status: "OPEN" },
+        orderBy: { openedAt: "desc" },
+        select: { id: true },
+      });
+      shiftId = openDeviceShift?.id || null;
+    }
+
+    if (!shiftId) {
+      throw new OpRejectedError(
+        "SHIFT_NOT_FOUND",
+        "No se encontró el turno de caja a cerrar.",
+      );
+    }
+
+    const register = await tx.cashRegister.findFirst({
+      where: { id: shiftId, businessId },
+      include: {
+        sales: { include: { payments: true } },
+        movements: true,
+        tips: {
+          select: {
+            amount: true,
+            currency: true,
+            paymentMethod: true,
+            status: true,
+          },
+        },
+      },
+    });
+
+    if (!register) {
+      throw new OpRejectedError(
+        "SHIFT_NOT_FOUND",
+        "El turno de caja indicado no existe.",
+      );
+    }
+
+    if (register.status === "CLOSED") {
+      return {
+        status: "ALREADY_APPLIED",
+        serverId: register.id,
+        code: "SHIFT_ALREADY_CLOSED",
+        message: "El turno ya estaba cerrado en el servidor.",
+        reviewEntityType: "SHIFT",
+      };
+    }
+
+    // Misma regla de roles que en línea: CAJERO solo cierra su propio turno/computadora
+    const isCashierOrSeller =
+      opUser.role === UserRole.CAJERO || opUser.role === UserRole.VENDEDOR;
+    if (
+      isCashierOrSeller &&
+      register.cashierId !== opUser.id &&
+      register.deviceId !== device.deviceId
+    ) {
+      throw new OpRejectedError(
+        "FORBIDDEN_SHIFT_CLOSE",
+        "Solo podés cerrar tu propio turno o el turno abierto en tu computadora.",
+      );
+    }
+
+    const closingCashNum = Number(payload.closingCash);
+    if (!Number.isFinite(closingCashNum) || closingCashNum < 0) {
+      throw new OpRejectedError(
+        "INVALID_CLOSING_CASH",
+        "El monto contado de cierre (closingCash) debe ser cero o mayor.",
+      );
+    }
+    const closingCashDec = new Prisma.Decimal(closingCashNum.toFixed(2));
+
+    const hasClosingCashUsd =
+      payload.closingCashUsd !== undefined && payload.closingCashUsd !== null;
+    const closingCashUsdDec = hasClosingCashUsd
+      ? new Prisma.Decimal(Number(payload.closingCashUsd).toFixed(2))
+      : null;
+
+    // Recálculo oficial del API (exactamente igual a CashRegisterService.close)
+    let totalSalesDec = new Prisma.Decimal(0);
+    let totalCashDec = new Prisma.Decimal(0);
+    let totalCashUsdDec = new Prisma.Decimal(0);
+    let totalCardDec = new Prisma.Decimal(0);
+    let totalTransferDec = new Prisma.Decimal(0);
+
+    for (const s of register.sales) {
+      const breakdown = getSalePaymentBreakdown(s);
+      if (s.status !== "VOIDED" && s.status !== "CANCELLED") {
+        totalSalesDec = totalSalesDec.plus(
+          new Prisma.Decimal(s.total != null ? s.total.toString() : 0),
+        );
+      }
+      totalCashDec = totalCashDec.plus(
+        new Prisma.Decimal(breakdown.cashNio.toString()),
+      );
+      totalCashUsdDec = totalCashUsdDec.plus(
+        new Prisma.Decimal(breakdown.cashUsd.toString()),
+      );
+      totalCardDec = totalCardDec.plus(
+        new Prisma.Decimal(breakdown.card.toString()),
+      );
+      totalTransferDec = totalTransferDec.plus(
+        new Prisma.Decimal(breakdown.transfer.toString()),
+      );
+    }
+
+    let movementsInNioDec = new Prisma.Decimal(0);
+    let movementsOutNioDec = new Prisma.Decimal(0);
+    let movementsInUsdDec = new Prisma.Decimal(0);
+    let movementsOutUsdDec = new Prisma.Decimal(0);
+
+    for (const m of register.movements) {
+      const isUsd = (m.currency || "").toUpperCase() === "USD";
+      const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0);
+      const mType = String(m.type);
+      if (isUsd) {
+        if (mType === "ENTRADA" || mType === "IN") {
+          movementsInUsdDec = movementsInUsdDec.plus(amt);
+        } else if (mType === "SALIDA" || mType === "OUT") {
+          movementsOutUsdDec = movementsOutUsdDec.plus(amt);
+        }
+      } else {
+        if (mType === "ENTRADA" || mType === "IN") {
+          movementsInNioDec = movementsInNioDec.plus(amt);
+        } else if (mType === "SALIDA" || mType === "OUT") {
+          movementsOutNioDec = movementsOutNioDec.plus(amt);
+        }
+      }
+    }
+
+    let cashTipsNioDec = new Prisma.Decimal(0);
+    let cashTipsUsdDec = new Prisma.Decimal(0);
+    for (const t of register.tips || []) {
+      if (t.status !== "ACTIVE") continue;
+      if (t.paymentMethod !== "EFECTIVO") continue;
+      const amt = new Prisma.Decimal(t.amount != null ? t.amount.toString() : 0);
+      if ((t.currency || "NIO").toUpperCase() === "USD") {
+        cashTipsUsdDec = cashTipsUsdDec.plus(amt);
+      } else {
+        cashTipsNioDec = cashTipsNioDec.plus(amt);
+      }
+    }
+
+    const openingCashDec = new Prisma.Decimal(
+      register.openingCash != null ? register.openingCash.toString() : 0,
+    );
+    const serverExpectedCashDec = openingCashDec
+      .plus(totalCashDec)
+      .plus(cashTipsNioDec)
+      .plus(movementsInNioDec)
+      .minus(movementsOutNioDec)
+      .toDecimalPlaces(2);
+    const differenceDec = closingCashDec
+      .minus(serverExpectedCashDec)
+      .toDecimalPlaces(2);
+
+    const serverExpectedCashUsdDec = totalCashUsdDec
+      .plus(cashTipsUsdDec)
+      .plus(movementsInUsdDec)
+      .minus(movementsOutUsdDec)
+      .toDecimalPlaces(2);
+    const differenceUsdDec =
+      closingCashUsdDec != null
+        ? closingCashUsdDec.minus(serverExpectedCashUsdDec).toDecimalPlaces(2)
+        : null;
+
+    const desktopExpectedCashNum =
+      payload.desktopExpectedCash !== undefined &&
+      payload.desktopExpectedCash !== null
+        ? Number(payload.desktopExpectedCash)
+        : null;
+    const desktopExpectedCashUsdNum =
+      payload.desktopExpectedCashUsd !== undefined &&
+      payload.desktopExpectedCashUsd !== null
+        ? Number(payload.desktopExpectedCashUsd)
+        : null;
+
+    const desktopExpectedCashDec =
+      desktopExpectedCashNum !== null && Number.isFinite(desktopExpectedCashNum)
+        ? new Prisma.Decimal(desktopExpectedCashNum.toFixed(2))
+        : null;
+    const desktopExpectedCashUsdDec =
+      desktopExpectedCashUsdNum !== null &&
+      Number.isFinite(desktopExpectedCashUsdNum)
+        ? new Prisma.Decimal(desktopExpectedCashUsdNum.toFixed(2))
+        : null;
+
+    const nioMismatch =
+      desktopExpectedCashDec !== null &&
+      desktopExpectedCashDec
+        .minus(serverExpectedCashDec)
+        .abs()
+        .greaterThan(new Prisma.Decimal("0.01"));
+    const usdMismatch =
+      desktopExpectedCashUsdDec !== null &&
+      desktopExpectedCashUsdDec
+        .minus(serverExpectedCashUsdDec)
+        .abs()
+        .greaterThan(new Prisma.Decimal("0.01"));
+
+    const hasExpectedMismatch = nioMismatch || usdMismatch;
+    const mismatchReason =
+      "El efectivo esperado del desktop no coincide con el calculado por el servidor";
+
+    await tx.cashRegister.update({
+      where: { id: register.id },
+      data: {
+        closedAt: occurredAt,
+        closedOffline: true,
+        closingCash: closingCashDec,
+        expectedCash: serverExpectedCashDec,
+        difference: differenceDec,
+        closingCashUsd: closingCashUsdDec,
+        expectedCashUsd: serverExpectedCashUsdDec,
+        differenceUsd: differenceUsdDec,
+        desktopExpectedCash: desktopExpectedCashDec,
+        desktopExpectedCashUsd: desktopExpectedCashUsdDec,
+        totalSales: totalSalesDec,
+        totalCash: totalCashDec,
+        totalCashUsd: totalCashUsdDec,
+        totalCard: totalCardDec,
+        totalTransfer: totalTransferDec,
+        notes:
+          typeof payload.notes === "string"
+            ? payload.notes.trim() || register.notes
+            : register.notes,
+        discrepancyReason:
+          typeof payload.discrepancyReason === "string"
+            ? payload.discrepancyReason.trim() || null
+            : null,
+        discrepancyNote:
+          typeof payload.discrepancyNote === "string"
+            ? payload.discrepancyNote.trim() || null
+            : null,
+        needsReview: register.needsReview || hasExpectedMismatch,
+        reviewReason: hasExpectedMismatch
+          ? mismatchReason
+          : register.reviewReason,
+        status: "CLOSED",
+      },
+    });
+
+    await this.auditService.record({
+      businessId,
+      userId: opUser.id,
+      userRole: opUser.role,
+      action: "CIERRE_CAJA",
+      entityType: "CashRegister",
+      entityId: register.id,
+      after: {
+        closedOffline: true,
+        closingCash: Number(closingCashDec),
+        expectedCash: Number(serverExpectedCashDec),
+        desktopExpectedCash:
+          desktopExpectedCashDec != null ? Number(desktopExpectedCashDec) : null,
+        difference: Number(differenceDec),
+        hasExpectedMismatch,
+      },
+      reason: "Cierre de caja sincronizado offline",
+    });
+
+    if (hasExpectedMismatch) {
+      const conflictData = {
+        cashRegisterId: register.id,
+        desktopExpectedCash:
+          desktopExpectedCashDec != null ? Number(desktopExpectedCashDec) : null,
+        serverExpectedCash: Number(serverExpectedCashDec),
+        expectedCashDelta:
+          desktopExpectedCashDec != null
+            ? Number(
+                serverExpectedCashDec
+                  .minus(desktopExpectedCashDec)
+                  .toDecimalPlaces(2),
+              )
+            : null,
+        desktopExpectedCashUsd:
+          desktopExpectedCashUsdDec != null
+            ? Number(desktopExpectedCashUsdDec)
+            : null,
+        serverExpectedCashUsd: Number(serverExpectedCashUsdDec),
+        closingCash: Number(closingCashDec),
+        officialDifference: Number(differenceDec),
+      };
+
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "SHIFT",
+          entityId: register.id,
+          operationType: "SHIFT_CLOSE",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "EXPECTED_CASH_MISMATCH",
+          reason: mismatchReason,
+          conflictData: conflictData as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: register.id,
+        code: "EXPECTED_CASH_MISMATCH",
+        message: mismatchReason,
+        conflictData,
+        reviewEntityType: "SHIFT",
+      };
+    }
+
+    return {
+      status: "APPLIED",
+      serverId: register.id,
+      reviewEntityType: "SHIFT",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // REVISIÓN DE CONFLICTOS OFFLINE
+  // ═════════════════════════════════════════════════════════════════════════════
+  async getOfflineReview(
+    businessId: string,
+    filters?: { status?: string; entityType?: string; deviceId?: string },
+  ) {
+    const statusFilter = (filters?.status || "PENDING").toUpperCase();
+    const where: Prisma.PosOfflineReviewItemWhereInput = {
+      businessId,
+      ...(statusFilter !== "ALL" ? { status: statusFilter } : {}),
+      ...(filters?.entityType
+        ? { entityType: filters.entityType.trim().toUpperCase() }
+        : {}),
+      ...(filters?.deviceId ? { deviceId: filters.deviceId.trim() } : {}),
+    };
+
+    const [items, pendingCount, resolvedCount] = await Promise.all([
+      this.prisma.posOfflineReviewItem.findMany({
+        where,
+        orderBy: [{ createdAt: "desc" }],
+        take: 200,
+      }),
+      this.prisma.posOfflineReviewItem.count({
+        where: { businessId, status: "PENDING" },
+      }),
+      this.prisma.posOfflineReviewItem.count({
+        where: { businessId, status: "RESOLVED" },
+      }),
+    ]);
+
+    return {
+      summary: {
+        pending: pendingCount,
+        resolved: resolvedCount,
+        total: pendingCount + resolvedCount,
+      },
+      items,
+    };
+  }
+
+  async resolveOfflineReview(
+    businessId: string,
+    reviewId: string,
+    actor: JwtPayload,
+    dto: ResolveOfflineReviewDto,
+  ) {
+    const note = (dto.note || "").trim();
+    if (note.length < 3) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: "Bad Request",
+        code: "NOTE_REQUIRED",
+        message: "La nota de resolución debe tener al menos 3 caracteres.",
+      });
+    }
+
+    const existing = await this.prisma.posOfflineReviewItem.findFirst({
+      where: { id: reviewId, businessId },
+    });
+
+    if (!existing) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: "Not Found",
+        code: "REVIEW_ITEM_NOT_FOUND",
+        message: "No se encontró el registro pendiente de revisión.",
+      });
+    }
+
+    if (existing.status === "RESOLVED") {
+      return {
+        ...existing,
+        alreadyResolved: true,
+      };
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const resolved = await tx.posOfflineReviewItem.update({
+        where: { id: existing.id },
+        data: {
+          status: "RESOLVED",
+          resolvedAt: new Date(),
+          resolvedById: actor.sub,
+          resolutionNote: note,
+        },
+      });
+
+      // Si no quedan otros ítems pendientes para la misma entidad, limpiar bandera needsReview
+      // sin modificar ningún monto ni cifra financiera.
+      const remainingPending = await tx.posOfflineReviewItem.count({
+        where: {
+          businessId,
+          entityType: existing.entityType,
+          entityId: existing.entityId,
+          status: "PENDING",
+        },
+      });
+
+      if (remainingPending === 0) {
+        if (existing.entityType === "SHIFT") {
+          await tx.cashRegister.updateMany({
+            where: { id: existing.entityId, businessId },
+            data: { needsReview: false },
+          });
+        } else if (existing.entityType === "SALE") {
+          await tx.sale.updateMany({
+            where: { id: existing.entityId, businessId },
+            data: { needsReview: false },
+          });
+        }
+      }
+
+      return resolved;
+    });
+
+    await this.auditService.record({
+      businessId,
+      userId: actor.sub,
+      userRole: actor.role,
+      action: "OFFLINE_REVIEW_RESOLVED",
+      entityType: existing.entityType,
+      entityId: existing.entityId,
+      before: { status: existing.status, code: existing.code },
+      after: {
+        reviewItemId: updated.id,
+        status: updated.status,
+        resolutionNote: note,
+      },
+      reason: note,
+    });
+
+    return {
+      ...updated,
+      alreadyResolved: false,
+    };
+  }
+}

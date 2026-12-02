@@ -2335,6 +2335,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePreordersSchema();
       await this.ensurePreorderDeliverySchema();
       await this.ensureOfflineLoginSettingsSchema();
+      await this.ensureOfflinePhase2Schema();
       await this.ensureProductOwnBillingSchema();
       await this.ensureProductTrialAndFirstActivatedSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
@@ -5161,6 +5162,124 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 326a - Advertencia sincronizando esquema offline fase 1: ${err.message}`);
+    }
+  }
+
+  /**
+   * 332a - Offline fase 2: serie de comprobantes por computadora, capacidades offline,
+   * turnos offline (openedOffline/closedOffline/desktopExpectedCash/needsReview),
+   * cola única idempotente (pos_offline_operations) y cola de revisión (pos_offline_review_items).
+   * DDL idempotente con advisory lock 332001.
+   */
+  private async ensureOfflinePhase2Schema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(332001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_devices"
+          ADD COLUMN IF NOT EXISTS "offlineSeriesPrefix" VARCHAR(16),
+          ADD COLUMN IF NOT EXISTS "offlineInvoiceCounter" INTEGER NOT NULL DEFAULT 1;
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_devices_business_offline_series_prefix_uq"
+          ON "pos_devices"("businessId", "offlineSeriesPrefix")
+          WHERE "offlineSeriesPrefix" IS NOT NULL;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "business_product_subscriptions"
+          ADD COLUMN IF NOT EXISTS "offlineCapabilities" JSONB;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_sales"
+          ADD COLUMN IF NOT EXISTS "offlineSeriesPrefix" VARCHAR(16),
+          ADD COLUMN IF NOT EXISTS "offlineInvoiceSeq" INTEGER;
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_sales_business_offline_series_seq_uq"
+          ON "pos_sales"("businessId", "offlineSeriesPrefix", "offlineInvoiceSeq")
+          WHERE "offlineSeriesPrefix" IS NOT NULL AND "offlineInvoiceSeq" IS NOT NULL;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_cash_registers"
+          ADD COLUMN IF NOT EXISTS "openedOffline" BOOLEAN NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS "closedOffline" BOOLEAN NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS "desktopExpectedCash" DECIMAL(12,2),
+          ADD COLUMN IF NOT EXISTS "desktopExpectedCashUsd" DECIMAL(12,2),
+          ADD COLUMN IF NOT EXISTS "needsReview" BOOLEAN NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS "reviewReason" TEXT;
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_offline_operations" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "deviceId" VARCHAR(100) NOT NULL,
+            "clientRequestId" VARCHAR(100) NOT NULL,
+            "type" VARCHAR(20) NOT NULL,
+            "localId" VARCHAR(100),
+            "serverId" VARCHAR(100),
+            "status" VARCHAR(20) NOT NULL,
+            "code" VARCHAR(60),
+            "message" TEXT,
+            "offlineUserId" VARCHAR(100),
+            "createdAtLocal" TIMESTAMP(3),
+            "payloadSummary" JSONB,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_offline_operations_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_offline_operations_businessId_fkey"
+              FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_offline_operations_businessId_clientRequestId_key"
+          ON "pos_offline_operations"("businessId", "clientRequestId");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_offline_operations_businessId_deviceId_localId_idx"
+          ON "pos_offline_operations"("businessId", "deviceId", "localId");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_offline_operations_businessId_deviceId_createdAt_idx"
+          ON "pos_offline_operations"("businessId", "deviceId", "createdAt");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_offline_review_items" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "entityType" VARCHAR(20) NOT NULL,
+            "entityId" VARCHAR(100) NOT NULL,
+            "operationType" VARCHAR(20) NOT NULL,
+            "clientRequestId" VARCHAR(100),
+            "deviceId" VARCHAR(100),
+            "deviceName" VARCHAR(100),
+            "userId" VARCHAR(100),
+            "userName" VARCHAR(120),
+            "code" VARCHAR(60) NOT NULL,
+            "reason" TEXT NOT NULL,
+            "conflictData" JSONB,
+            "status" VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+            "resolvedAt" TIMESTAMP(3),
+            "resolvedById" VARCHAR(100),
+            "resolutionNote" TEXT,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_offline_review_items_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_offline_review_items_businessId_fkey"
+              FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_offline_review_items_businessId_status_createdAt_idx"
+          ON "pos_offline_review_items"("businessId", "status", "createdAt");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_offline_review_items_businessId_entityType_entityId_idx"
+          ON "pos_offline_review_items"("businessId", "entityType", "entityId");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(332001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 332a - Advertencia sincronizando esquema offline fase 2: ${err.message}`);
     }
   }
 

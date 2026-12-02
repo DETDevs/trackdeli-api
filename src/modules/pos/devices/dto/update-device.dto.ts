@@ -12,4 +12,9 @@ export class UpdateDeviceDto {
   @IsString()
   @MaxLength(100)
   name?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  offlineSeriesPrefix?: string;
 }
