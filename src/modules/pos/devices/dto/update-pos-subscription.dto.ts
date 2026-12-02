@@ -33,6 +33,26 @@ export class OfflineCapabilitiesDto {
   @IsOptional()
   @IsBoolean()
   purchases?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  createCustomer?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  editCustomer?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  creditSales?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  creditPayments?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  expenses?: boolean;
 }
 
 export class UpdatePosSubscriptionDto {

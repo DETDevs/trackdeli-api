@@ -1554,16 +1554,138 @@ export class OfflineService {
       posVertical: business?.posVertical,
     });
 
-    const isPreventaActive = await this.businessProductsService
-      .isActive(businessId, BusinessProductType.PREVENTA)
-      .catch(() => false);
+    const [isPreventaActive, hasCartera] = await Promise.all([
+      this.businessProductsService
+        .isActive(businessId, BusinessProductType.PREVENTA)
+        .catch(() => false),
+      this.businessProductsService
+        .isActive(businessId, BusinessProductType.CARTERA_COBRO)
+        .catch(() => false),
+    ]);
     const exposeReservedStock = Boolean(business?.twoStepSaleEnabled || isPreventaActive);
+
+    // 336a: Con CARTERA_COBRO activo, incluir clientes (con saldo/límite/bloqueo/updatedAt),
+    // cuentas de crédito abiertas y categorías de gasto, participando en latestUpdate para modo incremental.
+    let snapshotCustomers: Array<Record<string, any>> | undefined;
+    let snapshotOpenCreditAccounts: Array<Record<string, any>> | undefined;
+    let snapshotExpenseCategories: Array<Record<string, any>> | undefined;
+
+    if (hasCartera) {
+      const [rawCustomers, openAccounts, rawExpenseCategories] = await Promise.all([
+        this.prisma.customer.findMany({
+          where: { businessId, isActive: true },
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            email: true,
+            ruc: true,
+            lastAddressText: true,
+            deliveryReference: true,
+            creditLimit: true,
+            isBlocked: true,
+            creditTermDays: true,
+            isActive: true,
+            updatedAt: true,
+          },
+          orderBy: { name: "asc" },
+        }),
+        this.prisma.creditAccount.findMany({
+          where: {
+            businessId,
+            status: { in: ["PENDING", "PARTIALLY_PAID", "OVERDUE"] },
+            balance: { gt: 0 },
+          },
+          select: {
+            id: true,
+            saleId: true,
+            customerId: true,
+            originalAmount: true,
+            balance: true,
+            status: true,
+            dueDate: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+          orderBy: [{ createdAt: "asc" }, { dueDate: "asc" }],
+        }),
+        this.prisma.expenseCategory.findMany({
+          where: { businessId, isActive: true },
+          select: {
+            id: true,
+            name: true,
+            description: true,
+            color: true,
+            isDefault: true,
+            updatedAt: true,
+          },
+          orderBy: [{ isDefault: "desc" }, { name: "asc" }],
+        }),
+      ]);
+
+      const balanceByCustomer = new Map<string, number>();
+      for (const acc of openAccounts) {
+        const cur = balanceByCustomer.get(acc.customerId) || 0;
+        balanceByCustomer.set(
+          acc.customerId,
+          Math.round((cur + Number(acc.balance || 0)) * 100) / 100,
+        );
+        if (acc.updatedAt > latestUpdate) latestUpdate = acc.updatedAt;
+      }
+
+      for (const c of rawCustomers) {
+        if (c.updatedAt > latestUpdate) latestUpdate = c.updatedAt;
+      }
+      for (const ec of rawExpenseCategories) {
+        if (ec.updatedAt > latestUpdate) latestUpdate = ec.updatedAt;
+      }
+
+      snapshotCustomers = rawCustomers.map((c) => ({
+        id: c.id,
+        name: c.name,
+        phone: c.phone ?? null,
+        email: c.email ?? null,
+        ruc: c.ruc ?? null,
+        lastAddressText: c.lastAddressText ?? null,
+        deliveryReference: c.deliveryReference ?? null,
+        creditLimit: c.creditLimit != null ? Number(c.creditLimit) : null,
+        creditBalance: balanceByCustomer.get(c.id) ?? 0,
+        isBlocked: Boolean(c.isBlocked),
+        creditTermDays: c.creditTermDays ?? null,
+        isActive: c.isActive,
+        updatedAt: c.updatedAt.toISOString(),
+      }));
+
+      snapshotOpenCreditAccounts = openAccounts.map((acc) => ({
+        id: acc.id,
+        saleId: acc.saleId,
+        customerId: acc.customerId,
+        originalAmount: Number(acc.originalAmount),
+        balance: Number(acc.balance),
+        status: acc.status,
+        dueDate: acc.dueDate.toISOString(),
+        createdAt: acc.createdAt.toISOString(),
+        updatedAt: acc.updatedAt.toISOString(),
+      }));
+
+      snapshotExpenseCategories = rawExpenseCategories.map((ec) => ({
+        id: ec.id,
+        name: ec.name,
+        description: ec.description ?? null,
+        color: ec.color ?? null,
+        isDefault: ec.isDefault,
+        updatedAt: ec.updatedAt.toISOString(),
+      }));
+    }
+
+    const finalSnapshotVersion = latestUpdate.toISOString();
 
     if (since && new Date(since).getTime() >= latestUpdate.getTime()) {
       return {
         notModified: true,
-        snapshotVersion,
+        snapshotVersion: finalSnapshotVersion,
         businessId,
+        hasCartera,
         saleUnits,
         wholesale_enabled: business?.wholesaleEnabled ?? false,
         wholesaleEnabled: business?.wholesaleEnabled ?? false,
@@ -1584,8 +1706,9 @@ export class OfflineService {
 
     return {
       notModified: false,
-      snapshotVersion,
+      snapshotVersion: finalSnapshotVersion,
       businessId,
+      hasCartera,
       saleUnits,
       wholesale_enabled: business?.wholesaleEnabled ?? false,
       wholesaleEnabled: business?.wholesaleEnabled ?? false,
@@ -1602,6 +1725,13 @@ export class OfflineService {
       two_step_ticket_ttl_hours: business?.twoStepTicketTtlHours ?? 4,
       twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
       categories,
+      ...(hasCartera
+        ? {
+            customers: snapshotCustomers,
+            openCreditAccounts: snapshotOpenCreditAccounts,
+            expenseCategories: snapshotExpenseCategories,
+          }
+        : {}),
       fieldOptions,
       field_options: fieldOptions,
       productFields,

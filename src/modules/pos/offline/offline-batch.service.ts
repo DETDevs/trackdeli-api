@@ -10,6 +10,7 @@ import {
   BusinessProductType,
   CreditAccountStatus,
   CreditInstallmentStatus,
+  MovementType,
   PosDeviceStatus,
   PosPaymentMethod,
   Prisma,
@@ -25,6 +26,7 @@ import { PoliciesService } from "../policies/policies.service";
 import { AuditService } from "../audit/audit.service";
 import { BatchesService } from "../batches/batches.service";
 import { ExchangeRateService } from "../exchange-rate/exchange-rate.service";
+import { BusinessProductsService } from "../../business-products/business-products.service";
 import { getSalePaymentBreakdown } from "../cash-register/pos-cash.utils";
 import {
   calculateSaleTotals,
@@ -88,7 +90,17 @@ interface HandlerOutcome {
   code?: string;
   message?: string;
   conflictData?: Record<string, any>;
-  reviewEntityType?: "SHIFT" | "SALE" | "VOID" | "RETURN" | "PRODUCT" | "PURCHASE";
+  reviewEntityType?:
+    | "SHIFT"
+    | "SALE"
+    | "VOID"
+    | "RETURN"
+    | "PRODUCT"
+    | "PURCHASE"
+    | "CUSTOMER"
+    | "CREDIT_SALE"
+    | "CREDIT_PAYMENT"
+    | "EXPENSE";
   reviewReason?: string;
 }
 
@@ -103,6 +115,7 @@ export class OfflineBatchService {
     private readonly auditService: AuditService,
     private readonly batchesService: BatchesService,
     private readonly exchangeRateService: ExchangeRateService,
+    private readonly businessProductsService: BusinessProductsService,
   ) {}
 
   async syncBatch(
@@ -193,6 +206,9 @@ export class OfflineBatchService {
 
     const capabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
     const policies = await this.policiesService.get(businessId);
+    const hasCartera = await this.businessProductsService
+      .isActive(businessId, BusinessProductType.CARTERA_COBRO)
+      .catch(() => false);
 
     const business = await this.prisma.business.findUnique({
       where: { id: businessId },
@@ -237,6 +253,7 @@ export class OfflineBatchService {
           offlineSeriesPrefix: deviceSeriesPrefix,
         },
         capabilities,
+        hasCartera,
         policies,
         op,
         batchLocalIdToServerId,
@@ -288,6 +305,14 @@ export class OfflineBatchService {
         return capabilities.editProduct;
       case "PURCHASE":
         return capabilities.purchases;
+      case "CUSTOMER_CREATE":
+        return capabilities.createCustomer;
+      case "CUSTOMER_UPDATE":
+        return capabilities.editCustomer;
+      case "CREDIT_PAYMENT":
+        return capabilities.creditPayments;
+      case "EXPENSE":
+        return capabilities.expenses;
       case "SALE":
       default:
         return true;
@@ -497,6 +522,7 @@ export class OfflineBatchService {
       offlineSeriesPrefix: string;
     };
     capabilities: OfflineCapabilities;
+    hasCartera: boolean;
     policies: any;
     op: OfflineBatchOperationDto;
     batchLocalIdToServerId: Map<string, string>;
@@ -508,6 +534,7 @@ export class OfflineBatchService {
       actor,
       device,
       capabilities,
+      hasCartera,
       policies,
       op,
       batchLocalIdToServerId,
@@ -610,6 +637,8 @@ export class OfflineBatchService {
                 opUser,
                 inactiveWarning,
                 occurredAt,
+                capabilities,
+                hasCartera,
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
@@ -696,6 +725,50 @@ export class OfflineBatchService {
                 device,
                 opUser,
                 occurredAt,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "CUSTOMER_CREATE":
+              handlerRes = await this.handleCustomerCreate(tx, {
+                businessId,
+                device,
+                opUser,
+                occurredAt,
+                op,
+              });
+              break;
+            case "CUSTOMER_UPDATE":
+              handlerRes = await this.handleCustomerUpdate(tx, {
+                businessId,
+                device,
+                opUser,
+                occurredAt,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "CREDIT_PAYMENT":
+              handlerRes = await this.handleCreditPayment(tx, {
+                businessId,
+                device,
+                opUser,
+                occurredAt,
+                hasCartera,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "EXPENSE":
+              handlerRes = await this.handleExpense(tx, {
+                businessId,
+                device,
+                opUser,
+                occurredAt,
+                hasCartera,
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
@@ -818,7 +891,17 @@ export class OfflineBatchService {
 
   private defaultEntityType(
     type: OfflineOperationType,
-  ): "SHIFT" | "SALE" | "VOID" | "RETURN" | "PRODUCT" | "PURCHASE" {
+  ):
+    | "SHIFT"
+    | "SALE"
+    | "VOID"
+    | "RETURN"
+    | "PRODUCT"
+    | "PURCHASE"
+    | "CUSTOMER"
+    | "CREDIT_SALE"
+    | "CREDIT_PAYMENT"
+    | "EXPENSE" {
     switch (type) {
       case "SHIFT_OPEN":
       case "SHIFT_CLOSE":
@@ -834,6 +917,13 @@ export class OfflineBatchService {
         return "PRODUCT";
       case "PURCHASE":
         return "PURCHASE";
+      case "CUSTOMER_CREATE":
+      case "CUSTOMER_UPDATE":
+        return "CUSTOMER";
+      case "CREDIT_PAYMENT":
+        return "CREDIT_PAYMENT";
+      case "EXPENSE":
+        return "EXPENSE";
       case "SALE":
       default:
         return "SALE";
@@ -1040,6 +1130,8 @@ export class OfflineBatchService {
       opUser: ResolvedOpUser;
       inactiveWarning: boolean;
       occurredAt: Date;
+      capabilities: OfflineCapabilities;
+      hasCartera: boolean;
       op: OfflineBatchOperationDto;
       batchLocalIdToServerId: Map<string, string>;
       rejectedLocalIds: Set<string>;
@@ -1051,6 +1143,8 @@ export class OfflineBatchService {
       device,
       opUser,
       occurredAt,
+      capabilities,
+      hasCartera,
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
@@ -1448,19 +1542,210 @@ export class OfflineBatchService {
       0,
     );
 
+    // 336a: Resolver cliente (customerId o customerLocalId) y validar venta a crédito
+    const resolvedCustomerId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.customerId,
+      payload.customerLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "cliente",
+    );
+
+    const isCreditSale =
+      String(payload.paymentCondition || "").toUpperCase() === "CREDITO" ||
+      payload.isCredit === true ||
+      salePaymentMethod === PosPaymentMethod.CREDITO ||
+      normalizedPayments.some((p) => p.method === PosPaymentMethod.CREDITO);
+
+    let resolvedCustomer: any = null;
+    let creditAmount = 0;
+    let creditDueDate: Date | null = null;
+    let creditLimitExceeded = false;
+    let creditLimitConflictData: Record<string, any> | undefined;
+
+    if (isCreditSale) {
+      if (!capabilities.creditSales) {
+        throw new OpRejectedError(
+          "OFFLINE_CAPABILITY_DISABLED",
+          "Las ventas a crédito sin internet están deshabilitadas para este negocio.",
+        );
+      }
+      if (!hasCartera) {
+        throw new OpRejectedError(
+          "FINANZAS_MODULE_REQUIRED",
+          "Este negocio no tiene el módulo de Finanzas contratado para ventas a crédito.",
+        );
+      }
+      if (!resolvedCustomerId) {
+        throw new OpRejectedError(
+          "CUSTOMER_REQUIRED_FOR_CREDIT",
+          "Debés indicar un cliente (customerId o customerLocalId) para ventas a crédito.",
+        );
+      }
+
+      // Bloqueo de fila del cliente para que dos computadoras sincronizando al mismo cliente evalúen saldo real en serie
+      await tx.$queryRaw`SELECT id FROM customers WHERE id = ${resolvedCustomerId} FOR UPDATE`;
+      resolvedCustomer = await tx.customer.findFirst({
+        where: { id: resolvedCustomerId, businessId, isActive: true },
+      });
+      if (!resolvedCustomer) {
+        throw new OpRejectedError(
+          "CUSTOMER_NOT_FOUND",
+          "El cliente indicado no existe o está inactivo en este negocio.",
+        );
+      }
+
+      // 336a regla confirmada: CREDIT_NOT_ENABLED solo si cliente bloqueado o límite == 0
+      if (
+        resolvedCustomer.isBlocked === true ||
+        (resolvedCustomer.creditLimit !== null &&
+          resolvedCustomer.creditLimit !== undefined &&
+          Number(resolvedCustomer.creditLimit) === 0)
+      ) {
+        throw new OpRejectedError(
+          "CREDIT_NOT_ENABLED",
+          "Este cliente no tiene crédito habilitado (bloqueado o límite en 0).",
+        );
+      }
+
+      const creditPaymentsSum = normalizedPayments
+        .filter((p) => p.method === PosPaymentMethod.CREDITO)
+        .reduce((sum, p) => sum + p.amountBase, 0);
+      creditAmount =
+        creditPaymentsSum > 0
+          ? Math.round(creditPaymentsSum * 100) / 100
+          : calcResult.total;
+
+      if (payload.creditDueDate) {
+        const parsedDue = new Date(payload.creditDueDate);
+        creditDueDate = !Number.isNaN(parsedDue.getTime())
+          ? parsedDue
+          : new Date(occurredAt.getTime() + (resolvedCustomer.creditTermDays || 30) * 86400000);
+      } else {
+        creditDueDate = new Date(
+          occurredAt.getTime() + (resolvedCustomer.creditTermDays || 30) * 86400000,
+        );
+      }
+
+      const debtAgg = await tx.creditAccount.aggregate({
+        where: {
+          businessId,
+          customerId: resolvedCustomer.id,
+          status: {
+            in: [
+              CreditAccountStatus.PENDING,
+              CreditAccountStatus.PARTIALLY_PAID,
+              CreditAccountStatus.OVERDUE,
+            ],
+          },
+        },
+        _sum: { balance: true },
+      });
+      const previousBalance = debtAgg._sum.balance
+        ? Math.round(Number(debtAgg._sum.balance) * 100) / 100
+        : 0;
+      const resultingBalance = Math.round((previousBalance + creditAmount) * 100) / 100;
+
+      if (
+        resolvedCustomer.creditLimit !== null &&
+        resolvedCustomer.creditLimit !== undefined &&
+        resultingBalance > Number(resolvedCustomer.creditLimit)
+      ) {
+        creditLimitExceeded = true;
+        creditLimitConflictData = {
+          customerId: resolvedCustomer.id,
+          customerName: resolvedCustomer.name,
+          previousBalance,
+          creditAmount,
+          creditLimit: Number(resolvedCustomer.creditLimit),
+          resultingBalance,
+        };
+      } else if (resolvedCustomer.groupId) {
+        // 336a2: límite de crédito de la empresa/convenio (bloqueo FOR UPDATE para evitar carrera entre computadoras)
+        await tx.$queryRaw`SELECT id FROM pos_credit_groups WHERE id = ${resolvedCustomer.groupId} FOR UPDATE`;
+        const creditGroup = await tx.creditGroup.findFirst({
+          where: { id: resolvedCustomer.groupId, businessId },
+          select: { id: true, name: true, creditLimit: true },
+        });
+        if (
+          creditGroup &&
+          creditGroup.creditLimit !== null &&
+          creditGroup.creditLimit !== undefined
+        ) {
+          const groupDebtAgg = await tx.creditAccount.aggregate({
+            where: {
+              businessId,
+              customer: { groupId: creditGroup.id },
+              status: {
+                in: [
+                  CreditAccountStatus.PENDING,
+                  CreditAccountStatus.PARTIALLY_PAID,
+                  CreditAccountStatus.OVERDUE,
+                ],
+              },
+            },
+            _sum: { balance: true },
+          });
+          const groupPreviousBalance = groupDebtAgg._sum.balance
+            ? Math.round(Number(groupDebtAgg._sum.balance) * 100) / 100
+            : 0;
+          const groupResultingBalance =
+            Math.round((groupPreviousBalance + creditAmount) * 100) / 100;
+          const groupCreditLimit = Number(creditGroup.creditLimit);
+
+          if (groupResultingBalance > groupCreditLimit) {
+            creditLimitExceeded = true;
+            creditLimitConflictData = {
+              entity: "GROUP",
+              groupId: creditGroup.id,
+              groupName: creditGroup.name,
+              customerId: resolvedCustomer.id,
+              customerName: resolvedCustomer.name,
+              previousBalance: groupPreviousBalance,
+              creditAmount,
+              creditLimit: groupCreditLimit,
+              resultingBalance: groupResultingBalance,
+            };
+          }
+        }
+      }
+    } else if (resolvedCustomerId) {
+      resolvedCustomer = await tx.customer.findFirst({
+        where: { id: resolvedCustomerId, businessId },
+        select: { id: true, name: true },
+      });
+    }
+
+    const effectiveCustomerName =
+      resolvedCustomer?.name ||
+      (typeof payload.customerName === "string"
+        ? payload.customerName.trim() || null
+        : null);
+
+    const creditLimitReviewMessage =
+      creditLimitConflictData?.entity === "GROUP"
+        ? "La venta a crédito superó el límite de crédito de la empresa"
+        : "La venta a crédito superó el límite de crédito del cliente";
+
+    const effectiveNeedsReview = needsInvoiceReview || creditLimitExceeded;
+    const effectiveReviewReason =
+      [
+        invoiceReviewReason,
+        creditLimitExceeded ? creditLimitReviewMessage : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ") || null;
+
     const sale = await tx.sale.create({
       data: {
         businessId,
         cashierId: opUser.id,
         cashRegisterId: resolvedShiftId,
-        customerId:
-          typeof payload.customerId === "string" && payload.customerId.trim()
-            ? payload.customerId.trim()
-            : null,
-        customerName:
-          typeof payload.customerName === "string"
-            ? payload.customerName.trim() || null
-            : null,
+        customerId: resolvedCustomer?.id ?? resolvedCustomerId ?? null,
+        customerName: effectiveCustomerName,
         invoiceNumber: finalInvoiceNumber,
         invoiceDate: occurredAt,
         offlineSeriesPrefix: prefix,
@@ -1484,8 +1769,8 @@ export class OfflineBatchService {
         syncedAt: new Date(),
         deviceId: device.deviceId,
         soldWithoutOpenShift,
-        needsReview: needsInvoiceReview,
-        reviewReason: invoiceReviewReason ?? null,
+        needsReview: effectiveNeedsReview,
+        reviewReason: effectiveReviewReason,
         createdAt: occurredAt,
         items: {
           create: preparedLines.map((line, idx) => {
@@ -1676,11 +1961,66 @@ export class OfflineBatchService {
       }
     }
 
+    // 336a: Si es venta a crédito, crear CreditAccount + CreditInstallment y auditar
+    if (isCreditSale && resolvedCustomer && creditDueDate) {
+      const downPayment = Math.max(0, Math.round((calcResult.total - creditAmount) * 100) / 100);
+      const createdCreditAccount = await tx.creditAccount.create({
+        data: {
+          saleId: sale.id,
+          customerId: resolvedCustomer.id,
+          businessId,
+          originalAmount: creditAmount,
+          balance: creditAmount,
+          principalAmount: new Prisma.Decimal(creditAmount.toFixed(2)),
+          downPaymentAmount: new Prisma.Decimal(downPayment.toFixed(2)),
+          interestAmount: new Prisma.Decimal(0),
+          installmentsCount: 1,
+          dueDate: creditDueDate,
+          finalDueDate: creditDueDate,
+          status: CreditAccountStatus.PENDING,
+          createdAt: occurredAt,
+        },
+      });
+
+      await tx.creditInstallment.create({
+        data: {
+          creditAccountId: createdCreditAccount.id,
+          installmentNumber: 1,
+          dueDate: creditDueDate,
+          amount: new Prisma.Decimal(creditAmount.toFixed(2)),
+          paidAmount: new Prisma.Decimal(0),
+          status: CreditInstallmentStatus.PENDING,
+          createdAt: occurredAt,
+        },
+      });
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: opUser.id,
+          userRole: opUser.role,
+          action: "CREDIT_SALE_CREATED",
+          entityType: "Sale",
+          entityId: sale.id,
+          after: {
+            invoiceNumber: finalInvoiceNumber,
+            customerId: resolvedCustomer.id,
+            creditAccountId: createdCreditAccount.id,
+            creditAmount,
+            creditLimitExceeded,
+            syncedFromOfflineBatch: true,
+          },
+          reason: "Venta a crédito registrada sin internet",
+        },
+        tx as any,
+      );
+    }
+
     if (needsInvoiceReview && invoiceReviewCode && invoiceReviewReason) {
       await tx.posOfflineReviewItem.create({
         data: {
           businessId,
-          entityType: "SALE",
+          entityType: isCreditSale ? "CREDIT_SALE" : "SALE",
           entityId: sale.id,
           operationType: "SALE",
           clientRequestId: op.clientRequestId.trim(),
@@ -1693,7 +2033,45 @@ export class OfflineBatchService {
           conflictData: invoiceConflictData as any,
         },
       });
+    }
 
+    if (creditLimitExceeded && creditLimitConflictData) {
+      const creditConflictFull = {
+        saleId: sale.id,
+        invoiceNumber: finalInvoiceNumber,
+        ...creditLimitConflictData,
+      };
+      const creditReviewReason = creditLimitReviewMessage;
+
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "CREDIT_SALE",
+          entityId: sale.id,
+          operationType: "SALE",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "CREDIT_LIMIT_EXCEEDED",
+          reason: creditReviewReason,
+          conflictData: creditConflictFull as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: sale.id,
+        invoiceNumber: finalInvoiceNumber,
+        code: "CREDIT_LIMIT_EXCEEDED",
+        message: creditReviewReason,
+        conflictData: creditConflictFull,
+        reviewEntityType: "CREDIT_SALE",
+      };
+    }
+
+    if (needsInvoiceReview && invoiceReviewCode && invoiceReviewReason) {
       return {
         status: "NEEDS_REVIEW",
         serverId: sale.id,
@@ -1701,7 +2079,7 @@ export class OfflineBatchService {
         code: invoiceReviewCode,
         message: invoiceReviewReason,
         conflictData: invoiceConflictData,
-        reviewEntityType: "SALE",
+        reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
       };
     }
 
@@ -1709,7 +2087,7 @@ export class OfflineBatchService {
       status: "APPLIED",
       serverId: sale.id,
       invoiceNumber: finalInvoiceNumber,
-      reviewEntityType: "SALE",
+      reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
     };
   }
 
@@ -4321,6 +4699,1070 @@ export class OfflineBatchService {
   }
 
   // ═════════════════════════════════════════════════════════════════════════════
+  // 10. CUSTOMER_CREATE (336a)
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleCustomerCreate(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+    },
+  ): Promise<HandlerOutcome> {
+    const { businessId, device, opUser, occurredAt, op } = ctx;
+    const payload = op.payload || {};
+
+    if (!op.localId || !op.localId.trim()) {
+      throw new OpRejectedError(
+        "LOCAL_ID_REQUIRED",
+        "CUSTOMER_CREATE requiere localId obligatorio.",
+      );
+    }
+
+    // No permitir offline: límite de crédito, convenios/empresas ni bloqueo
+    const rawLimit = payload.creditLimit;
+    if (
+      (rawLimit !== undefined && rawLimit !== null && rawLimit !== "" && Number(rawLimit) > 0) ||
+      (typeof payload.groupId === "string" && payload.groupId.trim().length > 0) ||
+      payload.isBlocked === true
+    ) {
+      throw new OpRejectedError(
+        "UNSUPPORTED_OFFLINE_CUSTOMER_FIELD",
+        "Sin internet no se puede asignar límite de crédito, empresa/convenio ni bloqueo al crear un cliente.",
+      );
+    }
+
+    const name = String(payload.name || "").trim();
+    if (!name || name.length > 100) {
+      throw new OpRejectedError(
+        "INVALID_CUSTOMER_NAME",
+        "El nombre del cliente es obligatorio (máximo 100 caracteres).",
+      );
+    }
+
+    const phone =
+      typeof payload.phone === "string" && payload.phone.trim()
+        ? payload.phone.trim().slice(0, 30)
+        : null;
+    const rawDoc = payload.documentId !== undefined ? payload.documentId : payload.ruc;
+    const ruc =
+      typeof rawDoc === "string" && rawDoc.trim()
+        ? rawDoc.trim().slice(0, 30)
+        : null;
+    const address =
+      typeof (payload.address ?? payload.lastAddressText) === "string" &&
+      String(payload.address ?? payload.lastAddressText).trim()
+        ? String(payload.address ?? payload.lastAddressText).trim().slice(0, 300)
+        : null;
+    const deliveryReference =
+      typeof payload.deliveryReference === "string" && payload.deliveryReference.trim()
+        ? payload.deliveryReference.trim().slice(0, 300)
+        : null;
+    const email =
+      typeof payload.email === "string" && payload.email.trim()
+        ? payload.email.trim().slice(0, 255)
+        : null;
+    const notes =
+      typeof payload.notes === "string" && payload.notes.trim()
+        ? payload.notes.trim()
+        : null;
+    const externalCode =
+      typeof payload.externalCode === "string" && payload.externalCode.trim()
+        ? payload.externalCode.trim().slice(0, 50)
+        : null;
+
+    // Si teléfono o RUC ya existe en el negocio: NO crear otro cliente, NEEDS_REVIEW (DUPLICATE_CUSTOMER)
+    // y resolver customerLocalId hacia el cliente existente para operaciones dependientes.
+    let existingMatch: any = null;
+    let matchedBy: "phone" | "ruc" | null = null;
+
+    if (phone) {
+      existingMatch = await tx.customer.findUnique({
+        where: { businessId_phone: { businessId, phone } },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          ruc: true,
+          lastAddressText: true,
+          creditLimit: true,
+          isBlocked: true,
+          isActive: true,
+        },
+      });
+      if (existingMatch) matchedBy = "phone";
+    }
+
+    if (!existingMatch && ruc) {
+      existingMatch = await tx.customer.findFirst({
+        where: {
+          businessId,
+          isActive: true,
+          ruc: { equals: ruc, mode: "insensitive" },
+        },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          ruc: true,
+          lastAddressText: true,
+          creditLimit: true,
+          isBlocked: true,
+          isActive: true,
+        },
+      });
+      if (existingMatch) matchedBy = "ruc";
+    }
+
+    if (existingMatch) {
+      const reviewReason = `Ya existe un cliente registrado con el mismo ${matchedBy === "phone" ? "teléfono" : "RUC/cédula"}; no se creó duplicado`;
+      const conflictData = {
+        matchedBy,
+        existingCustomer: existingMatch,
+        offlinePayload: { name, phone, ruc, address },
+      };
+
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "CUSTOMER",
+          entityId: existingMatch.id,
+          operationType: "CUSTOMER_CREATE",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "DUPLICATE_CUSTOMER",
+          reason: reviewReason,
+          conflictData: conflictData as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: existingMatch.id,
+        code: "DUPLICATE_CUSTOMER",
+        message: reviewReason,
+        conflictData,
+        reviewEntityType: "CUSTOMER",
+      };
+    }
+
+    if (externalCode) {
+      const existingCode = await tx.customer.findFirst({
+        where: { businessId, externalCode },
+        select: { id: true },
+      });
+      if (existingCode) {
+        throw new OpRejectedError(
+          "CUSTOMER_EXTERNAL_CODE_TAKEN",
+          `Ya existe un cliente con el código externo "${externalCode}".`,
+        );
+      }
+    }
+
+    const created = await tx.customer.create({
+      data: {
+        businessId,
+        name,
+        phone,
+        ruc,
+        email,
+        notes,
+        externalCode,
+        lastAddressText: address,
+        deliveryReference,
+        creditLimit: null,
+        groupId: null,
+        isBlocked: false,
+        isActive: true,
+        createdById: opUser.id,
+        createdAt: occurredAt,
+        updatedAt: occurredAt,
+      },
+    });
+
+    await this.auditService.record(
+      {
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "CUSTOMER_CREATED",
+        entityType: "Customer",
+        entityId: created.id,
+        after: {
+          name: created.name,
+          phone: created.phone,
+          ruc: created.ruc,
+          lastAddressText: created.lastAddressText,
+          syncedFromOfflineBatch: true,
+        },
+        reason: "Cliente creado sin internet",
+      },
+      tx as any,
+    );
+
+    return {
+      status: "APPLIED",
+      serverId: created.id,
+      reviewEntityType: "CUSTOMER",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 11. CUSTOMER_UPDATE (336a)
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleCustomerUpdate(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      device,
+      opUser,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    // No cambiar límite de crédito, convenios ni bloqueo sin internet
+    if (
+      payload.creditLimit !== undefined ||
+      payload.groupId !== undefined ||
+      payload.isBlocked !== undefined
+    ) {
+      throw new OpRejectedError(
+        "UNSUPPORTED_OFFLINE_CUSTOMER_FIELD",
+        "Sin internet no se puede modificar el límite de crédito, empresa/convenio ni bloqueo del cliente.",
+      );
+    }
+
+    const customerId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.customerId,
+      payload.customerLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "cliente",
+    );
+    if (!customerId) {
+      throw new OpRejectedError(
+        "CUSTOMER_ID_REQUIRED",
+        "Debés indicar customerId o customerLocalId para editar el cliente.",
+      );
+    }
+
+    if (!payload.baseUpdatedAt || typeof payload.baseUpdatedAt !== "string") {
+      throw new OpRejectedError(
+        "BASE_UPDATED_AT_REQUIRED",
+        "CUSTOMER_UPDATE requiere baseUpdatedAt para detectar cambios en el servidor.",
+      );
+    }
+    const baseUpdatedAt = new Date(payload.baseUpdatedAt);
+    if (Number.isNaN(baseUpdatedAt.getTime())) {
+      throw new OpRejectedError(
+        "INVALID_BASE_UPDATED_AT",
+        "La fecha baseUpdatedAt no es válida.",
+      );
+    }
+
+    const customer = await tx.customer.findFirst({
+      where: { id: customerId, businessId },
+    });
+    if (!customer) {
+      throw new OpRejectedError(
+        "CUSTOMER_NOT_FOUND",
+        "El cliente a editar no existe en este negocio.",
+      );
+    }
+
+    const offlineChanges: Record<string, any> = {};
+    if (payload.name !== undefined) offlineChanges.name = String(payload.name || "").trim();
+    if (payload.phone !== undefined) {
+      offlineChanges.phone =
+        payload.phone === null || String(payload.phone).trim() === ""
+          ? null
+          : String(payload.phone).trim().slice(0, 30);
+    }
+    const rawAddr =
+      payload.address !== undefined ? payload.address : payload.lastAddressText;
+    if (rawAddr !== undefined) {
+      offlineChanges.address =
+        rawAddr === null || String(rawAddr).trim() === ""
+          ? null
+          : String(rawAddr).trim().slice(0, 300);
+    }
+
+    if (customer.updatedAt.getTime() > baseUpdatedAt.getTime()) {
+      const reviewReason =
+        "El cliente fue modificado en el servidor después de la última sincronización";
+      const conflictData = {
+        customerId: customer.id,
+        baseUpdatedAt: baseUpdatedAt.toISOString(),
+        serverUpdatedAt: customer.updatedAt.toISOString(),
+        serverValues: {
+          name: customer.name,
+          phone: customer.phone,
+          address: customer.lastAddressText,
+        },
+        offlineValues: offlineChanges,
+      };
+
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "CUSTOMER",
+          entityId: customer.id,
+          operationType: "CUSTOMER_UPDATE",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "CUSTOMER_CHANGED_ON_SERVER",
+          reason: reviewReason,
+          conflictData: conflictData as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: customer.id,
+        code: "CUSTOMER_CHANGED_ON_SERVER",
+        message: reviewReason,
+        conflictData,
+        reviewEntityType: "CUSTOMER",
+      };
+    }
+
+    const updateData: Prisma.CustomerUpdateInput = {};
+
+    if (offlineChanges.name !== undefined) {
+      if (!offlineChanges.name || offlineChanges.name.length > 100) {
+        throw new OpRejectedError(
+          "INVALID_CUSTOMER_NAME",
+          "El nombre del cliente no puede quedar vacío (máximo 100 caracteres).",
+        );
+      }
+      updateData.name = offlineChanges.name;
+    }
+
+    if (
+      offlineChanges.phone !== undefined &&
+      offlineChanges.phone !== (customer.phone ?? null)
+    ) {
+      if (offlineChanges.phone) {
+        const dupPhone = await tx.customer.findUnique({
+          where: {
+            businessId_phone: { businessId, phone: offlineChanges.phone },
+          },
+          select: { id: true, name: true, phone: true },
+        });
+        if (dupPhone && dupPhone.id !== customer.id) {
+          const reviewReason =
+            "El teléfono indicado ya pertenece a otro cliente; la edición no se aplicó";
+          const conflictData = {
+            customerId: customer.id,
+            attemptedPhone: offlineChanges.phone,
+            existingCustomer: dupPhone,
+          };
+          await tx.posOfflineReviewItem.create({
+            data: {
+              businessId,
+              entityType: "CUSTOMER",
+              entityId: customer.id,
+              operationType: "CUSTOMER_UPDATE",
+              clientRequestId: op.clientRequestId.trim(),
+              deviceId: device.deviceId,
+              deviceName: device.name,
+              userId: opUser.id,
+              userName: opUser.name,
+              code: "DUPLICATE_CUSTOMER",
+              reason: reviewReason,
+              conflictData: conflictData as any,
+            },
+          });
+          return {
+            status: "NEEDS_REVIEW",
+            serverId: customer.id,
+            code: "DUPLICATE_CUSTOMER",
+            message: reviewReason,
+            conflictData,
+            reviewEntityType: "CUSTOMER",
+          };
+        }
+      }
+      updateData.phone = offlineChanges.phone;
+    }
+
+    if (offlineChanges.address !== undefined) {
+      updateData.lastAddressText = offlineChanges.address;
+    }
+
+    const updated = await tx.customer.update({
+      where: { id: customer.id },
+      data: updateData,
+    });
+
+    await this.auditService.record(
+      {
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "CUSTOMER_UPDATED",
+        entityType: "Customer",
+        entityId: customer.id,
+        before: {
+          name: customer.name,
+          phone: customer.phone,
+          lastAddressText: customer.lastAddressText,
+        },
+        after: {
+          name: updated.name,
+          phone: updated.phone,
+          lastAddressText: updated.lastAddressText,
+          syncedFromOfflineBatch: true,
+        },
+        reason: "Cliente editado sin internet",
+      },
+      tx as any,
+    );
+
+    return {
+      status: "APPLIED",
+      serverId: updated.id,
+      reviewEntityType: "CUSTOMER",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 12. CREDIT_PAYMENT (336a — abono offline, replica comportamiento en línea sin CashMovement)
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleCreditPayment(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      hasCartera: boolean;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      device,
+      opUser,
+      occurredAt,
+      hasCartera,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    if (
+      opUser.role !== UserRole.ENCARGADO &&
+      opUser.role !== UserRole.CAJERO &&
+      opUser.role !== UserRole.SUPERADMIN
+    ) {
+      throw new OpRejectedError(
+        "FORBIDDEN_ROLE",
+        "Solo un cajero, encargado o administrador puede registrar abonos de crédito.",
+      );
+    }
+
+    if (!hasCartera) {
+      throw new OpRejectedError(
+        "FINANZAS_MODULE_REQUIRED",
+        "Este negocio no tiene el módulo de Finanzas contratado para registrar abonos.",
+      );
+    }
+
+    const requestedAmount = Math.round(Number(payload.amount) * 100) / 100;
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+      throw new OpRejectedError(
+        "INVALID_AMOUNT",
+        "El monto del abono debe ser mayor que cero.",
+      );
+    }
+
+    const pmRaw = String(payload.paymentMethod || "EFECTIVO").toUpperCase();
+    const paymentMethod = (Object.values(PosPaymentMethod).includes(
+      pmRaw as PosPaymentMethod,
+    ) &&
+    pmRaw !== PosPaymentMethod.CREDITO &&
+    pmRaw !== PosPaymentMethod.MIXTO
+      ? pmRaw
+      : PosPaymentMethod.EFECTIVO) as PosPaymentMethod;
+
+    const explicitCreditAccountId =
+      typeof payload.creditAccountId === "string" && payload.creditAccountId.trim()
+        ? payload.creditAccountId.trim()
+        : null;
+
+    let customerId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.customerId,
+      payload.customerLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "cliente",
+    );
+
+    if (!customerId && explicitCreditAccountId) {
+      const accLookup = await tx.creditAccount.findFirst({
+        where: { id: explicitCreditAccountId, businessId },
+        select: { customerId: true },
+      });
+      if (!accLookup) {
+        throw new OpRejectedError(
+          "CREDIT_ACCOUNT_NOT_FOUND",
+          "La cuenta por cobrar indicada no existe en este negocio.",
+        );
+      }
+      customerId = accLookup.customerId;
+    }
+
+    if (!customerId) {
+      throw new OpRejectedError(
+        "CUSTOMER_ID_REQUIRED",
+        "Debés indicar customerId, customerLocalId o creditAccountId para registrar el abono.",
+      );
+    }
+
+    await tx.$queryRaw`SELECT id FROM customers WHERE id = ${customerId} FOR UPDATE`;
+    const customer = await tx.customer.findFirst({
+      where: { id: customerId, businessId },
+      select: { id: true, name: true },
+    });
+    if (!customer) {
+      throw new OpRejectedError(
+        "CUSTOMER_NOT_FOUND",
+        "El cliente indicado no existe en este negocio.",
+      );
+    }
+
+    // Buscar cuentas abiertas: específica si viene creditAccountId, o FIFO por antigüedad
+    const openAccounts = explicitCreditAccountId
+      ? await tx.creditAccount.findMany({
+          where: {
+            id: explicitCreditAccountId,
+            businessId,
+            customerId: customer.id,
+            status: {
+              in: [
+                CreditAccountStatus.PENDING,
+                CreditAccountStatus.PARTIALLY_PAID,
+                CreditAccountStatus.OVERDUE,
+              ],
+            },
+            balance: { gt: 0 },
+          },
+        })
+      : await tx.creditAccount.findMany({
+          where: {
+            businessId,
+            customerId: customer.id,
+            status: {
+              in: [
+                CreditAccountStatus.PENDING,
+                CreditAccountStatus.PARTIALLY_PAID,
+                CreditAccountStatus.OVERDUE,
+              ],
+            },
+            balance: { gt: 0 },
+          },
+          orderBy: [{ createdAt: "asc" }, { dueDate: "asc" }],
+        });
+
+    const totalAvailableBalance =
+      Math.round(
+        openAccounts.reduce((sum, acc) => sum + Number(acc.balance || 0), 0) * 100,
+      ) / 100;
+
+    if (totalAvailableBalance <= 0) {
+      const reviewReason =
+        "El cliente ya no tenía saldo pendiente en el servidor al sincronizar el abono";
+      const conflictData = {
+        customerId: customer.id,
+        customerName: customer.name,
+        requestedAmount,
+        appliedAmount: 0,
+        excessAmount: requestedAmount,
+        serverBalanceBefore: 0,
+        serverBalanceAfter: 0,
+      };
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "CREDIT_PAYMENT",
+          entityId: customer.id,
+          operationType: "CREDIT_PAYMENT",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "PAYMENT_EXCEEDS_BALANCE",
+          reason: reviewReason,
+          conflictData: conflictData as any,
+        },
+      });
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: customer.id,
+        code: "PAYMENT_EXCEEDS_BALANCE",
+        message: reviewReason,
+        conflictData,
+        reviewEntityType: "CREDIT_PAYMENT",
+      };
+    }
+
+    const totalToApply =
+      Math.round(Math.min(requestedAmount, totalAvailableBalance) * 100) / 100;
+    const excessAmount =
+      Math.round(Math.max(0, requestedAmount - totalAvailableBalance) * 100) / 100;
+
+    let remainingToApply = totalToApply;
+    const createdPaymentIds: string[] = [];
+    const notes =
+      typeof payload.notes === "string" && payload.notes.trim()
+        ? payload.notes.trim()
+        : null;
+
+    for (const acc of openAccounts) {
+      if (remainingToApply <= 0.005) break;
+      const accBalance = Math.round(Number(acc.balance) * 100) / 100;
+      if (accBalance <= 0) continue;
+
+      const deduct =
+        Math.round(Math.min(remainingToApply, accBalance) * 100) / 100;
+      const isFinalPayoff = accBalance - deduct <= 0.005;
+
+      const totalInterest = Number(acc.interestAmount || 0);
+      const totalOriginal = Number(acc.originalAmount || 0);
+      let interestPortion = 0;
+      if (totalInterest > 0 && totalOriginal > 0) {
+        const priorAgg = await tx.creditPayment.aggregate({
+          where: { creditAccountId: acc.id },
+          _sum: { interestPortion: true },
+        });
+        const priorInterest = Number(priorAgg._sum.interestPortion || 0);
+        const remainingInterest = Math.max(
+          0,
+          Math.round((totalInterest - priorInterest) * 100) / 100,
+        );
+        interestPortion = isFinalPayoff
+          ? remainingInterest
+          : Math.min(
+              remainingInterest,
+              Math.round(deduct * (totalInterest / totalOriginal) * 100) / 100,
+            );
+      }
+      const principalPortion = Math.round((deduct - interestPortion) * 100) / 100;
+
+      const payment = await tx.creditPayment.create({
+        data: {
+          creditAccountId: acc.id,
+          amount: new Prisma.Decimal(deduct.toFixed(2)),
+          interestPortion: new Prisma.Decimal(interestPortion.toFixed(2)),
+          principalPortion: new Prisma.Decimal(principalPortion.toFixed(2)),
+          paymentMethod,
+          receivedByUserId: opUser.id,
+          notes,
+          receivedAt: occurredAt,
+          createdAt: occurredAt,
+        },
+      });
+      createdPaymentIds.push(payment.id);
+
+      // Cascada FIFO a cuotas pendientes de esta cuenta
+      const pendingInstallments = await tx.creditInstallment.findMany({
+        where: {
+          creditAccountId: acc.id,
+          status: {
+            in: [
+              CreditInstallmentStatus.PENDING,
+              CreditInstallmentStatus.PARTIALLY_PAID,
+              CreditInstallmentStatus.OVERDUE,
+            ],
+          },
+        },
+        orderBy: { installmentNumber: "asc" },
+      });
+
+      let instRemaining = deduct;
+      for (const inst of pendingInstallments) {
+        if (instRemaining <= 0.005) break;
+        const instAmt = Number(inst.amount);
+        const instPaid = Number(inst.paidAmount);
+        const instPending = Math.max(
+          0,
+          Math.round((instAmt - instPaid) * 100) / 100,
+        );
+        if (instPending <= 0) continue;
+
+        if (instRemaining >= instPending) {
+          instRemaining = Math.round((instRemaining - instPending) * 100) / 100;
+          await tx.creditInstallment.update({
+            where: { id: inst.id },
+            data: {
+              paidAmount: new Prisma.Decimal(instAmt.toFixed(2)),
+              status: CreditInstallmentStatus.PAID,
+              paidAt: occurredAt,
+            },
+          });
+        } else {
+          const nextPaid = Math.round((instPaid + instRemaining) * 100) / 100;
+          instRemaining = 0;
+          await tx.creditInstallment.update({
+            where: { id: inst.id },
+            data: {
+              paidAmount: new Prisma.Decimal(nextPaid.toFixed(2)),
+              status: CreditInstallmentStatus.PARTIALLY_PAID,
+            },
+          });
+        }
+      }
+
+      const nextBalance = Math.max(
+        0,
+        Math.round((accBalance - deduct) * 100) / 100,
+      );
+      const nextPendingInst = await tx.creditInstallment.findFirst({
+        where: {
+          creditAccountId: acc.id,
+          status: {
+            in: [
+              CreditInstallmentStatus.PENDING,
+              CreditInstallmentStatus.PARTIALLY_PAID,
+              CreditInstallmentStatus.OVERDUE,
+            ],
+          },
+        },
+        orderBy: { installmentNumber: "asc" },
+      });
+      const nextDueDate = nextPendingInst ? nextPendingInst.dueDate : acc.dueDate;
+      const nextStatus =
+        nextBalance <= 0.005
+          ? CreditAccountStatus.PAID
+          : nextDueDate < new Date()
+            ? CreditAccountStatus.OVERDUE
+            : nextBalance < Number(acc.originalAmount)
+              ? CreditAccountStatus.PARTIALLY_PAID
+              : CreditAccountStatus.PENDING;
+
+      await tx.creditAccount.update({
+        where: { id: acc.id },
+        data: {
+          balance: nextBalance,
+          status: nextStatus,
+          dueDate: nextDueDate,
+        },
+      });
+
+      remainingToApply = Math.round((remainingToApply - deduct) * 100) / 100;
+    }
+
+    const primaryPaymentId = createdPaymentIds[0] || customer.id;
+    const serverBalanceAfter = Math.max(
+      0,
+      Math.round((totalAvailableBalance - totalToApply) * 100) / 100,
+    );
+
+    await this.auditService.record(
+      {
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "CREDIT_PAYMENT_REGISTERED",
+        entityType: "CreditPayment",
+        entityId: primaryPaymentId,
+        after: {
+          customerId: customer.id,
+          requestedAmount,
+          appliedAmount: totalToApply,
+          excessAmount,
+          paymentMethod,
+          paymentIds: createdPaymentIds,
+          syncedFromOfflineBatch: true,
+        },
+        reason: notes || "Abono de crédito registrado sin internet",
+      },
+      tx as any,
+    );
+
+    if (excessAmount > 0.005) {
+      const reviewReason =
+        "El abono superó el saldo pendiente en el servidor; se aplicó hasta cubrir el saldo";
+      const conflictData = {
+        customerId: customer.id,
+        customerName: customer.name,
+        requestedAmount,
+        appliedAmount: totalToApply,
+        excessAmount,
+        serverBalanceBefore: totalAvailableBalance,
+        serverBalanceAfter,
+        paymentIds: createdPaymentIds,
+      };
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "CREDIT_PAYMENT",
+          entityId: primaryPaymentId,
+          operationType: "CREDIT_PAYMENT",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "PAYMENT_EXCEEDS_BALANCE",
+          reason: reviewReason,
+          conflictData: conflictData as any,
+        },
+      });
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: primaryPaymentId,
+        code: "PAYMENT_EXCEEDS_BALANCE",
+        message: reviewReason,
+        conflictData,
+        reviewEntityType: "CREDIT_PAYMENT",
+      };
+    }
+
+    return {
+      status: "APPLIED",
+      serverId: primaryPaymentId,
+      reviewEntityType: "CREDIT_PAYMENT",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 13. EXPENSE (336a — gasto offline con descuento de caja igual que en línea)
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleExpense(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      hasCartera: boolean;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      device,
+      opUser,
+      occurredAt,
+      hasCartera,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    this.assertManagerRole(opUser, "registrar gastos");
+
+    if (!hasCartera) {
+      throw new OpRejectedError(
+        "FINANZAS_MODULE_REQUIRED",
+        "Este negocio no tiene el módulo de Finanzas contratado para registrar gastos.",
+      );
+    }
+
+    const amountNum = Number(payload.amount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      throw new OpRejectedError(
+        "INVALID_EXPENSE_AMOUNT",
+        "El monto del gasto debe ser mayor que cero.",
+      );
+    }
+
+    const description = String(
+      payload.description ?? payload.concept ?? "",
+    ).trim();
+    if (!description || description.length > 300) {
+      throw new OpRejectedError(
+        "REASON_REQUIRED",
+        "Debés indicar el concepto o descripción del gasto (máximo 300 caracteres).",
+      );
+    }
+
+    const categoryId = String(payload.categoryId || "").trim();
+    if (!categoryId) {
+      throw new OpRejectedError(
+        "CATEGORY_REQUIRED",
+        "Debés seleccionar una categoría de gasto existente.",
+      );
+    }
+
+    const category = await tx.expenseCategory.findFirst({
+      where: { id: categoryId, businessId, isActive: true },
+      select: { id: true, name: true },
+    });
+    if (!category) {
+      throw new OpRejectedError(
+        "CATEGORY_NOT_FOUND",
+        "La categoría de gasto indicada no existe o está inactiva.",
+      );
+    }
+
+    const pmRaw = String(payload.paymentMethod || "EFECTIVO").toUpperCase();
+    const paymentMethod = (Object.values(PosPaymentMethod).includes(
+      pmRaw as PosPaymentMethod,
+    )
+      ? pmRaw
+      : PosPaymentMethod.EFECTIVO) as PosPaymentMethod;
+
+    const explicitShiftProvided = Boolean(
+      payload.cashRegisterId || payload.cashRegisterLocalId,
+    );
+    const deductFromShift =
+      payload.deductFromCurrentShift !== undefined
+        ? Boolean(payload.deductFromCurrentShift)
+        : explicitShiftProvided;
+
+    if (deductFromShift && paymentMethod !== PosPaymentMethod.EFECTIVO) {
+      throw new OpRejectedError(
+        "CASH_DEDUCTION_REQUIRES_CASH_METHOD",
+        "El descuento de turno de caja solo aplica cuando el método de pago es EFECTIVO.",
+      );
+    }
+
+    const amountDec = new Prisma.Decimal(amountNum.toFixed(2));
+    let cashRegisterId: string | null = null;
+    let cashMovementId: string | null = null;
+
+    if (deductFromShift) {
+      let shiftId = await this.resolveLocalRef(
+        tx,
+        businessId,
+        device.deviceId,
+        payload.cashRegisterId,
+        payload.cashRegisterLocalId,
+        batchLocalIdToServerId,
+        rejectedLocalIds,
+        "turno de caja",
+      );
+
+      if (!shiftId) {
+        const openDeviceShift = await tx.cashRegister.findFirst({
+          where: { businessId, deviceId: device.deviceId, status: "OPEN" },
+          orderBy: { openedAt: "desc" },
+          select: { id: true },
+        });
+        shiftId = openDeviceShift?.id || null;
+      }
+
+      if (!shiftId) {
+        throw new OpRejectedError(
+          "NO_OPEN_CASH_REGISTER",
+          "No hay un turno de caja abierto para descontar el gasto de la gaveta.",
+        );
+      }
+
+      const shift = await tx.cashRegister.findFirst({
+        where: { id: shiftId, businessId },
+        select: { id: true, status: true },
+      });
+      if (!shift || shift.status !== "OPEN") {
+        throw new OpRejectedError(
+          "SHIFT_CLOSED",
+          "El turno de caja indicado ya está cerrado y no admite salidas por gasto.",
+        );
+      }
+
+      cashRegisterId = shift.id;
+      const movement = await tx.cashMovement.create({
+        data: {
+          businessId,
+          cashRegisterId: shift.id,
+          userId: opUser.id,
+          type: MovementType.SALIDA,
+          amount: amountDec,
+          concept: `Gasto: ${category.name} - ${description}`,
+          currency: "NIO",
+          exchangeRate: new Prisma.Decimal(1),
+          amountBase: amountDec,
+          createdAt: occurredAt,
+        },
+      });
+      cashMovementId = movement.id;
+    }
+
+    const expense = await tx.expense.create({
+      data: {
+        businessId,
+        categoryId: category.id,
+        amount: amountDec,
+        description,
+        expenseDate: occurredAt,
+        paymentMethod,
+        receiptNumber:
+          typeof payload.receiptNumber === "string" && payload.receiptNumber.trim()
+            ? payload.receiptNumber.trim().slice(0, 100)
+            : null,
+        cashRegisterId,
+        cashMovementId,
+        createdById: opUser.id,
+        createdAt: occurredAt,
+      },
+    });
+
+    await this.auditService.record(
+      {
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "EXPENSE_CREATED",
+        entityType: "Expense",
+        entityId: expense.id,
+        after: {
+          categoryId: category.id,
+          categoryName: category.name,
+          amount: Number(amountDec),
+          paymentMethod,
+          cashRegisterId,
+          cashMovementId,
+          syncedFromOfflineBatch: true,
+        },
+        reason: description,
+      },
+      tx as any,
+    );
+
+    return {
+      status: "APPLIED",
+      serverId: expense.id,
+      reviewEntityType: "EXPENSE",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
   // REVISIÓN DE CONFLICTOS OFFLINE
   // ═════════════════════════════════════════════════════════════════════════════
   async getOfflineReview(
@@ -4425,7 +5867,10 @@ export class OfflineBatchService {
             where: { id: existing.entityId, businessId },
             data: { needsReview: false },
           });
-        } else if (existing.entityType === "SALE") {
+        } else if (
+          existing.entityType === "SALE" ||
+          existing.entityType === "CREDIT_SALE"
+        ) {
           await tx.sale.updateMany({
             where: { id: existing.entityId, businessId },
             data: { needsReview: false },

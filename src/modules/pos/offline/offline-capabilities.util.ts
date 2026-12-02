@@ -12,6 +12,11 @@ export interface OfflineCapabilities {
   createProduct: boolean;
   editProduct: boolean;
   purchases: boolean;
+  createCustomer: boolean;
+  editCustomer: boolean;
+  creditSales: boolean;
+  creditPayments: boolean;
+  expenses: boolean;
 }
 
 export const DEFAULT_OFFLINE_CAPABILITIES: OfflineCapabilities = {
@@ -23,6 +28,11 @@ export const DEFAULT_OFFLINE_CAPABILITIES: OfflineCapabilities = {
   createProduct: false,
   editProduct: false,
   purchases: false,
+  createCustomer: false,
+  editCustomer: false,
+  creditSales: false,
+  creditPayments: false,
+  expenses: false,
 };
 
 export function normalizeOfflineCapabilities(raw?: any): OfflineCapabilities {
@@ -38,6 +48,11 @@ export function normalizeOfflineCapabilities(raw?: any): OfflineCapabilities {
     createProduct: raw.createProduct !== undefined ? Boolean(raw.createProduct) : false,
     editProduct: raw.editProduct !== undefined ? Boolean(raw.editProduct) : false,
     purchases: raw.purchases !== undefined ? Boolean(raw.purchases) : false,
+    createCustomer: raw.createCustomer !== undefined ? Boolean(raw.createCustomer) : false,
+    editCustomer: raw.editCustomer !== undefined ? Boolean(raw.editCustomer) : false,
+    creditSales: raw.creditSales !== undefined ? Boolean(raw.creditSales) : false,
+    creditPayments: raw.creditPayments !== undefined ? Boolean(raw.creditPayments) : false,
+    expenses: raw.expenses !== undefined ? Boolean(raw.expenses) : false,
   };
 }
 

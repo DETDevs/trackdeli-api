@@ -2337,6 +2337,7 @@ WHERE a."customerId" = c."id"
       await this.ensureOfflineLoginSettingsSchema();
       await this.ensureOfflinePhase2Schema();
       await this.ensureOfflinePhase3Schema();
+      await this.ensureOfflinePhase4Schema();
       await this.ensureProductOwnBillingSchema();
       await this.ensureProductTrialAndFirstActivatedSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
@@ -5332,6 +5333,27 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 335a - Advertencia sincronizando esquema offline fase 3: ${err.message}`);
+    }
+  }
+
+  /**
+   * 336a - Offline fase 4: índice compuesto en pos_credit_accounts para consultas rápidas de saldo
+   * y distribución FIFO de abonos offline por cliente.
+   * DDL 100% aditivo e idempotente con advisory lock 336001.
+   */
+  private async ensureOfflinePhase4Schema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(336001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_credit_accounts_biz_cust_status_idx"
+          ON "pos_credit_accounts"("businessId", "customerId", "status");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(336001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 336a - Advertencia sincronizando esquema offline fase 4: ${err.message}`);
     }
   }
 
