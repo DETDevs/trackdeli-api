@@ -19,6 +19,9 @@ export const OFFLINE_OPERATION_TYPES = [
   "CASH_IN",
   "CASH_OUT",
   "SHIFT_CLOSE",
+  "PRODUCT_CREATE",
+  "PRODUCT_UPDATE",
+  "PURCHASE",
 ] as const;
 
 export type OfflineOperationType = (typeof OFFLINE_OPERATION_TYPES)[number];
@@ -32,7 +35,7 @@ export class OfflineBatchOperationDto {
   @IsString()
   @IsIn(OFFLINE_OPERATION_TYPES as unknown as string[], {
     message:
-      "type debe ser uno de: SHIFT_OPEN, SALE, VOID, RETURN, CASH_IN, CASH_OUT, SHIFT_CLOSE",
+      "type debe ser uno de: SHIFT_OPEN, SALE, VOID, RETURN, CASH_IN, CASH_OUT, SHIFT_CLOSE, PRODUCT_CREATE, PRODUCT_UPDATE, PURCHASE",
   })
   type: OfflineOperationType;
 

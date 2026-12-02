@@ -2336,6 +2336,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePreorderDeliverySchema();
       await this.ensureOfflineLoginSettingsSchema();
       await this.ensureOfflinePhase2Schema();
+      await this.ensureOfflinePhase3Schema();
       await this.ensureProductOwnBillingSchema();
       await this.ensureProductTrialAndFirstActivatedSchema();
       await this.ensureCustomerDeliveryReferenceSchema();
@@ -5280,6 +5281,57 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 332a - Advertencia sincronizando esquema offline fase 2: ${err.message}`);
+    }
+  }
+
+  /**
+   * 335a - Offline fase 3: tabla pos_device_barcode_blocks para bloques de códigos
+   * de barras EAN-13 internos (prefijo 20) asignados por computadora sin solapamiento.
+   * DDL 100% aditivo e idempotente con advisory lock 335001.
+   */
+  private async ensureOfflinePhase3Schema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(335001)`);
+      try {
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_device_barcode_blocks" (
+            "id" TEXT NOT NULL,
+            "business_id" TEXT NOT NULL,
+            "device_id" VARCHAR(100) NOT NULL,
+            "range_start" BIGINT NOT NULL,
+            "range_end" BIGINT NOT NULL,
+            "next_number" BIGINT NOT NULL,
+            "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+            "request_id" VARCHAR(100),
+            "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_device_barcode_blocks_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_device_barcode_blocks_business_id_fkey"
+              FOREIGN KEY ("business_id") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_range_uq"
+          ON "pos_device_barcode_blocks"("business_id", "range_start", "range_end");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_dev_req_uq"
+          ON "pos_device_barcode_blocks"("business_id", "device_id", "request_id")
+          WHERE "request_id" IS NOT NULL;
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_dev_status_idx"
+          ON "pos_device_barcode_blocks"("business_id", "device_id", "status");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_dev_range_idx"
+          ON "pos_device_barcode_blocks"("business_id", "device_id", "range_start", "range_end");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(335001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 335a - Advertencia sincronizando esquema offline fase 3: ${err.message}`);
     }
   }
 

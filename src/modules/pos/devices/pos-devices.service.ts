@@ -39,6 +39,13 @@ import {
   normalizeOfflineCapabilities,
   normalizeSeriesPrefix,
 } from '../offline/offline-capabilities.util';
+import {
+  INTERNAL_BARCODE_PREFIX,
+  MAX_INTERNAL_BARCODE_SEQUENCE,
+} from '../products/barcode.util';
+
+export const OFFLINE_BARCODE_BLOCK_SIZE = 200n;
+export const OFFLINE_BARCODE_REFILL_THRESHOLD = 20n;
 
 @Injectable()
 export class PosDevicesService {
@@ -1574,6 +1581,7 @@ export class PosDevicesService {
     const maxOfflineDays = Math.min(15, Math.max(1, Number(posSub.maxOfflineDays ?? 3)));
     const offlineCapabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
     const series = await this.ensureDesktopSeriesPrefix(businessId, device.id);
+    const barcodeBlock = await this.ensureActiveBarcodeBlock(businessId, device.deviceId);
     const issuedAtDate = new Date();
     const expiresAtDate = new Date(issuedAtDate.getTime() + maxOfflineDays * 24 * 60 * 60 * 1000);
     const issuedAt = issuedAtDate.toISOString();
@@ -1589,6 +1597,7 @@ export class PosDevicesService {
         series.offlineSeriesPrefix,
         series.offlineInvoiceCounter,
       ),
+      barcodeBlock,
       offlineCapabilities,
       issuedAt,
       expiresAt,
@@ -1612,5 +1621,294 @@ export class PosDevicesService {
       signatureAlg,
       signature,
     };
+  }
+
+  private formatBarcodeBlock(row: {
+    id: string;
+    rangeStart: bigint;
+    rangeEnd: bigint;
+    nextNumber: bigint;
+  }) {
+    const remaining = row.rangeEnd >= row.nextNumber ? Number(row.rangeEnd - row.nextNumber + 1n) : 0;
+    return {
+      id: row.id,
+      start: Number(row.rangeStart),
+      end: Number(row.rangeEnd),
+      next: Number(row.nextNumber),
+      remaining,
+      prefix: INTERNAL_BARCODE_PREFIX,
+      format: 'EAN13_INTERNAL',
+    };
+  }
+
+  /**
+   * 335a: Garantiza que la computadora tenga un bloque ACTIVE de códigos de barras EAN-13 internos (prefijo 20).
+   * Idempotente: si ya tiene un bloque ACTIVE con códigos disponibles, devuelve ese mismo bloque.
+   * Si no tiene o ya está agotado, reserva un rango nuevo de 200 códigos coordinado con pos_barcode_sequences.
+   */
+  async ensureActiveBarcodeBlock(businessId: string, deviceId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:barcode_block`}))`;
+
+      const active = await tx.posDeviceBarcodeBlock.findFirst({
+        where: { businessId, deviceId, status: 'ACTIVE' },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (active && active.nextNumber <= active.rangeEnd) {
+        return this.formatBarcodeBlock(active);
+      }
+
+      if (active && active.nextNumber > active.rangeEnd) {
+        await tx.posDeviceBarcodeBlock.update({
+          where: { id: active.id },
+          data: { status: 'EXHAUSTED' },
+        });
+      }
+
+      const created = await this.allocateNewBarcodeBlockTx(tx, businessId, deviceId, null);
+      return this.formatBarcodeBlock(created);
+    });
+  }
+
+  /**
+   * 335a: POST /pos/devices/offline-barcode-block
+   * Entrega un nuevo bloque de 200 códigos EAN-13 internos para la computadora cuando le quedan pocos.
+   * Idempotente por (deviceId, clientRequestId) y también si se informa currentNext con códigos suficientes.
+   */
+  async requestOfflineBarcodeBlock(
+    businessId: string,
+    actor: JwtPayload,
+    rawDeviceId?: string,
+    rawDeviceSecret?: string,
+    body?: { currentNext?: number; clientRequestId?: string; forceNew?: boolean },
+  ) {
+    const cleanDeviceId = (rawDeviceId || '').trim();
+    if (!cleanDeviceId) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_ID_REQUIRED',
+        message: 'Se requiere identificar la computadora para solicitar un bloque de códigos de barras.',
+      });
+    }
+
+    const posSub = await this.prisma.businessProductSubscription.findUnique({
+      where: {
+        businessId_productType: {
+          businessId,
+          productType: BusinessProductType.POS,
+        },
+      },
+      select: { id: true, status: true },
+    });
+
+    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'MODULE_NOT_ENABLED',
+        message: 'El módulo POS no está habilitado para este negocio.',
+      });
+    }
+
+    const device = await this.prisma.posDevice.findUnique({
+      where: {
+        businessId_deviceId: {
+          businessId,
+          deviceId: cleanDeviceId,
+        },
+      },
+    });
+
+    if (!device || device.category !== 'DESKTOP') {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_NOT_REGISTERED',
+        message: 'Esta computadora no está registrada en este negocio.',
+      });
+    }
+
+    if (device.status !== PosDeviceStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_REVOKED',
+        message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
+      });
+    }
+
+    const cleanHeaderSecret = (rawDeviceSecret || '').trim();
+    if (cleanHeaderSecret && device.secretHash) {
+      const providedHash = hashDeviceSecret(cleanHeaderSecret);
+      if (!timingSafeHexEqual(providedHash, device.secretHash)) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'INVALID_DEVICE_SECRET',
+          message: 'Las credenciales de esta computadora no son válidas.',
+        });
+      }
+    }
+
+    const cleanReqId =
+      typeof body?.clientRequestId === 'string' && body.clientRequestId.trim()
+        ? body.clientRequestId.trim().slice(0, 100)
+        : null;
+
+    const txResult = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:barcode_block`}))`;
+
+      if (cleanReqId) {
+        const byReq = await tx.posDeviceBarcodeBlock.findFirst({
+          where: { businessId, deviceId: cleanDeviceId, requestId: cleanReqId },
+        });
+        if (byReq) {
+          return {
+            block: this.formatBarcodeBlock(byReq),
+            newBlockAllocated: false,
+          };
+        }
+      }
+
+      const active = await tx.posDeviceBarcodeBlock.findFirst({
+        where: { businessId, deviceId: cleanDeviceId, status: 'ACTIVE' },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (active) {
+        let effectiveNext = active.nextNumber;
+        if (body?.currentNext !== undefined && body?.currentNext !== null) {
+          const parsedNext = Number(body.currentNext);
+          if (Number.isInteger(parsedNext) && parsedNext >= Number(active.rangeStart)) {
+            const nextBig = BigInt(parsedNext);
+            if (nextBig > effectiveNext) {
+              effectiveNext = nextBig;
+              await tx.posDeviceBarcodeBlock.update({
+                where: { id: active.id },
+                data: { nextNumber: effectiveNext },
+              });
+            }
+          }
+        }
+
+        const remaining = active.rangeEnd >= effectiveNext ? active.rangeEnd - effectiveNext + 1n : 0n;
+        if (
+          body?.currentNext !== undefined &&
+          body?.currentNext !== null &&
+          !body?.forceNew &&
+          remaining > OFFLINE_BARCODE_REFILL_THRESHOLD
+        ) {
+          return {
+            block: this.formatBarcodeBlock({ ...active, nextNumber: effectiveNext }),
+            newBlockAllocated: false,
+          };
+        }
+
+        await tx.posDeviceBarcodeBlock.update({
+          where: { id: active.id },
+          data: { status: remaining === 0n ? 'EXHAUSTED' : 'REPLACED' },
+        });
+      }
+
+      const created = await this.allocateNewBarcodeBlockTx(
+        tx,
+        businessId,
+        cleanDeviceId,
+        cleanReqId,
+      );
+      return {
+        block: this.formatBarcodeBlock(created),
+        newBlockAllocated: true,
+      };
+    });
+
+    if (txResult.newBlockAllocated) {
+      await this.auditService.record({
+        businessId,
+        userId: actor.sub,
+        userRole: actor.role,
+        action: 'OFFLINE_BARCODE_BLOCK_ISSUED',
+        entityType: 'PosDevice',
+        entityId: device.id,
+        after: {
+          deviceId: device.deviceId,
+          start: txResult.block.start,
+          end: txResult.block.end,
+        },
+      });
+    }
+
+    return {
+      deviceId: device.deviceId,
+      newBlockAllocated: txResult.newBlockAllocated,
+      barcodeBlock: txResult.block,
+    };
+  }
+
+  private async allocateNewBarcodeBlockTx(
+    tx: any,
+    businessId: string,
+    deviceId: string,
+    requestId: string | null,
+  ) {
+    await tx.$executeRawUnsafe(
+      `INSERT INTO "pos_barcode_sequences" ("business_id", "last_number", "updated_at")
+       VALUES ($1, 0, NOW())
+       ON CONFLICT ("business_id") DO NOTHING`,
+      businessId,
+    );
+
+    const seqRows: Array<{ last_number: bigint | string | number }> = await tx.$queryRawUnsafe(
+      `SELECT "last_number"
+       FROM "pos_barcode_sequences"
+       WHERE "business_id" = $1
+       FOR UPDATE`,
+      businessId,
+    );
+    const seqLast = BigInt(seqRows[0]?.last_number ?? 0);
+
+    const maxBlock = await tx.posDeviceBarcodeBlock.aggregate({
+      where: { businessId },
+      _max: { rangeEnd: true },
+    });
+    const maxRangeEnd = maxBlock._max.rangeEnd ?? 0n;
+    const base = seqLast > maxRangeEnd ? seqLast : maxRangeEnd;
+
+    const rangeStart = base + 1n;
+    const rangeEnd = base + OFFLINE_BARCODE_BLOCK_SIZE;
+
+    if (rangeEnd > MAX_INTERNAL_BARCODE_SEQUENCE) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.UNPROCESSABLE_ENTITY,
+          error: 'Unprocessable Entity',
+          code: 'BARCODE_SEQUENCE_EXHAUSTED',
+          message: 'Se alcanzó el límite máximo de códigos de barras internos para este negocio.',
+        },
+        HttpStatus.UNPROCESSABLE_ENTITY,
+      );
+    }
+
+    await tx.$executeRawUnsafe(
+      `UPDATE "pos_barcode_sequences"
+       SET "last_number" = $2, "updated_at" = NOW()
+       WHERE "business_id" = $1`,
+      businessId,
+      rangeEnd,
+    );
+
+    return tx.posDeviceBarcodeBlock.create({
+      data: {
+        businessId,
+        deviceId,
+        rangeStart,
+        rangeEnd,
+        nextNumber: rangeStart,
+        status: 'ACTIVE',
+        requestId,
+      },
+    });
   }
 }

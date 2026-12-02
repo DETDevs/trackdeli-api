@@ -21,6 +21,18 @@ export class OfflineCapabilitiesDto {
   @IsOptional()
   @IsBoolean()
   cashMovements?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  createProduct?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  editProduct?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  purchases?: boolean;
 }
 
 export class UpdatePosSubscriptionDto {

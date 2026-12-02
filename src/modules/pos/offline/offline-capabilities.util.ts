@@ -1,9 +1,17 @@
+import {
+  INTERNAL_BARCODE_PREFIX,
+  isValidEan13,
+} from '../products/barcode.util';
+
 export interface OfflineCapabilities {
   openShift: boolean;
   closeShift: boolean;
   void: boolean;
   return: boolean;
   cashMovements: boolean;
+  createProduct: boolean;
+  editProduct: boolean;
+  purchases: boolean;
 }
 
 export const DEFAULT_OFFLINE_CAPABILITIES: OfflineCapabilities = {
@@ -12,6 +20,9 @@ export const DEFAULT_OFFLINE_CAPABILITIES: OfflineCapabilities = {
   void: true,
   return: true,
   cashMovements: true,
+  createProduct: false,
+  editProduct: false,
+  purchases: false,
 };
 
 export function normalizeOfflineCapabilities(raw?: any): OfflineCapabilities {
@@ -24,7 +35,32 @@ export function normalizeOfflineCapabilities(raw?: any): OfflineCapabilities {
     void: raw.void !== undefined ? Boolean(raw.void) : true,
     return: raw.return !== undefined ? Boolean(raw.return) : true,
     cashMovements: raw.cashMovements !== undefined ? Boolean(raw.cashMovements) : true,
+    createProduct: raw.createProduct !== undefined ? Boolean(raw.createProduct) : false,
+    editProduct: raw.editProduct !== undefined ? Boolean(raw.editProduct) : false,
+    purchases: raw.purchases !== undefined ? Boolean(raw.purchases) : false,
   };
+}
+
+export function parseInternalEan13Sequence(
+  raw?: string | null,
+):
+  | { isInternal: false }
+  | { isInternal: true; valid: false }
+  | { isInternal: true; valid: true; sequence: bigint } {
+  if (!raw || typeof raw !== 'string') return { isInternal: false };
+  const trimmed = raw.trim();
+  if (!/^\d{13}$/.test(trimmed) || !trimmed.startsWith(INTERNAL_BARCODE_PREFIX)) {
+    return { isInternal: false };
+  }
+  if (!isValidEan13(trimmed)) {
+    return { isInternal: true, valid: false };
+  }
+  const seqStr = trimmed.slice(INTERNAL_BARCODE_PREFIX.length, 12);
+  const sequence = BigInt(seqStr);
+  if (sequence < 1n) {
+    return { isInternal: true, valid: false };
+  }
+  return { isInternal: true, valid: true, sequence };
 }
 
 export function formatOfflineInvoiceNumber(prefix: string, seq: number): string {

@@ -13,6 +13,8 @@ import {
   PosDeviceStatus,
   PosPaymentMethod,
   Prisma,
+  PurchaseStatus,
+  StockMovementType,
   UserRole,
 } from "@prisma/client";
 import { PrismaService } from "../../../prisma/prisma.service";
@@ -34,6 +36,7 @@ import {
   formatOfflineInvoiceNumber,
   normalizeOfflineCapabilities,
   OfflineCapabilities,
+  parseInternalEan13Sequence,
   parseOfflineInvoiceNumber,
 } from "./offline-capabilities.util";
 import {
@@ -85,7 +88,7 @@ interface HandlerOutcome {
   code?: string;
   message?: string;
   conflictData?: Record<string, any>;
-  reviewEntityType?: "SHIFT" | "SALE" | "VOID" | "RETURN";
+  reviewEntityType?: "SHIFT" | "SALE" | "VOID" | "RETURN" | "PRODUCT" | "PURCHASE";
   reviewReason?: string;
 }
 
@@ -200,6 +203,7 @@ export class OfflineBatchService {
         taxRate: true,
         taxIncluded: true,
         tracksBatches: true,
+        wholesaleEnabled: true,
       },
     });
 
@@ -278,6 +282,12 @@ export class OfflineBatchService {
       case "CASH_IN":
       case "CASH_OUT":
         return capabilities.cashMovements;
+      case "PRODUCT_CREATE":
+        return capabilities.createProduct;
+      case "PRODUCT_UPDATE":
+        return capabilities.editProduct;
+      case "PURCHASE":
+        return capabilities.purchases;
       case "SALE":
       default:
         return true;
@@ -477,6 +487,7 @@ export class OfflineBatchService {
       taxRate: number;
       taxIncluded: boolean;
       tracksBatches: boolean;
+      wholesaleEnabled: boolean;
     };
     actor: JwtPayload;
     device: {
@@ -656,6 +667,40 @@ export class OfflineBatchService {
                 rejectedLocalIds,
               });
               break;
+            case "PRODUCT_CREATE":
+              handlerRes = await this.handleProductCreate(tx, {
+                businessId,
+                business,
+                device,
+                opUser,
+                occurredAt,
+                op,
+              });
+              break;
+            case "PRODUCT_UPDATE":
+              handlerRes = await this.handleProductUpdate(tx, {
+                businessId,
+                business,
+                device,
+                opUser,
+                occurredAt,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
+            case "PURCHASE":
+              handlerRes = await this.handlePurchase(tx, {
+                businessId,
+                business,
+                device,
+                opUser,
+                occurredAt,
+                op,
+                batchLocalIdToServerId,
+                rejectedLocalIds,
+              });
+              break;
             default:
               throw new OpRejectedError(
                 "UNSUPPORTED_OPERATION",
@@ -773,7 +818,7 @@ export class OfflineBatchService {
 
   private defaultEntityType(
     type: OfflineOperationType,
-  ): "SHIFT" | "SALE" | "VOID" | "RETURN" {
+  ): "SHIFT" | "SALE" | "VOID" | "RETURN" | "PRODUCT" | "PURCHASE" {
     switch (type) {
       case "SHIFT_OPEN":
       case "SHIFT_CLOSE":
@@ -784,6 +829,11 @@ export class OfflineBatchService {
         return "VOID";
       case "RETURN":
         return "RETURN";
+      case "PRODUCT_CREATE":
+      case "PRODUCT_UPDATE":
+        return "PRODUCT";
+      case "PURCHASE":
+        return "PURCHASE";
       case "SALE":
       default:
         return "SALE";
@@ -1066,20 +1116,32 @@ export class OfflineBatchService {
 
     const soldWithoutOpenShift = !resolvedShiftId;
 
+    // 335a: Resolver productLocalId -> serverId para artículos creados offline
+    const resolvedItems: Array<{ raw: any; productId: string }> = [];
+    for (const item of rawItems) {
+      const resolvedProdId = await this.resolveLocalRef(
+        tx,
+        businessId,
+        device.deviceId,
+        item?.productId,
+        item?.productLocalId,
+        batchLocalIdToServerId,
+        rejectedLocalIds,
+        "producto",
+      );
+      if (!resolvedProdId) {
+        throw new OpRejectedError(
+          "PRODUCT_NOT_FOUND",
+          "Todos los artículos de la venta deben indicar productId o productLocalId.",
+        );
+      }
+      resolvedItems.push({ raw: item, productId: resolvedProdId });
+    }
+
     // Cargar productos y validar
     const productIds: string[] = Array.from(
-      new Set(
-        rawItems
-          .map((i: any) => String(i?.productId || "").trim())
-          .filter(Boolean),
-      ),
+      new Set(resolvedItems.map((ri) => ri.productId)),
     );
-    if (productIds.length === 0) {
-      throw new OpRejectedError(
-        "PRODUCT_NOT_FOUND",
-        "Todos los artículos de la venta deben tener productId.",
-      );
-    }
 
     const products = await tx.product.findMany({
       where: { id: { in: productIds }, businessId },
@@ -1104,8 +1166,7 @@ export class OfflineBatchService {
       notes: string | null;
     }> = [];
 
-    for (const item of rawItems) {
-      const pid = String(item?.productId || "").trim();
+    for (const { raw: item, productId: pid } of resolvedItems) {
       const prod = productMap.get(pid);
       if (!prod) {
         throw new OpRejectedError(
@@ -3165,6 +3226,1097 @@ export class OfflineBatchService {
       status: "APPLIED",
       serverId: register.id,
       reviewEntityType: "SHIFT",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 335a: VALIDACIÓN DE BLOQUE DE CÓDIGOS DE BARRAS POR COMPUTADORA
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async validateAndConsumeDeviceInternalBarcode(
+    tx: Prisma.TransactionClient,
+    businessId: string,
+    deviceId: string,
+    barcode: string,
+  ): Promise<void> {
+    const parsed = parseInternalEan13Sequence(barcode);
+    if (!parsed.isInternal) return;
+
+    if (!parsed.valid) {
+      throw new OpRejectedError(
+        "INVALID_INTERNAL_BARCODE",
+        "El código de barras interno (prefijo 20) tiene un dígito verificador inválido.",
+      );
+    }
+
+    const block = await tx.posDeviceBarcodeBlock.findFirst({
+      where: {
+        businessId,
+        deviceId,
+        rangeStart: { lte: parsed.sequence },
+        rangeEnd: { gte: parsed.sequence },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    if (!block) {
+      throw new OpRejectedError(
+        "BARCODE_OUT_OF_DEVICE_BLOCK",
+        "El código de barras interno no pertenece a un bloque asignado a esta computadora.",
+      );
+    }
+
+    const nextCandidate = parsed.sequence + 1n;
+    if (nextCandidate > block.nextNumber) {
+      const nextStatus =
+        nextCandidate > block.rangeEnd ? "EXHAUSTED" : block.status;
+      await tx.posDeviceBarcodeBlock.update({
+        where: { id: block.id },
+        data: {
+          nextNumber: nextCandidate,
+          status: nextStatus,
+        },
+      });
+    }
+  }
+
+  private assertManagerRole(opUser: ResolvedOpUser, actionLabel: string) {
+    if (
+      opUser.role !== UserRole.ENCARGADO &&
+      opUser.role !== UserRole.SUPERADMIN
+    ) {
+      throw new OpRejectedError(
+        "FORBIDDEN_ROLE",
+        `Solo un encargado o administrador puede ${actionLabel}.`,
+      );
+    }
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 7. PRODUCT_CREATE (335a)
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleProductCreate(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      business: { wholesaleEnabled: boolean };
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+    },
+  ): Promise<HandlerOutcome> {
+    const { businessId, business, device, opUser, occurredAt, op } = ctx;
+    const payload = op.payload || {};
+
+    this.assertManagerRole(opUser, "crear productos");
+
+    if (!op.localId || !op.localId.trim()) {
+      throw new OpRejectedError(
+        "LOCAL_ID_REQUIRED",
+        "PRODUCT_CREATE requiere localId obligatorio.",
+      );
+    }
+
+    // No permitir offline: variantes, formas de venta, recetas ni fotos
+    if (
+      payload.isVariantParent ||
+      payload.parentProductId ||
+      (Array.isArray(payload.variants) && payload.variants.length > 0) ||
+      (Array.isArray(payload.presentations) && payload.presentations.length > 0) ||
+      payload.isRecipe ||
+      (Array.isArray(payload.recipeComponents) && payload.recipeComponents.length > 0) ||
+      (typeof payload.imageUrl === "string" && payload.imageUrl.trim().length > 0)
+    ) {
+      throw new OpRejectedError(
+        "UNSUPPORTED_OFFLINE_PRODUCT_FEATURE",
+        "Sin internet solo se pueden crear productos simples (sin variantes, presentaciones, recetas ni foto).",
+      );
+    }
+
+    const name = String(payload.name || "").trim();
+    if (!name || name.length > 200) {
+      throw new OpRejectedError(
+        "INVALID_PRODUCT_NAME",
+        "El nombre del producto es obligatorio (máximo 200 caracteres).",
+      );
+    }
+
+    const priceNum = Number(payload.price);
+    if (!Number.isFinite(priceNum) || priceNum < 0) {
+      throw new OpRejectedError(
+        "INVALID_PRICE",
+        "El precio de venta del producto debe ser cero o mayor.",
+      );
+    }
+
+    const categoryId = String(payload.categoryId || "").trim();
+    if (!categoryId) {
+      throw new OpRejectedError(
+        "CATEGORY_REQUIRED",
+        "Debés seleccionar una categoría existente para el producto.",
+      );
+    }
+
+    const category = await tx.category.findFirst({
+      where: { id: categoryId, businessId, isActive: true },
+      select: { id: true, name: true },
+    });
+    if (!category) {
+      throw new OpRejectedError(
+        "CATEGORY_NOT_FOUND",
+        "La categoría seleccionada no existe o está inactiva en este negocio.",
+      );
+    }
+
+    let costNum: number | null = null;
+    if (payload.cost !== undefined && payload.cost !== null && payload.cost !== "") {
+      const parsedCost = Number(payload.cost);
+      if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+        throw new OpRejectedError(
+          "INVALID_COST",
+          "El costo del producto debe ser cero o mayor.",
+        );
+      }
+      costNum = parsedCost;
+    }
+
+    const rawWholesalePrice =
+      payload.wholesalePrice !== undefined
+        ? payload.wholesalePrice
+        : payload.wholesale_price;
+    const rawWholesaleMinQty =
+      payload.wholesaleMinQty !== undefined
+        ? payload.wholesaleMinQty
+        : payload.wholesale_min_qty;
+
+    const hasWholesalePrice =
+      rawWholesalePrice !== undefined &&
+      rawWholesalePrice !== null &&
+      rawWholesalePrice !== "";
+    const hasWholesaleMinQty =
+      rawWholesaleMinQty !== undefined &&
+      rawWholesaleMinQty !== null &&
+      rawWholesaleMinQty !== "";
+
+    let wholesalePriceDec: Prisma.Decimal | null = null;
+    let wholesaleMinQtyDec: Prisma.Decimal | null = null;
+    if (hasWholesalePrice || hasWholesaleMinQty) {
+      if (hasWholesalePrice && !hasWholesaleMinQty) {
+        throw new OpRejectedError(
+          "INVALID_WHOLESALE_MIN_QTY",
+          "Si especificás precio por mayor, la cantidad mínima es obligatoria.",
+        );
+      }
+      if (hasWholesaleMinQty && !hasWholesalePrice) {
+        throw new OpRejectedError(
+          "INVALID_WHOLESALE_PRICE",
+          "Si especificás cantidad mínima por mayor, el precio por mayor es obligatorio.",
+        );
+      }
+      if (!business.wholesaleEnabled) {
+        throw new OpRejectedError(
+          "WHOLESALE_DISABLED",
+          "La venta por mayor no está habilitada en este negocio.",
+        );
+      }
+      const wpNum = Number(rawWholesalePrice);
+      if (!Number.isFinite(wpNum) || wpNum <= 0 || wpNum >= priceNum) {
+        throw new OpRejectedError(
+          "INVALID_WHOLESALE_PRICE",
+          "El precio por mayor debe ser mayor a cero y menor que el precio de venta.",
+        );
+      }
+      const wmqNum = Number(rawWholesaleMinQty);
+      if (!Number.isFinite(wmqNum) || wmqNum < 2) {
+        throw new OpRejectedError(
+          "INVALID_WHOLESALE_MIN_QTY",
+          "La cantidad mínima para precio por mayor debe ser mayor o igual a 2.",
+        );
+      }
+      wholesalePriceDec = new Prisma.Decimal(wpNum.toFixed(2));
+      wholesaleMinQtyDec = new Prisma.Decimal(wmqNum.toFixed(3));
+    }
+
+    const unit = String(payload.unit || "UND").trim().toUpperCase();
+    const unitRow = await tx.posUnit.findUnique({
+      where: { businessId_code: { businessId, code: unit } },
+      select: { code: true, isActive: true },
+    });
+    if (unitRow && !unitRow.isActive) {
+      throw new OpRejectedError(
+        "INVALID_UNIT",
+        `La unidad de medida "${unit}" está desactivada en este negocio.`,
+      );
+    }
+
+    const skuTrimmed =
+      typeof payload.sku === "string" && payload.sku.trim()
+        ? payload.sku.trim().slice(0, 50)
+        : null;
+    if (skuTrimmed) {
+      const existingSku = await tx.product.findFirst({
+        where: { businessId, sku: skuTrimmed },
+        select: { id: true },
+      });
+      if (existingSku) {
+        throw new OpRejectedError(
+          "SKU_TAKEN",
+          `El SKU "${skuTrimmed}" ya está registrado en otro producto.`,
+        );
+      }
+    }
+
+    const rawBarcode =
+      typeof payload.barcode === "string" && payload.barcode.trim()
+        ? payload.barcode.trim().slice(0, 50)
+        : null;
+
+    if (rawBarcode) {
+      await this.validateAndConsumeDeviceInternalBarcode(
+        tx,
+        businessId,
+        device.deviceId,
+        rawBarcode,
+      );
+    }
+
+    let duplicateBarcodeConflict: Record<string, any> | null = null;
+    let effectiveBarcode = rawBarcode;
+
+    if (rawBarcode) {
+      const [existingProd, existingPres] = await Promise.all([
+        tx.product.findFirst({
+          where: { businessId, barcode: rawBarcode },
+          select: { id: true, name: true, barcode: true, price: true, categoryId: true },
+        }),
+        tx.productPresentation.findFirst({
+          where: { businessId, barcode: rawBarcode },
+          select: {
+            id: true,
+            name: true,
+            barcode: true,
+            productId: true,
+            product: { select: { id: true, name: true, price: true } },
+          },
+        }),
+      ]);
+
+      if (existingProd || existingPres) {
+        effectiveBarcode = null;
+        duplicateBarcodeConflict = {
+          attemptedBarcode: rawBarcode,
+          existingProduct: existingProd
+            ? {
+                id: existingProd.id,
+                name: existingProd.name,
+                barcode: existingProd.barcode,
+                price: existingProd.price,
+              }
+            : {
+                id: existingPres!.productId,
+                name: existingPres!.product?.name || existingPres!.name,
+                presentationId: existingPres!.id,
+                presentationName: existingPres!.name,
+                barcode: existingPres!.barcode,
+                price: existingPres!.product?.price ?? null,
+              },
+        };
+      }
+    }
+
+    const minStockNum =
+      payload.minStock !== undefined && payload.minStock !== null && Number.isFinite(Number(payload.minStock)) && Number(payload.minStock) >= 0
+        ? Number(payload.minStock)
+        : 5;
+
+    // Stock inicial SIEMPRE 0; la existencia entra por PURCHASE
+    const createdProduct = await tx.product.create({
+      data: {
+        businessId,
+        categoryId: category.id,
+        name,
+        description:
+          typeof payload.description === "string"
+            ? payload.description.trim() || null
+            : null,
+        barcode: effectiveBarcode,
+        sku: skuTrimmed,
+        price: priceNum,
+        cost: costNum,
+        wholesalePrice: wholesalePriceDec,
+        wholesaleMinQty: wholesaleMinQtyDec,
+        taxable: Boolean(payload.taxable),
+        unit,
+        type: "PRODUCT",
+        trackStock: true,
+        stock: new Prisma.Decimal(0),
+        minStock: new Prisma.Decimal(minStockNum.toFixed(3)),
+        isRecipe: false,
+        isVariantParent: false,
+        isActive: true,
+        createdAt: occurredAt,
+        updatedAt: occurredAt,
+      },
+    });
+
+    if (costNum !== null) {
+      await tx.productCostHistory.create({
+        data: {
+          businessId,
+          productId: createdProduct.id,
+          oldCost: null,
+          newCost: new Prisma.Decimal(costNum.toFixed(4)),
+          date: occurredAt,
+          reason: "Alta de producto offline",
+        },
+      });
+    }
+
+    await this.auditService.record(
+      {
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "PRODUCT_CREATED",
+        entityType: "Product",
+        entityId: createdProduct.id,
+        after: {
+          name: createdProduct.name,
+          categoryId: createdProduct.categoryId,
+          price: createdProduct.price,
+          cost: createdProduct.cost,
+          barcode: createdProduct.barcode,
+          stock: 0,
+          duplicateBarcodeCleared: Boolean(duplicateBarcodeConflict),
+          syncedFromOfflineBatch: true,
+        },
+        reason: "Producto creado sin internet",
+      },
+      tx as any,
+    );
+
+    if (duplicateBarcodeConflict) {
+      const reviewReason =
+        "El código de barras ya existe en otro producto; el producto se creó sin código";
+      const conflictData = {
+        ...duplicateBarcodeConflict,
+        createdProductId: createdProduct.id,
+        createdProductName: createdProduct.name,
+      };
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "PRODUCT",
+          entityId: createdProduct.id,
+          operationType: "PRODUCT_CREATE",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "DUPLICATE_BARCODE",
+          reason: reviewReason,
+          conflictData: conflictData as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: createdProduct.id,
+        code: "DUPLICATE_BARCODE",
+        message: reviewReason,
+        conflictData,
+        reviewEntityType: "PRODUCT",
+      };
+    }
+
+    return {
+      status: "APPLIED",
+      serverId: createdProduct.id,
+      reviewEntityType: "PRODUCT",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 8. PRODUCT_UPDATE (335a)
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handleProductUpdate(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      business: { wholesaleEnabled: boolean };
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      business,
+      device,
+      opUser,
+      occurredAt,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    this.assertManagerRole(opUser, "editar productos");
+
+    const productId = await this.resolveLocalRef(
+      tx,
+      businessId,
+      device.deviceId,
+      payload.productId,
+      payload.productLocalId,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+      "producto",
+    );
+    if (!productId) {
+      throw new OpRejectedError(
+        "PRODUCT_ID_REQUIRED",
+        "Debés indicar productId o productLocalId para editar el producto.",
+      );
+    }
+
+    if (!payload.baseUpdatedAt || typeof payload.baseUpdatedAt !== "string") {
+      throw new OpRejectedError(
+        "BASE_UPDATED_AT_REQUIRED",
+        "PRODUCT_UPDATE requiere baseUpdatedAt para detectar cambios en el servidor.",
+      );
+    }
+    const baseUpdatedAt = new Date(payload.baseUpdatedAt);
+    if (Number.isNaN(baseUpdatedAt.getTime())) {
+      throw new OpRejectedError(
+        "INVALID_BASE_UPDATED_AT",
+        "La fecha baseUpdatedAt no es válida.",
+      );
+    }
+
+    const product = await tx.product.findFirst({
+      where: { id: productId, businessId },
+    });
+    if (!product) {
+      throw new OpRejectedError(
+        "PRODUCT_NOT_FOUND",
+        "El producto a editar no existe en este negocio.",
+      );
+    }
+
+    if (product.isVariantParent) {
+      throw new OpRejectedError(
+        "VARIANT_PARENT_NOT_SUPPORTED",
+        "Los productos con variantes no se pueden editar sin internet.",
+      );
+    }
+
+    // Solo campos permitidos: nombre, precio, precio por mayor, costo y código de barras (NUNCA stock)
+    const offlineChanges: Record<string, any> = {};
+    if (payload.name !== undefined) offlineChanges.name = String(payload.name || "").trim();
+    if (payload.price !== undefined) offlineChanges.price = Number(payload.price);
+    const rawWholesale =
+      payload.wholesalePrice !== undefined
+        ? payload.wholesalePrice
+        : payload.wholesale_price;
+    if (rawWholesale !== undefined) {
+      offlineChanges.wholesalePrice =
+        rawWholesale === null || rawWholesale === "" ? null : Number(rawWholesale);
+    }
+    const rawWholesaleMinQty =
+      payload.wholesaleMinQty !== undefined
+        ? payload.wholesaleMinQty
+        : payload.wholesale_min_qty;
+    if (rawWholesaleMinQty !== undefined) {
+      offlineChanges.wholesaleMinQty =
+        rawWholesaleMinQty === null || rawWholesaleMinQty === ""
+          ? null
+          : Number(rawWholesaleMinQty);
+    }
+    if (payload.cost !== undefined) {
+      offlineChanges.cost =
+        payload.cost === null || payload.cost === "" ? null : Number(payload.cost);
+    }
+    if (payload.barcode !== undefined) {
+      offlineChanges.barcode =
+        payload.barcode === null || String(payload.barcode).trim() === ""
+          ? null
+          : String(payload.barcode).trim().slice(0, 50);
+    }
+
+    // Si el servidor cambió el producto después de baseUpdatedAt -> NO aplica, NEEDS_REVIEW
+    if (product.updatedAt.getTime() > baseUpdatedAt.getTime()) {
+      const reviewReason =
+        "El producto fue modificado en el servidor después de la última sincronización";
+      const conflictData = {
+        productId: product.id,
+        productName: product.name,
+        baseUpdatedAt: baseUpdatedAt.toISOString(),
+        serverUpdatedAt: product.updatedAt.toISOString(),
+        serverValues: {
+          name: product.name,
+          price: product.price,
+          wholesalePrice:
+            product.wholesalePrice != null ? Number(product.wholesalePrice) : null,
+          cost: product.cost,
+          barcode: product.barcode,
+        },
+        offlineValues: offlineChanges,
+      };
+
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "PRODUCT",
+          entityId: product.id,
+          operationType: "PRODUCT_UPDATE",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "PRODUCT_CHANGED_ON_SERVER",
+          reason: reviewReason,
+          conflictData: conflictData as any,
+        },
+      });
+
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: product.id,
+        code: "PRODUCT_CHANGED_ON_SERVER",
+        message: reviewReason,
+        conflictData,
+        reviewEntityType: "PRODUCT",
+      };
+    }
+
+    const updateData: Prisma.ProductUpdateInput = {};
+
+    if (offlineChanges.name !== undefined) {
+      if (!offlineChanges.name || offlineChanges.name.length > 200) {
+        throw new OpRejectedError(
+          "INVALID_PRODUCT_NAME",
+          "El nombre del producto no puede estar vacío (máximo 200 caracteres).",
+        );
+      }
+      updateData.name = offlineChanges.name;
+    }
+
+    const effectivePrice =
+      offlineChanges.price !== undefined ? offlineChanges.price : product.price;
+    if (offlineChanges.price !== undefined) {
+      if (!Number.isFinite(offlineChanges.price) || offlineChanges.price < 0) {
+        throw new OpRejectedError(
+          "INVALID_PRICE",
+          "El precio de venta debe ser cero o mayor.",
+        );
+      }
+      updateData.price = offlineChanges.price;
+    }
+
+    const targetWholesalePrice =
+      offlineChanges.wholesalePrice !== undefined
+        ? offlineChanges.wholesalePrice
+        : product.wholesalePrice != null
+          ? Number(product.wholesalePrice)
+          : null;
+    const targetWholesaleMinQty =
+      offlineChanges.wholesaleMinQty !== undefined
+        ? offlineChanges.wholesaleMinQty
+        : product.wholesaleMinQty != null
+          ? Number(product.wholesaleMinQty)
+          : null;
+
+    if (
+      offlineChanges.wholesalePrice !== undefined ||
+      offlineChanges.wholesaleMinQty !== undefined
+    ) {
+      if (targetWholesalePrice === null && targetWholesaleMinQty === null) {
+        updateData.wholesalePrice = null;
+        updateData.wholesaleMinQty = null;
+      } else if (targetWholesalePrice != null && targetWholesaleMinQty == null) {
+        throw new OpRejectedError(
+          "INVALID_WHOLESALE_MIN_QTY",
+          "Si especificás precio por mayor, la cantidad mínima es obligatoria.",
+        );
+      } else if (targetWholesaleMinQty != null && targetWholesalePrice == null) {
+        throw new OpRejectedError(
+          "INVALID_WHOLESALE_PRICE",
+          "Si especificás cantidad mínima por mayor, el precio por mayor es obligatorio.",
+        );
+      } else {
+        if (!business.wholesaleEnabled) {
+          throw new OpRejectedError(
+            "WHOLESALE_DISABLED",
+            "La venta por mayor no está habilitada en este negocio.",
+          );
+        }
+        if (
+          !Number.isFinite(targetWholesalePrice) ||
+          targetWholesalePrice! <= 0 ||
+          targetWholesalePrice! >= effectivePrice
+        ) {
+          throw new OpRejectedError(
+            "INVALID_WHOLESALE_PRICE",
+            "El precio por mayor debe ser mayor a cero y menor que el precio de venta.",
+          );
+        }
+        if (!Number.isFinite(targetWholesaleMinQty) || targetWholesaleMinQty! < 2) {
+          throw new OpRejectedError(
+            "INVALID_WHOLESALE_MIN_QTY",
+            "La cantidad mínima para precio por mayor debe ser mayor o igual a 2.",
+          );
+        }
+        updateData.wholesalePrice = new Prisma.Decimal(
+          targetWholesalePrice!.toFixed(2),
+        );
+        updateData.wholesaleMinQty = new Prisma.Decimal(
+          targetWholesaleMinQty!.toFixed(3),
+        );
+      }
+    } else if (
+      offlineChanges.price !== undefined &&
+      targetWholesalePrice !== null &&
+      targetWholesalePrice >= effectivePrice
+    ) {
+      throw new OpRejectedError(
+        "INVALID_WHOLESALE_PRICE",
+        "El precio de venta no puede ser menor o igual al precio por mayor guardado.",
+      );
+    }
+
+    let costChanged = false;
+    let newCostForHistory: number | null = null;
+    if (offlineChanges.cost !== undefined) {
+      if (
+        offlineChanges.cost !== null &&
+        (!Number.isFinite(offlineChanges.cost) || offlineChanges.cost < 0)
+      ) {
+        throw new OpRejectedError(
+          "INVALID_COST",
+          "El costo del producto debe ser cero o mayor.",
+        );
+      }
+      updateData.cost = offlineChanges.cost;
+      if (offlineChanges.cost !== product.cost && offlineChanges.cost !== null) {
+        costChanged = true;
+        newCostForHistory = offlineChanges.cost;
+      }
+    }
+
+    if (
+      offlineChanges.barcode !== undefined &&
+      offlineChanges.barcode !== product.barcode
+    ) {
+      const nextBarcode: string | null = offlineChanges.barcode;
+      if (nextBarcode) {
+        await this.validateAndConsumeDeviceInternalBarcode(
+          tx,
+          businessId,
+          device.deviceId,
+          nextBarcode,
+        );
+        const [existingProd, existingPres] = await Promise.all([
+          tx.product.findFirst({
+            where: { businessId, barcode: nextBarcode, NOT: { id: product.id } },
+            select: { id: true, name: true, barcode: true, price: true },
+          }),
+          tx.productPresentation.findFirst({
+            where: { businessId, barcode: nextBarcode },
+            select: { id: true, name: true, barcode: true, productId: true },
+          }),
+        ]);
+        if (existingProd || existingPres) {
+          const reviewReason =
+            "El código de barras ya pertenece a otro producto; la edición no se aplicó";
+          const conflictData = {
+            productId: product.id,
+            attemptedBarcode: nextBarcode,
+            existingProduct: existingProd || existingPres,
+          };
+          await tx.posOfflineReviewItem.create({
+            data: {
+              businessId,
+              entityType: "PRODUCT",
+              entityId: product.id,
+              operationType: "PRODUCT_UPDATE",
+              clientRequestId: op.clientRequestId.trim(),
+              deviceId: device.deviceId,
+              deviceName: device.name,
+              userId: opUser.id,
+              userName: opUser.name,
+              code: "DUPLICATE_BARCODE",
+              reason: reviewReason,
+              conflictData: conflictData as any,
+            },
+          });
+          return {
+            status: "NEEDS_REVIEW",
+            serverId: product.id,
+            code: "DUPLICATE_BARCODE",
+            message: reviewReason,
+            conflictData,
+            reviewEntityType: "PRODUCT",
+          };
+        }
+      }
+      updateData.barcode = nextBarcode;
+    }
+
+    const updated = await tx.product.update({
+      where: { id: product.id },
+      data: updateData,
+    });
+
+    if (costChanged && newCostForHistory !== null) {
+      await tx.productCostHistory.create({
+        data: {
+          businessId,
+          productId: product.id,
+          oldCost:
+            product.cost != null ? new Prisma.Decimal(product.cost.toString()) : null,
+          newCost: new Prisma.Decimal(newCostForHistory.toFixed(4)),
+          date: occurredAt,
+          reason: "Edición de producto offline",
+        },
+      });
+    }
+
+    await this.auditService.record(
+      {
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "PRODUCT_UPDATED",
+        entityType: "Product",
+        entityId: product.id,
+        before: {
+          name: product.name,
+          price: product.price,
+          wholesalePrice:
+            product.wholesalePrice != null ? Number(product.wholesalePrice) : null,
+          cost: product.cost,
+          barcode: product.barcode,
+        },
+        after: {
+          name: updated.name,
+          price: updated.price,
+          wholesalePrice:
+            updated.wholesalePrice != null ? Number(updated.wholesalePrice) : null,
+          cost: updated.cost,
+          barcode: updated.barcode,
+          syncedFromOfflineBatch: true,
+        },
+        reason: "Producto editado sin internet",
+      },
+      tx as any,
+    );
+
+    return {
+      status: "APPLIED",
+      serverId: updated.id,
+      reviewEntityType: "PRODUCT",
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 9. PURCHASE (335a)
+  // ═════════════════════════════════════════════════════════════════════════════
+  private async handlePurchase(
+    tx: Prisma.TransactionClient,
+    ctx: {
+      businessId: string;
+      business: { tracksBatches: boolean };
+      device: { id: string; deviceId: string; name: string };
+      opUser: ResolvedOpUser;
+      occurredAt: Date;
+      op: OfflineBatchOperationDto;
+      batchLocalIdToServerId: Map<string, string>;
+      rejectedLocalIds: Set<string>;
+    },
+  ): Promise<HandlerOutcome> {
+    const {
+      businessId,
+      business,
+      device,
+      opUser,
+      occurredAt,
+      op,
+      batchLocalIdToServerId,
+      rejectedLocalIds,
+    } = ctx;
+    const payload = op.payload || {};
+
+    this.assertManagerRole(opUser, "registrar compras");
+
+    // Compras a crédito / anticipos / pagos a proveedor quedan fuera del modo offline
+    if (
+      String(payload.paymentCondition || "").toUpperCase() === "CREDITO" ||
+      Number(payload.downPayment || 0) > 0
+    ) {
+      throw new OpRejectedError(
+        "OFFLINE_CREDIT_PURCHASE_NOT_SUPPORTED",
+        "Las compras a crédito o con pagos a proveedor deben registrarse en línea.",
+      );
+    }
+
+    const supplierId = String(payload.supplierId || "").trim();
+    if (!supplierId) {
+      throw new OpRejectedError(
+        "SUPPLIER_REQUIRED",
+        "Debés seleccionar un proveedor existente para registrar la compra.",
+      );
+    }
+
+    const supplier = await tx.supplier.findFirst({
+      where: { id: supplierId, businessId, isActive: true },
+      select: { id: true, name: true },
+    });
+    if (!supplier) {
+      throw new OpRejectedError(
+        "SUPPLIER_NOT_FOUND",
+        "El proveedor seleccionado no existe o está inactivo en este negocio.",
+      );
+    }
+
+    const rawItems = Array.isArray(payload.items) ? payload.items : [];
+    if (rawItems.length === 0) {
+      throw new OpRejectedError(
+        "PURCHASE_ITEMS_REQUIRED",
+        "La compra debe incluir al menos un producto.",
+      );
+    }
+
+    const preparedItems: Array<{
+      productId: string;
+      quantity: number;
+      unitCostDec: Prisma.Decimal;
+      subtotalDec: Prisma.Decimal;
+    }> = [];
+    let calculatedTotalDec = new Prisma.Decimal(0);
+
+    for (const item of rawItems) {
+      const productId = await this.resolveLocalRef(
+        tx,
+        businessId,
+        device.deviceId,
+        item?.productId,
+        item?.productLocalId,
+        batchLocalIdToServerId,
+        rejectedLocalIds,
+        "producto",
+      );
+      if (!productId) {
+        throw new OpRejectedError(
+          "PRODUCT_NOT_FOUND",
+          "Cada artículo de la compra debe indicar productId o productLocalId.",
+        );
+      }
+
+      const qty = Number(item?.quantity ?? item?.qty);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        throw new OpRejectedError(
+          "INVALID_QUANTITY",
+          "La cantidad de cada artículo en la compra debe ser mayor que cero.",
+        );
+      }
+
+      const unitCost = Number(item?.unitCost);
+      if (!Number.isFinite(unitCost) || unitCost < 0) {
+        throw new OpRejectedError(
+          "INVALID_COST",
+          "El costo unitario de cada artículo en la compra debe ser cero o mayor.",
+        );
+      }
+
+      const unitCostDec = new Prisma.Decimal(unitCost.toFixed(4));
+      const subtotalDec = new Prisma.Decimal(qty.toString())
+        .times(unitCostDec)
+        .toDecimalPlaces(2);
+      calculatedTotalDec = calculatedTotalDec.plus(subtotalDec);
+
+      preparedItems.push({
+        productId,
+        quantity: qty,
+        unitCostDec,
+        subtotalDec,
+      });
+    }
+
+    const trimmedInvoice =
+      typeof payload.invoiceNumber === "string" && payload.invoiceNumber.trim()
+        ? payload.invoiceNumber.trim().slice(0, 100)
+        : null;
+
+    const purchase = await tx.purchase.create({
+      data: {
+        businessId,
+        supplierId: supplier.id,
+        invoiceNumber: trimmedInvoice,
+        purchaseDate: occurredAt,
+        notes:
+          typeof payload.notes === "string" ? payload.notes.trim() || null : null,
+        status: PurchaseStatus.RECEIVED,
+        total: calculatedTotalDec,
+        createdById: opUser.id,
+        createdAt: occurredAt,
+      },
+    });
+
+    for (const item of preparedItems) {
+      await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${item.productId} FOR UPDATE`;
+      const product = await tx.product.findFirst({
+        where: { id: item.productId, businessId },
+      });
+
+      if (!product) {
+        throw new OpRejectedError(
+          "PRODUCT_NOT_FOUND",
+          `El producto "${item.productId}" no existe en este negocio.`,
+        );
+      }
+      try {
+        assertNotVariantParent(product as any);
+      } catch {
+        throw new OpRejectedError(
+          "VARIANT_PARENT_NOT_SUPPORTED",
+          `El producto "${product.name}" es un padre de variantes y no puede comprarse directamente.`,
+        );
+      }
+
+      if (this.batchesService.isTracked(business, product)) {
+        throw new OpRejectedError(
+          "BATCH_TRACKED_PRODUCT_OFFLINE_NOT_SUPPORTED",
+          "Los productos con control de lotes y vencimiento deben registrarse por compra en línea.",
+        );
+      }
+
+      const prodUnitCode = (product.unit || "UND").trim().toUpperCase();
+      const unitRow = await tx.posUnit.findUnique({
+        where: { businessId_code: { businessId, code: prodUnitCode } },
+        select: { allowsDecimals: true },
+      });
+      let validQty: number;
+      try {
+        validQty = validateProductQuantity(
+          prodUnitCode,
+          item.quantity,
+          product.name,
+          false,
+          unitRow?.allowsDecimals,
+        );
+      } catch (qErr: any) {
+        throw new OpRejectedError(
+          "INVALID_QUANTITY",
+          qErr?.message || `Cantidad inválida para "${product.name}".`,
+        );
+      }
+
+      await tx.purchaseItem.create({
+        data: {
+          purchaseId: purchase.id,
+          productId: product.id,
+          quantity: validQty,
+          unitCost: item.unitCostDec,
+          subtotal: item.subtotalDec,
+          conversionFactor: new Prisma.Decimal(1),
+          createdAt: occurredAt,
+        },
+      });
+
+      const stockBefore = Number(product.stock);
+      const stockAfter = round3(stockBefore + validQty);
+      const oldCostDec =
+        product.cost != null ? new Prisma.Decimal(product.cost.toString()) : null;
+      const newCostNum = Number(item.unitCostDec);
+
+      // Regla de último costo (335a): actualizar costo SOLO si la fecha de esta compra
+      // es más reciente o igual que el último cambio de costo registrado.
+      const latestCostHistory = await tx.productCostHistory.findFirst({
+        where: { businessId, productId: product.id },
+        orderBy: { date: "desc" },
+        select: { date: true },
+      });
+      const shouldUpdateCost =
+        !latestCostHistory ||
+        occurredAt.getTime() >= latestCostHistory.date.getTime();
+
+      if (product.trackStock) {
+        await tx.product.update({
+          where: { id: product.id },
+          data: {
+            stock: { increment: validQty },
+            ...(shouldUpdateCost ? { cost: newCostNum } : {}),
+          },
+        });
+
+        await tx.stockMovement.create({
+          data: {
+            businessId,
+            productId: product.id,
+            userId: opUser.id,
+            type: StockMovementType.COMPRA,
+            quantity: validQty,
+            stockBefore,
+            stockAfter,
+            cost: item.unitCostDec,
+            concept: `Compra offline factura ${trimmedInvoice || "S/N"}`,
+            reference: purchase.id,
+            createdAt: occurredAt,
+          },
+        });
+      } else if (shouldUpdateCost) {
+        await tx.product.update({
+          where: { id: product.id },
+          data: { cost: newCostNum },
+        });
+      }
+
+      if (shouldUpdateCost) {
+        await tx.productCostHistory.create({
+          data: {
+            businessId,
+            productId: product.id,
+            oldCost: oldCostDec,
+            newCost: item.unitCostDec,
+            purchaseId: purchase.id,
+            date: occurredAt,
+            reason: `Compra offline factura ${trimmedInvoice || "S/N"}`,
+          },
+        });
+      }
+    }
+
+    await this.auditService.record(
+      {
+        businessId,
+        userId: opUser.id,
+        userRole: opUser.role,
+        action: "PURCHASE_CREATED",
+        entityType: "Purchase",
+        entityId: purchase.id,
+        after: {
+          supplierId: supplier.id,
+          invoiceNumber: trimmedInvoice,
+          total: Number(calculatedTotalDec),
+          itemsCount: preparedItems.length,
+          purchaseDate: occurredAt.toISOString(),
+          syncedFromOfflineBatch: true,
+        },
+        reason: "Compra registrada sin internet",
+      },
+      tx as any,
+    );
+
+    return {
+      status: "APPLIED",
+      serverId: purchase.id,
+      reviewEntityType: "PURCHASE",
     };
   }
 

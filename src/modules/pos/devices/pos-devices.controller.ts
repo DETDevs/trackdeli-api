@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Patch, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
@@ -26,6 +26,25 @@ export class PosDevicesController {
   ) {
     const businessId = resolveBusinessId(user, qBid);
     return this.service.getOfflineCredentials(businessId, user, deviceId, deviceSecret);
+  }
+
+  @Post('offline-barcode-block')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  requestOfflineBarcodeBlock(
+    @CurrentUser() user: JwtPayload,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-device-secret') deviceSecret?: string,
+    @Body() body?: { currentNext?: number; clientRequestId?: string; forceNew?: boolean },
+    @Query('businessId') qBid?: string,
+  ) {
+    const businessId = resolveBusinessId(user, qBid);
+    return this.service.requestOfflineBarcodeBlock(
+      businessId,
+      user,
+      deviceId,
+      deviceSecret,
+      body,
+    );
   }
 
   @Get()

@@ -456,6 +456,9 @@ model Business {
   offlineOperations            PosOfflineOperation[]
   offlineReviewItems           PosOfflineReviewItem[]
 
+  // 335a - Bloques de códigos de barras internos por computadora offline
+  deviceBarcodeBlocks          PosDeviceBarcodeBlock[]
+
   // 307a - Tipo de cuenta (CLIENTE | DEMO | INTERNO) y datos de contacto del cliente para NEXOL
   accountType                  String                  @default("CLIENTE") @map("account_type") @db.VarChar(20)
   contactName                  String?                 @map("contact_name") @db.VarChar(150)
@@ -3676,4 +3679,27 @@ model PosOfflineReviewItem {
   @@index([businessId, status, createdAt])
   @@index([businessId, entityType, entityId])
   @@map("pos_offline_review_items")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 335a — OFFLINE FASE 3: BLOQUES DE CÓDIGOS DE BARRAS INTERNOS POR COMPUTADORA
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model PosDeviceBarcodeBlock {
+  id          String    @id @default(uuid())
+  businessId  String    @map("business_id")
+  business    Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  deviceId    String    @map("device_id") @db.VarChar(100)
+  rangeStart  BigInt    @map("range_start")
+  rangeEnd    BigInt    @map("range_end")
+  nextNumber  BigInt    @map("next_number")
+  status      String    @default("ACTIVE") @db.VarChar(20)
+  requestId   String?   @map("request_id") @db.VarChar(100)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([businessId, rangeStart, rangeEnd])
+  @@index([businessId, deviceId, status])
+  @@index([businessId, deviceId, rangeStart, rangeEnd])
+  @@map("pos_device_barcode_blocks")
 }
