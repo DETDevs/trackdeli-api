@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config';
 import { UserRole } from '@prisma/client';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { AuthService } from '../auth.service';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -13,6 +14,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(
     private configService: ConfigService,
     private prisma: PrismaService,
+    private authService: AuthService,
   ) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
@@ -82,54 +84,18 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('Usuario inactivo');
     }
 
-    let activeBusinessId = user.businessId;
+    const targetBusinessId = payload.businessId || user.businessId || null;
+    let activeBusinessId: string | null = targetBusinessId;
+    let effectiveRole: UserRole = user.role;
+    let isOrgOwner = false;
+    let organizationId: string | null = null;
 
-    if (payload.businessId && payload.businessId !== user.businessId) {
-      // 240a: Si el token tiene una sucursal distinta a la principal, validar acceso multi-sucursal
-      if (user.role === UserRole.SUPERADMIN) {
-        activeBusinessId = payload.businessId;
-      } else if (user.role === UserRole.ENCARGADO && user.businessId) {
-        const access = await this.prisma.userBusinessAccess.findUnique({
-          where: {
-            userId_businessId: {
-              userId: user.id,
-              businessId: payload.businessId,
-            },
-          },
-          include: {
-            business: { select: { organizationId: true } },
-            user: {
-              select: {
-                business: { select: { organizationId: true } },
-              },
-            },
-          },
-        });
-
-        const primaryOrgId = access?.user?.business?.organizationId;
-        const targetOrgId = access?.business?.organizationId;
-
-        if (
-          access &&
-          primaryOrgId &&
-          targetOrgId &&
-          primaryOrgId === targetOrgId
-        ) {
-          activeBusinessId = payload.businessId;
-        } else {
-          this.logger.warn(
-            `[validate] Acceso a sucursal revocado o inválido en JWT: sub=${user.id}, target=${payload.businessId}`,
-          );
-          throw new UnauthorizedException({
-            statusCode: 401,
-            error: 'Unauthorized',
-            code: 'BRANCH_ACCESS_REVOKED',
-            message: 'El acceso a la sucursal ha sido revocado. Por favor iniciá sesión nuevamente.',
-          });
-        }
-      } else {
+    if (targetBusinessId) {
+      // 341a: Resolución unificada de acceso multi-sucursal, dueño de grupo y rol efectivo
+      const resolved = await this.authService.resolveBranchAccess(user, targetBusinessId);
+      if (!resolved.allowed) {
         this.logger.warn(
-          `[validate] Token con sucursal no permitida para el rol ${user.role}: sub=${user.id}, target=${payload.businessId}`,
+          `[validate] Acceso a sucursal revocado o inválido en JWT: sub=${user.id}, target=${targetBusinessId}`,
         );
         throw new UnauthorizedException({
           statusCode: 401,
@@ -138,13 +104,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           message: 'El acceso a la sucursal ha sido revocado. Por favor iniciá sesión nuevamente.',
         });
       }
+      activeBusinessId = targetBusinessId;
+      effectiveRole = resolved.effectiveRole;
+      isOrgOwner = resolved.isOrgOwner;
+      organizationId = resolved.organizationId;
     }
 
     return {
       sub: user.id,
       email: user.email,
-      role: user.role,
+      role: effectiveRole,
       businessId: activeBusinessId || undefined,
+      isOrgOwner,
+      organizationId,
       phone: user.phone,
       vehicleType: user.vehicleType,
       vehiclePlate: user.vehiclePlate,

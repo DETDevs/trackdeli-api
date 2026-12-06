@@ -1,4 +1,5 @@
-import { IsNotEmpty, IsString } from 'class-validator';
+import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { UserRole } from '@prisma/client';
 
 export class GrantBranchAccessDto {
   @IsString()
@@ -8,5 +9,9 @@ export class GrantBranchAccessDto {
   @IsString()
   @IsNotEmpty()
   businessId: string;
+
+  @IsOptional()
+  @IsEnum(UserRole)
+  role?: UserRole;
 }
 

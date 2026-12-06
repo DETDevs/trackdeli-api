@@ -19,6 +19,7 @@ import { DeleteBusinessDto } from './dto/delete-business.dto';
 import { CreateOrganizationDto } from './dto/create-organization.dto';
 import { UpdateBusinessOrganizationDto } from './dto/update-business-organization.dto';
 import { GrantBranchAccessDto } from './dto/grant-branch-access.dto';
+import { AddOrganizationOwnerDto } from './dto/add-organization-owner.dto';
 import { BusinessType, CommercialSaleModality, MembershipStatus, MembershipType, OrderStatus, Prisma, UserRole, BusinessProductType, BusinessProductStatus, BusinessProductAction, PosVertical, PaymentMethod, PosDeviceStatus } from '@prisma/client';
 import { CommercialService, normalizeSaleModality } from './commercial/commercial.service';
 import { AuditService } from '../pos/audit/audit.service';
@@ -6924,36 +6925,55 @@ export class SuperAdminService {
     }
 
     const businessIds = org.businesses.map((b) => b.id);
-    const accesses = await this.prisma.userBusinessAccess.findMany({
-      where: {
-        businessId: { in: businessIds },
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-            businessId: true,
+    const [accesses, owners] = await Promise.all([
+      this.prisma.userBusinessAccess.findMany({
+        where: {
+          businessId: { in: businessIds },
+        },
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+              businessId: true,
+            },
+          },
+          business: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+            },
           },
         },
-        business: {
-          select: {
-            id: true,
-            name: true,
-            slug: true,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.organizationOwner.findMany({
+        where: { organizationId: id },
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+              businessId: true,
+              isActive: true,
+            },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+        orderBy: { createdAt: 'asc' },
+      }),
+    ]);
 
     const firstIndustry = org.businesses.find((b) => b.industry)?.industry || null;
 
     return {
       ...org,
       industry: firstIndustry ? { id: firstIndustry.id, name: firstIndustry.name } : null,
+      owners,
       accesses,
     };
   }
@@ -7029,6 +7049,12 @@ export class SuperAdminService {
     if (beforeOrgId && beforeOrgId !== afterOrgId) {
       await this.prisma.userBusinessAccess.deleteMany({
         where: { businessId },
+      });
+      await this.prisma.organizationOwner.deleteMany({
+        where: {
+          organizationId: beforeOrgId,
+          user: { businessId },
+        },
       });
     }
 
@@ -7117,10 +7143,15 @@ export class SuperAdminService {
       throw new ConflictException('El usuario ya tiene acceso a esta sucursal.');
     }
 
+    if (dto.role === UserRole.SUPERADMIN) {
+      throw new BadRequestException('No se puede asignar el rol SUPERADMIN en un acceso de sucursal.');
+    }
+
     const access = await this.prisma.userBusinessAccess.create({
       data: {
         userId: dto.userId,
         businessId: dto.businessId,
+        role: dto.role ?? null,
         createdById: actorUser?.sub || null,
       },
       include: {
@@ -7139,6 +7170,7 @@ export class SuperAdminService {
       after: {
         userId: dto.userId,
         businessId: dto.businessId,
+        role: access.role,
         organizationId,
       },
     });
@@ -7194,5 +7226,149 @@ export class SuperAdminService {
     );
 
     return { success: true, message: 'Acceso retirado exitosamente' };
+  }
+
+  // 341a — Dueños del grupo (OrganizationOwner)
+
+  async addOrganizationOwner(
+    organizationId: string,
+    dto: AddOrganizationOwnerDto,
+    actorUser?: JwtPayload,
+  ) {
+    const org = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      include: {
+        businesses: { select: { id: true }, take: 1 },
+      },
+    });
+    if (!org) {
+      throw new NotFoundException('Grupo no encontrado.');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: dto.userId },
+      include: {
+        business: { select: { id: true, organizationId: true } },
+      },
+    });
+
+    if (!user || !user.isActive) {
+      throw new NotFoundException('Usuario no encontrado o inactivo.');
+    }
+
+    if (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN) {
+      throw new BadRequestException(
+        'Solo un usuario con rol ENCARGADO o SUPERADMIN puede ser asignado como dueño del grupo.',
+      );
+    }
+
+    if (!user.businessId || user.business?.organizationId !== organizationId) {
+      throw new BadRequestException(
+        'El usuario debe pertenecer a una sucursal de este grupo para ser asignado como dueño.',
+      );
+    }
+
+    const existing = await this.prisma.organizationOwner.findUnique({
+      where: {
+        organizationId_userId: {
+          organizationId,
+          userId: dto.userId,
+        },
+      },
+    });
+
+    if (existing) {
+      throw new ConflictException('Este usuario ya es dueño del grupo.');
+    }
+
+    const owner = await this.prisma.organizationOwner.create({
+      data: {
+        organizationId,
+        userId: dto.userId,
+        createdById: actorUser?.sub || null,
+      },
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            businessId: true,
+            isActive: true,
+          },
+        },
+      },
+    });
+
+    await this.auditService.record({
+      businessId: user.businessId || org.businesses[0]?.id || organizationId,
+      userId: actorUser?.sub || 'system-superadmin',
+      userRole: actorUser?.role || 'SUPERADMIN',
+      action: 'ORGANIZATION_OWNER_ASSIGNED',
+      entityType: 'OrganizationOwner',
+      entityId: owner.id,
+      after: {
+        organizationId,
+        userId: dto.userId,
+        userRole: user.role,
+      },
+    });
+
+    this.logger.log(
+      `[addOrganizationOwner] Dueño asignado: user=${dto.userId} en org=${organizationId} por ${actorUser?.email || 'superadmin'}`,
+    );
+
+    return owner;
+  }
+
+  async removeOrganizationOwner(
+    organizationId: string,
+    userId: string,
+    actorUser?: JwtPayload,
+  ) {
+    const owner = await this.prisma.organizationOwner.findUnique({
+      where: {
+        organizationId_userId: {
+          organizationId,
+          userId,
+        },
+      },
+      include: {
+        user: { select: { id: true, email: true, businessId: true } },
+        organization: {
+          include: {
+            businesses: { select: { id: true }, take: 1 },
+          },
+        },
+      },
+    });
+
+    if (!owner) {
+      throw new NotFoundException('Dueño no encontrado en este grupo.');
+    }
+
+    await this.prisma.organizationOwner.delete({
+      where: { id: owner.id },
+    });
+
+    await this.auditService.record({
+      businessId: owner.user.businessId || owner.organization.businesses[0]?.id || organizationId,
+      userId: actorUser?.sub || 'system-superadmin',
+      userRole: actorUser?.role || 'SUPERADMIN',
+      action: 'ORGANIZATION_OWNER_REMOVED',
+      entityType: 'OrganizationOwner',
+      entityId: owner.id,
+      before: {
+        organizationId,
+        userId,
+      },
+    });
+
+    this.logger.log(
+      `[removeOrganizationOwner] Dueño retirado: user=${userId} de org=${organizationId} por ${actorUser?.email || 'superadmin'}`,
+    );
+
+    return { success: true, message: 'Dueño retirado del grupo exitosamente.' };
   }
 }

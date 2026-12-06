@@ -102,6 +102,6 @@ export class AuthController {
     @CurrentUser() user: JwtPayload,
     @Req() req: any,
   ): Promise<TokenResponseDto> {
-    return this.authService.switchBranch(user.sub, dto.businessId, req);
+    return this.authService.switchBranch(user.sub, dto.businessId, req, user.businessId);
   }
 }

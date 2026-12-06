@@ -21,6 +21,24 @@ import { computeBusinessMembershipBilling, computeBusinessCoverage, resolveBusin
 const DEVICE_PIN_MAX_ATTEMPTS = 5;
 const DEVICE_PIN_LOCK_MS = 5 * 60 * 1000; // 5 minutos
 
+export interface ResolvedBranchAccess {
+  allowed: boolean;
+  effectiveRole: UserRole;
+  isOrgOwner: boolean;
+  organizationId: string | null;
+}
+
+export interface UserBranchInfo {
+  id: string;
+  name: string;
+  slug: string | null;
+  role: UserRole;
+  isOwner: boolean;
+  isPrimary: boolean;
+  organizationId: string | null;
+  organizationName: string | null;
+}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -123,77 +141,256 @@ export class AuthService {
     return user;
   }
 
-  async canAccessBusiness(
+  /**
+   * 341a: Resolución unificada de acceso multi-sucursal, dueño de grupo y rol efectivo.
+   * Usada por JwtStrategy.validate, switchBranch, refresh, login y devicePinLogin.
+   */
+  async resolveBranchAccess(
     user: { id: string; role: UserRole; businessId?: string | null; isActive?: boolean },
     targetBusinessId: string,
-  ): Promise<boolean> {
-    if (!targetBusinessId) return false;
-    if (user.isActive === false) return false;
-    if (user.role === UserRole.SUPERADMIN) return true;
-    if (user.businessId === targetBusinessId) return true;
+  ): Promise<ResolvedBranchAccess> {
+    const denied: ResolvedBranchAccess = {
+      allowed: false,
+      effectiveRole: user.role,
+      isOrgOwner: false,
+      organizationId: null,
+    };
 
-    // Solo ENCARGADO puede acceder a múltiples sucursales
-    if (user.role !== UserRole.ENCARGADO || !user.businessId) return false;
+    if (!targetBusinessId || user.isActive === false) {
+      return denied;
+    }
 
-    // Verificar si existe registro de acceso
-    const access = await this.prisma.userBusinessAccess.findUnique({
-      where: {
-        userId_businessId: {
-          userId: user.id,
-          businessId: targetBusinessId,
-        },
-      },
+    const targetBiz = await this.prisma.business.findUnique({
+      where: { id: targetBusinessId },
+      select: { id: true, organizationId: true, isActive: true },
     });
-    if (!access) return false;
 
-    // Verificar que ambas sucursales pertenezcan a la misma organización no nula
-    const [primaryBiz, targetBiz] = await Promise.all([
+    if (!targetBiz || !targetBiz.isActive) {
+      return denied;
+    }
+
+    if (user.role === UserRole.SUPERADMIN) {
+      let isOwner = false;
+      if (targetBiz.organizationId) {
+        const ownerRow = await this.prisma.organizationOwner.findUnique({
+          where: {
+            organizationId_userId: {
+              organizationId: targetBiz.organizationId,
+              userId: user.id,
+            },
+          },
+          select: { id: true },
+        });
+        isOwner = Boolean(ownerRow);
+      }
+      return {
+        allowed: true,
+        effectiveRole: UserRole.SUPERADMIN,
+        isOrgOwner: isOwner,
+        organizationId: targetBiz.organizationId ?? null,
+      };
+    }
+
+    // 1. Dueño del grupo de esa sucursal -> acceso a todas las sucursales activas del grupo como ENCARGADO
+    if (targetBiz.organizationId) {
+      const ownerRow = await this.prisma.organizationOwner.findUnique({
+        where: {
+          organizationId_userId: {
+            organizationId: targetBiz.organizationId,
+            userId: user.id,
+          },
+        },
+        select: { id: true },
+      });
+
+      if (ownerRow) {
+        return {
+          allowed: true,
+          effectiveRole: UserRole.ENCARGADO,
+          isOrgOwner: true,
+          organizationId: targetBiz.organizationId,
+        };
+      }
+    }
+
+    // 2. Sucursal principal del usuario -> rol de user.role
+    if (user.businessId === targetBusinessId) {
+      return {
+        allowed: true,
+        effectiveRole: user.role,
+        isOrgOwner: false,
+        organizationId: targetBiz.organizationId ?? null,
+      };
+    }
+
+    // 3. Acceso explícito en user_business_access (solo ENCARGADO dentro del mismo grupo)
+    if (user.role !== UserRole.ENCARGADO || !user.businessId || !targetBiz.organizationId) {
+      return denied;
+    }
+
+    const [primaryBiz, access] = await Promise.all([
       this.prisma.business.findUnique({
         where: { id: user.businessId },
         select: { organizationId: true, isActive: true },
       }),
-      this.prisma.business.findUnique({
-        where: { id: targetBusinessId },
-        select: { organizationId: true, isActive: true },
+      this.prisma.userBusinessAccess.findUnique({
+        where: {
+          userId_businessId: {
+            userId: user.id,
+            businessId: targetBusinessId,
+          },
+        },
+        select: { id: true, role: true },
       }),
     ]);
 
-    if (!primaryBiz || !targetBiz) return false;
-    if (!primaryBiz.organizationId || !targetBiz.organizationId) return false;
-    if (primaryBiz.organizationId !== targetBiz.organizationId) return false;
+    if (!access || !primaryBiz?.organizationId || primaryBiz.organizationId !== targetBiz.organizationId) {
+      return denied;
+    }
 
-    return true;
+    return {
+      allowed: true,
+      effectiveRole: access.role ?? user.role,
+      isOrgOwner: false,
+      organizationId: targetBiz.organizationId,
+    };
   }
 
-  async getUserBranches(user: { id: string; role: UserRole; businessId?: string | null }): Promise<Array<{ id: string; name: string; slug: string | null; isPrimary: boolean }>> {
+  async canAccessBusiness(
+    user: { id: string; role: UserRole; businessId?: string | null; isActive?: boolean },
+    targetBusinessId: string,
+  ): Promise<boolean> {
+    const resolved = await this.resolveBranchAccess(user, targetBusinessId);
+    return resolved.allowed;
+  }
+
+  async getUserBranches(user: { id: string; role: UserRole; businessId?: string | null }): Promise<UserBranchInfo[]> {
+    // Si es un usuario sin sucursal principal (ej. SUPERADMIN) pero asignado como dueño de organizaciones
     if (!user.businessId) {
-      return [];
+      const owned = await this.prisma.organizationOwner.findMany({
+        where: { userId: user.id },
+        include: {
+          organization: {
+            select: {
+              id: true,
+              name: true,
+              businesses: {
+                where: { isActive: true },
+                select: { id: true, name: true, slug: true },
+                orderBy: { name: 'asc' },
+              },
+            },
+          },
+        },
+      });
+      const result: UserBranchInfo[] = [];
+      for (const item of owned) {
+        for (const biz of item.organization.businesses) {
+          result.push({
+            id: biz.id,
+            name: biz.name,
+            slug: biz.slug,
+            role: user.role === UserRole.SUPERADMIN ? UserRole.SUPERADMIN : UserRole.ENCARGADO,
+            isOwner: true,
+            isPrimary: false,
+            organizationId: item.organization.id,
+            organizationName: item.organization.name,
+          });
+        }
+      }
+      return result;
     }
 
     const primaryBiz = await this.prisma.business.findUnique({
       where: { id: user.businessId },
-      select: { id: true, name: true, slug: true, organizationId: true },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        isActive: true,
+        organizationId: true,
+        organization: { select: { id: true, name: true } },
+      },
     });
 
-    if (!primaryBiz) {
+    if (!primaryBiz || !primaryBiz.isActive) {
       return [];
     }
 
-    const branches: Array<{ id: string; name: string; slug: string | null; isPrimary: boolean }> = [
+    const orgId = primaryBiz.organizationId ?? null;
+    const orgName = primaryBiz.organization?.name ?? null;
+
+    // Sin grupo -> solo su negocio, igual que hoy
+    if (!orgId) {
+      return [
+        {
+          id: primaryBiz.id,
+          name: primaryBiz.name,
+          slug: primaryBiz.slug,
+          role: user.role,
+          isOwner: false,
+          isPrimary: true,
+          organizationId: null,
+          organizationName: null,
+        },
+      ];
+    }
+
+    // Verificar si es dueño del grupo
+    const ownerRow = await this.prisma.organizationOwner.findUnique({
+      where: {
+        organizationId_userId: {
+          organizationId: orgId,
+          userId: user.id,
+        },
+      },
+      select: { id: true },
+    });
+
+    if (ownerRow) {
+      const orgBusinesses = await this.prisma.business.findMany({
+        where: { organizationId: orgId, isActive: true },
+        select: { id: true, name: true, slug: true },
+        orderBy: { name: 'asc' },
+      });
+
+      const ownerRole = user.role === UserRole.SUPERADMIN ? UserRole.SUPERADMIN : UserRole.ENCARGADO;
+      const branches: UserBranchInfo[] = orgBusinesses.map((biz) => ({
+        id: biz.id,
+        name: biz.name,
+        slug: biz.slug,
+        role: ownerRole,
+        isOwner: true,
+        isPrimary: biz.id === primaryBiz.id,
+        organizationId: orgId,
+        organizationName: orgName,
+      }));
+
+      // Sucursal principal primero
+      branches.sort((a, b) => (a.isPrimary === b.isPrimary ? a.name.localeCompare(b.name) : a.isPrimary ? -1 : 1));
+      return branches;
+    }
+
+    const branches: UserBranchInfo[] = [
       {
         id: primaryBiz.id,
         name: primaryBiz.name,
         slug: primaryBiz.slug,
+        role: user.role,
+        isOwner: false,
         isPrimary: true,
+        organizationId: orgId,
+        organizationName: orgName,
       },
     ];
 
-    if (user.role === UserRole.ENCARGADO && primaryBiz.organizationId) {
+    if (user.role === UserRole.ENCARGADO) {
       const accesses = await this.prisma.userBusinessAccess.findMany({
         where: {
           userId: user.id,
           business: {
-            organizationId: primaryBiz.organizationId,
+            organizationId: orgId,
+            isActive: true,
           },
         },
         include: {
@@ -209,7 +406,11 @@ export class AuthService {
             id: acc.business.id,
             name: acc.business.name,
             slug: acc.business.slug,
+            role: acc.role ?? user.role,
+            isOwner: false,
             isPrimary: false,
+            organizationId: orgId,
+            organizationName: orgName,
           });
         }
       }
@@ -218,7 +419,7 @@ export class AuthService {
     return branches;
   }
 
-  async getUserBranchesByUserId(userId: string): Promise<Array<{ id: string; name: string; slug: string | null; isPrimary: boolean }>> {
+  async getUserBranchesByUserId(userId: string): Promise<UserBranchInfo[]> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, role: true, businessId: true },
@@ -405,14 +606,20 @@ export class AuthService {
     // 132a — Control de dispositivos POS
     await this.posDevicesService.validateAndRegisterOnLogin({ ...user, businessId: activeBusinessId }, req);
 
-    this.logger.log(`[login] OK email=${dto.email}, rol=${user.role}, businessId=${activeBusinessId}`);
+    const loginAccess = activeBusinessId
+      ? await this.resolveBranchAccess(user, activeBusinessId)
+      : { allowed: true, effectiveRole: user.role, isOrgOwner: false, organizationId: null };
+
+    this.logger.log(`[login] OK email=${dto.email}, rol=${loginAccess.effectiveRole}, businessId=${activeBusinessId}`);
 
     const payload: JwtPayload = {
       sub: user.id,
       email: user.email,
       name: user.name,
-      role: user.role,
+      role: loginAccess.effectiveRole,
       businessId: activeBusinessId || undefined,
+      isOrgOwner: loginAccess.isOrgOwner,
+      organizationId: loginAccess.organizationId,
       phone: user.phone,
       vehicleType: user.vehicleType,
       vehiclePlate: user.vehiclePlate,
@@ -431,7 +638,7 @@ export class AuthService {
     if (activeBusinessId) {
       const bRes = await this.buildBusinessData(activeBusinessId);
       if (bRes) {
-        if (user.role === UserRole.PREVENTISTA) {
+        if (loginAccess.effectiveRole === UserRole.PREVENTISTA) {
           const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
           businessData = safeBizData;
         } else {
@@ -451,8 +658,10 @@ export class AuthService {
         id: user.id,
         name: user.name,
         email: user.email,
-        role: user.role,
+        role: loginAccess.effectiveRole,
         businessId: activeBusinessId || user.businessId,
+        isOrgOwner: loginAccess.isOrgOwner,
+        organizationId: loginAccess.organizationId,
         phone: user.phone,
         vehicleType: user.vehicleType,
         vehiclePlate: user.vehiclePlate,
@@ -738,16 +947,20 @@ export class AuthService {
       ipAddress,
     });
 
+    const pinAccess = await this.resolveBranchAccess(user, activeBusinessId);
+
     this.logger.log(
-      `[devicePinLogin] OK userId=${user.id} role=${user.role} businessId=${activeBusinessId} deviceId=${matchedDevice.deviceId}`,
+      `[devicePinLogin] OK userId=${user.id} role=${pinAccess.effectiveRole} businessId=${activeBusinessId} deviceId=${matchedDevice.deviceId}`,
     );
 
     const payload: JwtPayload = {
       sub: user.id,
       email: user.email,
       name: user.name,
-      role: user.role,
+      role: pinAccess.effectiveRole,
       businessId: activeBusinessId,
+      isOrgOwner: pinAccess.isOrgOwner,
+      organizationId: pinAccess.organizationId,
       phone: user.phone,
       vehicleType: user.vehicleType,
       vehiclePlate: user.vehiclePlate,
@@ -779,8 +992,10 @@ export class AuthService {
         id: user.id,
         name: user.name,
         email: user.email,
-        role: user.role,
+        role: pinAccess.effectiveRole,
         businessId: activeBusinessId,
+        isOrgOwner: pinAccess.isOrgOwner,
+        organizationId: pinAccess.organizationId,
         phone: user.phone,
         vehicleType: user.vehicleType,
         vehiclePlate: user.vehiclePlate,
@@ -798,7 +1013,12 @@ export class AuthService {
     };
   }
 
-  async switchBranch(userId: string, targetBusinessId: string, req?: any): Promise<TokenResponseDto> {
+  async switchBranch(
+    userId: string,
+    targetBusinessId: string,
+    req?: any,
+    fromBusinessId?: string | null,
+  ): Promise<TokenResponseDto> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
     });
@@ -807,8 +1027,8 @@ export class AuthService {
       throw new UnauthorizedException('Usuario no válido o inactivo');
     }
 
-    const allowed = await this.canAccessBusiness(user, targetBusinessId);
-    if (!allowed) {
+    const access = await this.resolveBranchAccess(user, targetBusinessId);
+    if (!access.allowed) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
@@ -864,19 +1084,51 @@ export class AuthService {
       }
     }
 
-    await this.posDevicesService.validateAndRegisterOnLogin(
-      { ...user, businessId: targetBusinessId },
+    // 341a: NO registrar ni consumir cupo de equipos en la sucursal destino; solo validar que el equipo no esté revocado
+    await this.posDevicesService.validateNotRevokedOnSwitch(
+      {
+        id: user.id,
+        role: access.effectiveRole,
+        primaryBusinessId: user.businessId,
+        targetBusinessId,
+      },
       req,
     );
 
-    this.logger.log(`[switchBranch] OK userId=${user.id}, targetBusinessId=${targetBusinessId}`);
+    const ipAddress = req?.ip || req?.connection?.remoteAddress || undefined;
+    const originBusinessId = fromBusinessId || user.businessId || null;
+
+    await this.auditService.record({
+      businessId: targetBusinessId,
+      userId: user.id,
+      userRole: access.effectiveRole,
+      action: 'BRANCH_SWITCHED',
+      entityType: 'Business',
+      entityId: targetBusinessId,
+      before: {
+        businessId: originBusinessId,
+      },
+      after: {
+        businessId: targetBusinessId,
+        effectiveRole: access.effectiveRole,
+        isOrgOwner: access.isOrgOwner,
+        organizationId: access.organizationId,
+      },
+      ipAddress,
+    });
+
+    this.logger.log(
+      `[switchBranch] OK userId=${user.id}, from=${originBusinessId}, targetBusinessId=${targetBusinessId}, role=${access.effectiveRole}, isOrgOwner=${access.isOrgOwner}`,
+    );
 
     const payload: JwtPayload = {
       sub: user.id,
       email: user.email,
       name: user.name,
-      role: user.role,
+      role: access.effectiveRole,
       businessId: targetBusinessId,
+      isOrgOwner: access.isOrgOwner,
+      organizationId: access.organizationId,
       phone: user.phone,
       vehicleType: user.vehicleType,
       vehiclePlate: user.vehiclePlate,
@@ -908,8 +1160,10 @@ export class AuthService {
         id: user.id,
         name: user.name,
         email: user.email,
-        role: user.role,
+        role: access.effectiveRole,
         businessId: targetBusinessId,
+        isOrgOwner: access.isOrgOwner,
+        organizationId: access.organizationId,
         phone: user.phone,
         vehicleType: user.vehicleType,
         vehiclePlate: user.vehiclePlate,
@@ -1137,10 +1391,16 @@ export class AuthService {
       }
 
       const activeBusinessId = decoded.businessId || user.businessId;
+      let refreshAccess: ResolvedBranchAccess = {
+        allowed: true,
+        effectiveRole: user.role,
+        isOrgOwner: false,
+        organizationId: null,
+      };
 
       if (activeBusinessId) {
-        const hasAccess = await this.canAccessBusiness(user, activeBusinessId);
-        if (!hasAccess) {
+        refreshAccess = await this.resolveBranchAccess(user, activeBusinessId);
+        if (!refreshAccess.allowed) {
           throw new UnauthorizedException({
             statusCode: 401,
             error: 'Unauthorized',
@@ -1220,8 +1480,10 @@ export class AuthService {
         sub: user.id,
         email: user.email,
         name: user.name,
-        role: user.role,
+        role: refreshAccess.effectiveRole,
         businessId: activeBusinessId || undefined,
+        isOrgOwner: refreshAccess.isOrgOwner,
+        organizationId: refreshAccess.organizationId,
         phone: user.phone,
         vehicleType: user.vehicleType,
         vehiclePlate: user.vehiclePlate,
@@ -1234,7 +1496,7 @@ export class AuthService {
 
       const tokens = this.generateTokens(payload, maxExpiresAt);
 
-      this.logger.log(`[refresh] OK — userId=${user.id}, businessId=${activeBusinessId}, nuevos tokens generados`);
+      this.logger.log(`[refresh] OK — userId=${user.id}, businessId=${activeBusinessId}, role=${refreshAccess.effectiveRole}, nuevos tokens generados`);
 
       let businessData: any = null;
       let salonProfile = 'RESTAURANTE';
@@ -1242,7 +1504,7 @@ export class AuthService {
       if (activeBusinessId) {
         const bRes = await this.buildBusinessData(activeBusinessId);
         if (bRes) {
-          if (user.role === UserRole.PREVENTISTA) {
+          if (refreshAccess.effectiveRole === UserRole.PREVENTISTA) {
             const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
             businessData = safeBizData;
           } else {
@@ -1262,8 +1524,10 @@ export class AuthService {
           id: user.id,
           name: user.name,
           email: user.email,
-          role: user.role,
+          role: refreshAccess.effectiveRole,
           businessId: activeBusinessId || user.businessId,
+          isOrgOwner: refreshAccess.isOrgOwner,
+          organizationId: refreshAccess.organizationId,
           phone: user.phone,
           vehicleType: user.vehicleType,
           vehiclePlate: user.vehiclePlate,
@@ -1323,10 +1587,23 @@ export class AuthService {
     }
 
     let targetBid = user.businessId;
+    let profileAccess: ResolvedBranchAccess = {
+      allowed: true,
+      effectiveRole: user.role,
+      isOrgOwner: false,
+      organizationId: null,
+    };
+
     if (activeBusinessId) {
-      const allowed = await this.canAccessBusiness(user, activeBusinessId);
-      if (allowed) {
+      const resolved = await this.resolveBranchAccess(user, activeBusinessId);
+      if (resolved.allowed) {
         targetBid = activeBusinessId;
+        profileAccess = resolved;
+      }
+    } else if (targetBid) {
+      const resolved = await this.resolveBranchAccess(user, targetBid);
+      if (resolved.allowed) {
+        profileAccess = resolved;
       }
     }
 
@@ -1337,7 +1614,7 @@ export class AuthService {
     if (targetBid) {
       const bRes = await this.buildBusinessData(targetBid);
       if (bRes) {
-        if (user.role === UserRole.PREVENTISTA) {
+        if (profileAccess.effectiveRole === UserRole.PREVENTISTA) {
           const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
           businessData = safeBizData;
         } else {
@@ -1352,7 +1629,10 @@ export class AuthService {
 
     return {
       ...user,
+      role: profileAccess.effectiveRole,
       businessId: targetBid || user.businessId,
+      isOrgOwner: profileAccess.isOrgOwner,
+      organizationId: profileAccess.organizationId,
       salonProfile,
       salonLabels,
       business: businessData,

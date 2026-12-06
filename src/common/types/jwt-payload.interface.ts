@@ -6,6 +6,8 @@ export interface JwtPayload {
   name?: string | null;
   role: UserRole;
   businessId: string | null;
+  isOrgOwner?: boolean;
+  organizationId?: string | null;
   waiterName?: string | null;
   phone?: string | null;
   vehicleType?: string | null;

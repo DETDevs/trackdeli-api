@@ -2319,6 +2319,7 @@ WHERE a."customerId" = c."id"
       await this.ensureCashCloseAuthSchema();
       await this.ensureDeviceCashRegisterSchema();
       await this.ensureMultiBranchSchema();
+      await this.ensureMultiBranchPhase1Schema();
       await this.ensureCommercialAgreementsSchema();
       await this.ensureCommercial302aSchema();
       await this.ensureBarcodeSequenceSchema();
@@ -4236,6 +4237,51 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 240a - Advertencia sincronizando esquema multi-sucursal: ${err.message}`);
+    }
+  }
+
+  /**
+   * 341a - Sucursales Fase 1 (dueño del grupo y rol por sucursal):
+   * - user_business_access: columna role ("UserRole" nullable; nulo = hereda user.role)
+   * - organization_owners: id, organization_id, user_id, created_by_id, created_at, unique(organization_id, user_id)
+   * DDL idempotente con advisory lock 340001.
+   */
+  private async ensureMultiBranchPhase1Schema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340001)`);
+      try {
+        // 1. Columna role opcional en user_business_access
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "user_business_access" ADD COLUMN IF NOT EXISTS "role" "UserRole";
+        `);
+
+        // 2. Tabla organization_owners
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "organization_owners" (
+            "id" TEXT NOT NULL,
+            "organization_id" TEXT NOT NULL,
+            "user_id" TEXT NOT NULL,
+            "created_by_id" TEXT,
+            "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "organization_owners_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "organization_owners_organization_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "organizations"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "organization_owners_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "organization_owners_organization_id_user_id_key" UNIQUE ("organization_id", "user_id")
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "organization_owners_organization_id_idx" ON "organization_owners"("organization_id");
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "organization_owners_user_id_idx" ON "organization_owners"("user_id");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 341a - Advertencia sincronizando esquema sucursales fase 1: ${err.message}`);
     }
   }
 

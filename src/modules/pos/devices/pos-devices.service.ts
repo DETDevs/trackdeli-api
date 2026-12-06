@@ -350,6 +350,71 @@ export class PosDevicesService {
   }
 
   /**
+   * 341a: Al cambiar de sucursal, NO registra ni consume cupo de equipos en el destino.
+   * Únicamente verifica que el equipo enviado en X-Device-Id no esté revocado.
+   */
+  async validateNotRevokedOnSwitch(
+    user: { id: string; role: UserRole; primaryBusinessId?: string | null; targetBusinessId: string },
+    req?: any,
+  ): Promise<void> {
+    if (
+      user.role === UserRole.SUPERADMIN ||
+      user.role === UserRole.REPARTIDOR ||
+      user.role === UserRole.PREVENTISTA
+    ) {
+      return;
+    }
+
+    const headers = req?.headers || {};
+    const deviceIdRaw = headers['x-device-id'] || headers['X-Device-Id'];
+    const deviceId = deviceIdRaw ? String(deviceIdRaw).trim() : null;
+    if (!deviceId) {
+      return;
+    }
+
+    const ipAddress = req?.ip || req?.connection?.remoteAddress || undefined;
+    const businessIdsToCheck = Array.from(
+      new Set([user.primaryBusinessId, user.targetBusinessId].filter((id): id is string => Boolean(id))),
+    );
+    if (businessIdsToCheck.length === 0) {
+      return;
+    }
+
+    const revokedDevice = await this.prisma.posDevice.findFirst({
+      where: {
+        deviceId,
+        businessId: { in: businessIdsToCheck },
+        status: PosDeviceStatus.REVOKED,
+      },
+      select: { id: true, businessId: true, deviceId: true },
+    });
+
+    if (revokedDevice) {
+      this.logger.warn(
+        `[validateNotRevokedOnSwitch] Cambio de sucursal bloqueado por dispositivo revocado: deviceId=${deviceId}, businessId=${revokedDevice.businessId}`,
+      );
+
+      await this.auditService.record({
+        businessId: revokedDevice.businessId,
+        userId: user.id,
+        userRole: user.role,
+        action: 'DEVICE_BLOCKED_REVOKED',
+        entityType: 'PosDevice',
+        entityId: revokedDevice.id,
+        reason: `Intento de cambio de sucursal con dispositivo revocado (deviceId: ${deviceId})`,
+        ipAddress,
+      });
+
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_REVOKED',
+        message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
+      });
+    }
+  }
+
+  /**
    * 332a: Garantiza que la computadora de escritorio tenga serie propia de comprobantes (C1, C2, ...)
    * por orden de registro dentro del negocio.
    */
