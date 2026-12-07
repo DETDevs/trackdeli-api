@@ -1469,26 +1469,56 @@ export class OfflineService {
       (f) => f.dataType === ProductFieldDataType.LIST,
     );
 
-    let batchMap = new Map<string, { activeBatchCount: number; nextExpiryDate: string | null }>();
+    let batchMap = new Map<
+      string,
+      { activeBatchCount: number; nextExpiryDate: string | null; validBatchesStock: number }
+    >();
+    let latestBatchUpdate: Date | null = null;
     if (business?.tracksBatches) {
+      const todayManaguaYmd = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Managua',
+      }).format(new Date());
+
       const batchAggs: any[] = await this.prisma.$queryRaw`
         SELECT
           b."productId",
           COUNT(*)::int AS "activeBatchCount",
-          MIN(b."expiryDate") AS "nextExpiryDate"
+          MIN(b."expiryDate") AS "nextExpiryDate",
+          COALESCE(
+            SUM(
+              CASE
+                WHEN b."expiryDate" IS NULL OR b."expiryDate" >= ${todayManaguaYmd}::date
+                THEN b."quantity"
+                ELSE 0
+              END
+            ),
+            0
+          )::numeric AS "validBatchesStock",
+          MAX(b."updatedAt") AS "latestUpdatedAt"
         FROM pos_product_batches b
-        WHERE b."businessId" = ${businessId} AND b.quantity > 0
+        WHERE b."businessId" = ${businessId} AND b."quantity" > 0
         GROUP BY b."productId";
       `;
       for (const row of batchAggs) {
+        const validStock = Math.round(Number(row.validBatchesStock || 0) * 1000) / 1000;
         batchMap.set(row.productId, {
           activeBatchCount: Number(row.activeBatchCount || 0),
           nextExpiryDate: row.nextExpiryDate ? new Date(row.nextExpiryDate).toISOString().split('T')[0] : null,
+          validBatchesStock: validStock,
         });
+        if (row.latestUpdatedAt) {
+          const dt = new Date(row.latestUpdatedAt);
+          if (!isNaN(dt.getTime()) && (!latestBatchUpdate || dt > latestBatchUpdate)) {
+            latestBatchUpdate = dt;
+          }
+        }
       }
     }
 
     let latestUpdate = new Date(0);
+    if (latestBatchUpdate && latestBatchUpdate > latestUpdate) {
+      latestUpdate = latestBatchUpdate;
+    }
     for (const p of products) {
       if (p.updatedAt > latestUpdate) latestUpdate = p.updatedAt;
     }
@@ -1776,6 +1806,9 @@ export class OfflineService {
                 nearestExpiry: batchMap.get(p.id)?.nextExpiryDate ?? null,
                 activeBatchCount: batchMap.get(p.id)?.activeBatchCount ?? 0,
                 active_batch_count: batchMap.get(p.id)?.activeBatchCount ?? 0,
+                ...(p.tracksBatches
+                  ? { validBatchesStock: batchMap.get(p.id)?.validBatchesStock ?? 0 }
+                  : {}),
               }
             : {}),
           ...(exposeReservedStock
