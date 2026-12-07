@@ -91,6 +91,39 @@ export class CreateBusinessSuperAdminDto {
   @IsString()
   organizationId?: string;
 
+  @IsOptional()
+  @IsIn(['SINGLE', 'NEW_GROUP', 'EXISTING_GROUP'])
+  branchMode?: 'SINGLE' | 'NEW_GROUP' | 'EXISTING_GROUP';
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  groupName?: string;
+
+  @IsOptional()
+  @IsIn(['SHARED', 'COPY_ONCE', 'EMPTY'])
+  productsMode?: 'SHARED' | 'COPY_ONCE' | 'EMPTY';
+
+  @IsOptional()
+  @IsString()
+  sourceBusinessId?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  enableSharedCatalog?: boolean;
+
+  @IsOptional()
+  @IsIn(['NEW', 'EXISTING'])
+  managerMode?: 'NEW' | 'EXISTING';
+
+  @IsOptional()
+  @IsString()
+  managerUserId?: string;
+
+  @IsOptional()
+  @IsString()
+  ownerUserId?: string;
+
   @IsString()
   @IsOptional()
   whatsappNumber?: string;

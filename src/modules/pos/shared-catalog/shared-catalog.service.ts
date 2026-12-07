@@ -1966,4 +1966,409 @@ export class SharedCatalogService {
 
     return { productId: createdPeer.id, sharedProductId, created: true };
   }
+
+  /**
+   * 345a — Copia única (COPY_ONCE) de categorías, productos y presentaciones desde una
+   * sucursal origen a una sucursal destino recién creada, dentro de la misma transacción.
+   * Stock inicial 0 y SIN vínculo compartido (sharedCategoryId / sharedProductId / sharedPresentationId = null).
+   */
+  async cloneCatalogOnceTx(
+    tx: Prisma.TransactionClient,
+    sourceBusinessId: string,
+    targetBusinessId: string,
+  ): Promise<{
+    categoriesCopied: number;
+    productsCopied: number;
+    presentationsCopied: number;
+  }> {
+    const [sourceCategories, sourceProducts] = await Promise.all([
+      tx.category.findMany({
+        where: { businessId: sourceBusinessId, isActive: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+      tx.product.findMany({
+        where: { businessId: sourceBusinessId, isActive: true },
+        include: {
+          presentations: {
+            where: { isActive: true },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+          },
+          recipeComponents: true,
+        },
+        orderBy: [{ isVariantParent: 'desc' }, { createdAt: 'asc' }],
+      }),
+    ]);
+
+    const categoryMap = new Map<string, string>();
+    let categoriesCopied = 0;
+    for (const cat of sourceCategories) {
+      const createdCat = await tx.category.create({
+        data: {
+          businessId: targetBusinessId,
+          name: cat.name,
+          description: cat.description,
+          color: cat.color,
+          icon: cat.icon,
+          isActive: true,
+          sharedCategoryId: null,
+        },
+        select: { id: true },
+      });
+      categoryMap.set(cat.id, createdCat.id);
+      categoriesCopied++;
+    }
+
+    const productMap = new Map<string, string>();
+    let productsCopied = 0;
+    let presentationsCopied = 0;
+
+    for (const src of sourceProducts) {
+      const createdProd = await tx.product.create({
+        data: {
+          businessId: targetBusinessId,
+          categoryId: src.categoryId ? (categoryMap.get(src.categoryId) ?? null) : null,
+          supplierId: null,
+          name: src.name,
+          description: src.description,
+          barcode: cleanCode(src.barcode),
+          sku: cleanCode(src.sku),
+          imageUrl: src.imageUrl,
+          price: src.price,
+          cost: src.cost,
+          wholesalePrice: src.wholesalePrice,
+          wholesaleMinQty: src.wholesaleMinQty,
+          taxIncluded: src.taxIncluded,
+          listPrice: src.listPrice,
+          markupPct: src.markupPct,
+          taxable: src.taxable,
+          allowDiscount: src.allowDiscount,
+          promoDiscountPct: src.promoDiscountPct,
+          unit: src.unit,
+          baseUnitName: src.baseUnitName,
+          isRecipe: false,
+          type: src.type,
+          sendToKitchen: src.sendToKitchen,
+          trackStock: src.trackStock,
+          stock: new Prisma.Decimal(0),
+          reservedStock: new Prisma.Decimal(0),
+          minStock: src.minStock,
+          maxStock: src.maxStock,
+          tracksBatches: src.tracksBatches,
+          isActive: true,
+          attributes: (src.attributes ?? {}) as any,
+          parentProductId: src.parentProductId
+            ? (productMap.get(src.parentProductId) ?? null)
+            : null,
+          isVariantParent: src.isVariantParent,
+          variantAxes: src.variantAxes ?? Prisma.JsonNull,
+          variantValues: src.variantValues ?? Prisma.JsonNull,
+          sharedProductId: null,
+          priceOverridden: false,
+        },
+        select: { id: true },
+      });
+      productMap.set(src.id, createdProd.id);
+      productsCopied++;
+
+      for (const pr of src.presentations) {
+        await tx.productPresentation.create({
+          data: {
+            businessId: targetBusinessId,
+            productId: createdProd.id,
+            name: pr.name,
+            factor: pr.factor,
+            price: pr.price,
+            listPrice: pr.listPrice,
+            wholesalePrice: pr.wholesalePrice,
+            wholesaleMinQty: pr.wholesaleMinQty,
+            barcode: cleanCode(pr.barcode),
+            sku: cleanCode(pr.sku),
+            cost: pr.cost,
+            isDefaultPurchase: pr.isDefaultPurchase,
+            sortOrder: pr.sortOrder,
+            isActive: true,
+            sharedPresentationId: null,
+            priceOverridden: false,
+          },
+        });
+        presentationsCopied++;
+      }
+    }
+
+    // Copiar recetas cuyos ingredientes existen en la copia
+    for (const src of sourceProducts) {
+      if (!src.isRecipe || !src.recipeComponents.length) continue;
+      const targetParentId = productMap.get(src.id);
+      if (!targetParentId) continue;
+      const compRows: Array<{ businessId: string; parentProductId: string; componentProductId: string; quantity: Prisma.Decimal }> = [];
+      let allMapped = true;
+      for (const rc of src.recipeComponents) {
+        const mappedCompId = productMap.get(rc.componentProductId);
+        if (!mappedCompId) {
+          allMapped = false;
+          break;
+        }
+        compRows.push({
+          businessId: targetBusinessId,
+          parentProductId: targetParentId,
+          componentProductId: mappedCompId,
+          quantity: rc.quantity,
+        });
+      }
+      if (allMapped && compRows.length > 0) {
+        await tx.productComponent.createMany({ data: compRows });
+        await tx.product.update({ where: { id: targetParentId }, data: { isRecipe: true } });
+      }
+    }
+
+    return { categoriesCopied, productsCopied, presentationsCopied };
+  }
+
+  /**
+   * 345a — Sincroniza (SHARED) el catálogo compartido desde una sucursal origen a una sucursal
+   * destino recién creada dentro de la misma transacción.
+   * - Si el grupo no tiene el catálogo activo y enableIfDisabled !== true: NO lo activa en silencio
+   *   y devuelve advertencia clara.
+   * - Si está activo o enableIfDisabled === true: vincula/asegura sharedIds en origen y crea réplicas
+   *   en destino con stock = 0 y priceOverridden = false.
+   */
+  async syncBranchCatalogInTx(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    sourceBusinessId: string,
+    targetBusinessId: string,
+    enableIfDisabled: boolean,
+    actor?: SharedCatalogActor,
+  ): Promise<{
+    sharedCatalogEnabled: boolean;
+    synced: boolean;
+    categoriesCopied: number;
+    productsCopied: number;
+    presentationsCopied: number;
+    warning: string | null;
+  }> {
+    const org = await tx.organization.findUnique({
+      where: { id: organizationId },
+      select: { id: true, sharedCatalogEnabled: true },
+    });
+    if (!org) {
+      throw new NotFoundException('Grupo no encontrado.');
+    }
+
+    if (!org.sharedCatalogEnabled && !enableIfDisabled) {
+      return {
+        sharedCatalogEnabled: false,
+        synced: false,
+        categoriesCopied: 0,
+        productsCopied: 0,
+        presentationsCopied: 0,
+        warning:
+          'El grupo no tiene el catálogo compartido activo. No se copiaron productos; activá el catálogo compartido o enviá enableSharedCatalog: true.',
+      };
+    }
+
+    if (!org.sharedCatalogEnabled && enableIfDisabled) {
+      await tx.organization.update({
+        where: { id: organizationId },
+        data: { sharedCatalogEnabled: true },
+      });
+    }
+
+    const [sourceCategories, sourceProducts] = await Promise.all([
+      tx.category.findMany({
+        where: { businessId: sourceBusinessId, isActive: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+      tx.product.findMany({
+        where: { businessId: sourceBusinessId, isActive: true },
+        include: {
+          presentations: {
+            where: { isActive: true },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+          },
+          recipeComponents: true,
+        },
+        orderBy: [{ isVariantParent: 'desc' }, { createdAt: 'asc' }],
+      }),
+    ]);
+
+    const categoryMap = new Map<string, string>();
+    let categoriesCopied = 0;
+
+    for (const cat of sourceCategories) {
+      let sharedCategoryId = cat.sharedCategoryId;
+      if (!sharedCategoryId) {
+        sharedCategoryId = crypto.randomUUID();
+        await tx.category.update({
+          where: { id: cat.id },
+          data: { sharedCategoryId },
+        });
+      }
+      const createdCat = await tx.category.create({
+        data: {
+          businessId: targetBusinessId,
+          name: cat.name,
+          description: cat.description,
+          color: cat.color,
+          icon: cat.icon,
+          isActive: true,
+          sharedCategoryId,
+        },
+        select: { id: true },
+      });
+      categoryMap.set(cat.id, createdCat.id);
+      categoriesCopied++;
+    }
+
+    const productMap = new Map<string, string>();
+    let productsCopied = 0;
+    let presentationsCopied = 0;
+
+    for (const src of sourceProducts) {
+      let sharedProductId = src.sharedProductId;
+      if (!sharedProductId) {
+        sharedProductId = crypto.randomUUID();
+        await tx.product.update({
+          where: { id: src.id },
+          data: { sharedProductId },
+        });
+      }
+
+      const createdProd = await tx.product.create({
+        data: {
+          businessId: targetBusinessId,
+          categoryId: src.categoryId ? (categoryMap.get(src.categoryId) ?? null) : null,
+          supplierId: null,
+          name: src.name,
+          description: src.description,
+          barcode: cleanCode(src.barcode),
+          sku: cleanCode(src.sku),
+          imageUrl: src.imageUrl,
+          price: src.price,
+          cost: src.cost,
+          wholesalePrice: src.wholesalePrice,
+          wholesaleMinQty: src.wholesaleMinQty,
+          taxIncluded: src.taxIncluded,
+          listPrice: src.listPrice,
+          markupPct: src.markupPct,
+          taxable: src.taxable,
+          allowDiscount: src.allowDiscount,
+          promoDiscountPct: src.promoDiscountPct,
+          unit: src.unit,
+          baseUnitName: src.baseUnitName,
+          isRecipe: false,
+          type: src.type,
+          sendToKitchen: src.sendToKitchen,
+          trackStock: src.trackStock,
+          stock: new Prisma.Decimal(0),
+          reservedStock: new Prisma.Decimal(0),
+          minStock: src.minStock,
+          maxStock: src.maxStock,
+          tracksBatches: src.tracksBatches,
+          isActive: true,
+          attributes: (src.attributes ?? {}) as any,
+          parentProductId: src.parentProductId
+            ? (productMap.get(src.parentProductId) ?? null)
+            : null,
+          isVariantParent: src.isVariantParent,
+          variantAxes: src.variantAxes ?? Prisma.JsonNull,
+          variantValues: src.variantValues ?? Prisma.JsonNull,
+          sharedProductId,
+          priceOverridden: false,
+        },
+        select: { id: true },
+      });
+      productMap.set(src.id, createdProd.id);
+      productsCopied++;
+
+      for (const pr of src.presentations) {
+        let sharedPresentationId = pr.sharedPresentationId;
+        if (!sharedPresentationId) {
+          sharedPresentationId = crypto.randomUUID();
+          await tx.productPresentation.update({
+            where: { id: pr.id },
+            data: { sharedPresentationId },
+          });
+        }
+
+        await tx.productPresentation.create({
+          data: {
+            businessId: targetBusinessId,
+            productId: createdProd.id,
+            name: pr.name,
+            factor: pr.factor,
+            price: pr.price,
+            listPrice: pr.listPrice,
+            wholesalePrice: pr.wholesalePrice,
+            wholesaleMinQty: pr.wholesaleMinQty,
+            barcode: cleanCode(pr.barcode),
+            sku: cleanCode(pr.sku),
+            cost: pr.cost,
+            isDefaultPurchase: pr.isDefaultPurchase,
+            sortOrder: pr.sortOrder,
+            isActive: true,
+            sharedPresentationId,
+            priceOverridden: false,
+          },
+        });
+        presentationsCopied++;
+      }
+    }
+
+    for (const src of sourceProducts) {
+      if (!src.isRecipe || !src.recipeComponents.length) continue;
+      const targetParentId = productMap.get(src.id);
+      if (!targetParentId) continue;
+      const compRows: Array<{ businessId: string; parentProductId: string; componentProductId: string; quantity: Prisma.Decimal }> = [];
+      let allMapped = true;
+      for (const rc of src.recipeComponents) {
+        const mappedCompId = productMap.get(rc.componentProductId);
+        if (!mappedCompId) {
+          allMapped = false;
+          break;
+        }
+        compRows.push({
+          businessId: targetBusinessId,
+          parentProductId: targetParentId,
+          componentProductId: mappedCompId,
+          quantity: rc.quantity,
+        });
+      }
+      if (allMapped && compRows.length > 0) {
+        await tx.productComponent.createMany({ data: compRows });
+        await tx.product.update({ where: { id: targetParentId }, data: { isRecipe: true } });
+      }
+    }
+
+    if (actor?.userId) {
+      await this.auditService.record(
+        {
+          businessId: targetBusinessId,
+          userId: actor.userId,
+          userRole: actor.userRole || UserRole.SUPERADMIN,
+          action: 'SHARED_CATALOG_BRANCH_SYNCED',
+          entityType: 'Organization',
+          entityId: organizationId,
+          after: {
+            sourceBusinessId,
+            targetBusinessId,
+            categoriesCopied,
+            productsCopied,
+            presentationsCopied,
+          },
+          reason: `Catálogo compartido replicado en alta de nueva sucursal (${productsCopied} productos)`,
+        },
+        tx as any,
+      );
+    }
+
+    return {
+      sharedCatalogEnabled: true,
+      synced: true,
+      categoriesCopied,
+      productsCopied,
+      presentationsCopied,
+      warning: null,
+    };
+  }
 }

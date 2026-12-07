@@ -2324,6 +2324,7 @@ WHERE a."customerId" = c."id"
       await this.ensureSharedCatalogSchema();
       await this.ensureInventoryTrackingBatchSchema();
       await this.ensureStockTransfersSchema();
+      await this.ensureOrganizationIndustrySchema();
       await this.ensureCommercialAgreementsSchema();
       await this.ensureCommercial302aSchema();
       await this.ensureBarcodeSequenceSchema();
@@ -4524,6 +4525,45 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 343a - Advertencia sincronizando esquema de traslados: ${err.message}`);
+    }
+  }
+
+  /**
+   * 345a - Alta de sucursales desde el asistente de negocio:
+   * - organizations.industry_id (TEXT, FK opcional a industries.id)
+   * DDL aditivo e idempotente con advisory lock 340009.
+   */
+  private async ensureOrganizationIndustrySchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340009)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "organizations"
+          ADD COLUMN IF NOT EXISTS "industry_id" TEXT;
+        `);
+
+        await this.$executeRawUnsafe(`
+          DO $$ BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint WHERE conname = 'organizations_industry_id_fkey'
+            ) THEN
+              ALTER TABLE "organizations"
+              ADD CONSTRAINT "organizations_industry_id_fkey"
+              FOREIGN KEY ("industry_id") REFERENCES "industries"("id")
+              ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "organizations_industry_id_idx"
+          ON "organizations"("industry_id");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340009)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 345a - Advertencia sincronizando organizations.industry_id: ${err.message}`);
     }
   }
 
