@@ -26,7 +26,7 @@ import {
 import { BatchesService } from '../batches/batches.service';
 import { UnitsService } from '../units/units.service';
 import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
-import { buildBusinessDateRange, formatDateInTimezone } from '../../../common/utils/date.util';
+import { buildBusinessDateRangeFromToNow, formatDateInTimezone } from '../../../common/utils/date.util';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
@@ -2068,7 +2068,7 @@ export class ProductsService {
     const where: any = { productId, businessId };
     if (filters?.type) where.type = filters.type;
     if (filters?.from || filters?.to) {
-      where.createdAt = buildBusinessDateRange(filters.from, filters.to);
+      where.createdAt = buildBusinessDateRangeFromToNow(filters.from, filters.to);
     }
 
     const page = Math.max(1, Number(filters?.page) || 1);
