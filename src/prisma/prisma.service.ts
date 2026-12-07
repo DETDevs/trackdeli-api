@@ -2323,6 +2323,7 @@ WHERE a."customerId" = c."id"
       await this.ensureDeviceBranchSeriesSchema();
       await this.ensureSharedCatalogSchema();
       await this.ensureInventoryTrackingBatchSchema();
+      await this.ensureStockTransfersSchema();
       await this.ensureCommercialAgreementsSchema();
       await this.ensureCommercial302aSchema();
       await this.ensureBarcodeSequenceSchema();
@@ -4413,6 +4414,116 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 344b - Advertencia sincronizando enum StockMovementType.REGULARIZACION: ${err.message}`);
+    }
+  }
+
+  /**
+   * 343a - Sucursales Fase 3 (Traslados entre sucursales en dos pasos):
+   * - Enum StockTransferStatus ('IN_TRANSIT', 'RECEIVED', 'RECEIVED_WITH_DIFF', 'CANCELLED')
+   * - organizations.transfer_counter (INTEGER NOT NULL DEFAULT 0)
+   * - pos_stock_transfers
+   * - pos_stock_transfer_items
+   * DDL aditivo e idempotente con advisory lock 340003.
+   */
+  private async ensureStockTransfersSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340003)`);
+      try {
+        await this.$executeRawUnsafe(`
+          DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'StockTransferStatus') THEN
+              CREATE TYPE "StockTransferStatus" AS ENUM ('IN_TRANSIT', 'RECEIVED', 'RECEIVED_WITH_DIFF', 'CANCELLED');
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "organizations"
+          ADD COLUMN IF NOT EXISTS "transfer_counter" INTEGER NOT NULL DEFAULT 0;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_stock_transfers" (
+            "id" TEXT NOT NULL,
+            "organization_id" TEXT NOT NULL,
+            "transfer_number" VARCHAR(30) NOT NULL,
+            "from_business_id" TEXT NOT NULL,
+            "to_business_id" TEXT NOT NULL,
+            "status" "StockTransferStatus" NOT NULL DEFAULT 'IN_TRANSIT',
+            "notes" TEXT,
+            "receive_notes" TEXT,
+            "sent_by_id" TEXT NOT NULL,
+            "sent_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "received_by_id" TEXT,
+            "received_at" TIMESTAMP(3),
+            "cancelled_by_id" TEXT,
+            "cancelled_at" TIMESTAMP(3),
+            "cancel_reason" TEXT,
+            "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_stock_transfers_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_stock_transfers_organization_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "organizations"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_from_business_id_fkey" FOREIGN KEY ("from_business_id") REFERENCES "businesses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_to_business_id_fkey" FOREIGN KEY ("to_business_id") REFERENCES "businesses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_sent_by_id_fkey" FOREIGN KEY ("sent_by_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_received_by_id_fkey" FOREIGN KEY ("received_by_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_cancelled_by_id_fkey" FOREIGN KEY ("cancelled_by_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_stock_transfers_organization_id_transfer_number_key"
+          ON "pos_stock_transfers"("organization_id", "transfer_number");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfers_from_business_id_status_created_at_idx"
+          ON "pos_stock_transfers"("from_business_id", "status", "created_at");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfers_to_business_id_status_created_at_idx"
+          ON "pos_stock_transfers"("to_business_id", "status", "created_at");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfers_organization_id_created_at_idx"
+          ON "pos_stock_transfers"("organization_id", "created_at");
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_stock_transfer_items" (
+            "id" TEXT NOT NULL,
+            "transfer_id" TEXT NOT NULL,
+            "shared_product_id" TEXT,
+            "from_product_id" TEXT NOT NULL,
+            "to_product_id" TEXT,
+            "product_name_snapshot" VARCHAR(200) NOT NULL,
+            "unit_snapshot" VARCHAR(20) NOT NULL,
+            "presentation_id" TEXT,
+            "presentation_factor" DECIMAL(12,3) NOT NULL DEFAULT 1,
+            "qty_sent" DECIMAL(12,3) NOT NULL,
+            "qty_received" DECIMAL(12,3),
+            "qty_diff" DECIMAL(12,3),
+            "diff_reason" TEXT,
+            "unit_cost" DECIMAL(12,4),
+            CONSTRAINT "pos_stock_transfer_items_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_stock_transfer_items_transfer_id_fkey" FOREIGN KEY ("transfer_id") REFERENCES "pos_stock_transfers"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfer_items_from_product_id_fkey" FOREIGN KEY ("from_product_id") REFERENCES "pos_products"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfer_items_to_product_id_fkey" FOREIGN KEY ("to_product_id") REFERENCES "pos_products"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_stock_transfer_items_transfer_id_from_product_id_key"
+          ON "pos_stock_transfer_items"("transfer_id", "from_product_id");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfer_items_transfer_id_idx"
+          ON "pos_stock_transfer_items"("transfer_id");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340003)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 343a - Advertencia sincronizando esquema de traslados: ${err.message}`);
     }
   }
 

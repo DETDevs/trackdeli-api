@@ -1775,4 +1775,195 @@ export class SharedCatalogService {
 
     return { replicated: true, warnings };
   }
+
+  /**
+   * 343a — Garantiza dentro de una transacción activa que exista la réplica de un producto
+   * en una sucursal destino del mismo grupo (con catálogo compartido activo), siguiendo las
+   * reglas de 342a: stock = 0, priceOverridden = false, categoría asegurada y presentaciones copiadas.
+   */
+  async ensureProductReplicaInBranchTx(
+    tx: Prisma.TransactionClient,
+    fromBusinessId: string,
+    fromProductId: string,
+    toBusinessId: string,
+    actor?: SharedCatalogActor,
+  ): Promise<{ productId: string; sharedProductId: string; created: boolean }> {
+    const source = await tx.product.findFirst({
+      where: { id: fromProductId, businessId: fromBusinessId },
+      include: {
+        category: true,
+        presentations: {
+          where: { isActive: true },
+          orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        },
+        parentProduct: { select: { id: true, sharedProductId: true } },
+      },
+    });
+    if (!source) {
+      throw new NotFoundException('Producto origen no encontrado para replicar en destino.');
+    }
+
+    let sharedProductId = source.sharedProductId;
+    if (!sharedProductId) {
+      sharedProductId = crypto.randomUUID();
+      await tx.product.update({
+        where: { id: source.id },
+        data: { sharedProductId },
+      });
+    }
+
+    const existingReplica = await tx.product.findFirst({
+      where: { businessId: toBusinessId, sharedProductId },
+      select: { id: true },
+    });
+    if (existingReplica) {
+      return { productId: existingReplica.id, sharedProductId, created: false };
+    }
+
+    // Garantizar sharedPresentationId en presentaciones activas de origen
+    for (const pr of source.presentations) {
+      if (!pr.sharedPresentationId) {
+        const spId = crypto.randomUUID();
+        await tx.productPresentation.update({
+          where: { id: pr.id },
+          data: { sharedPresentationId: spId },
+        });
+        pr.sharedPresentationId = spId;
+      }
+    }
+
+    // Si es variante, asegurar primero la réplica del padre en destino
+    let targetParentId: string | null = null;
+    if (source.parentProductId) {
+      const parentRes = await this.ensureProductReplicaInBranchTx(
+        tx,
+        fromBusinessId,
+        source.parentProductId,
+        toBusinessId,
+        actor,
+      );
+      targetParentId = parentRes.productId;
+    }
+
+    const srcBarcode = cleanCode(source.barcode);
+    const srcSku = cleanCode(source.sku);
+    let safeBarcode = srcBarcode;
+    let safeSku = srcSku;
+
+    if (srcBarcode) {
+      const clash = await tx.product.findFirst({
+        where: { businessId: toBusinessId, barcode: srcBarcode },
+        select: { id: true },
+      });
+      if (clash) safeBarcode = null;
+    }
+
+    if (srcSku) {
+      const clash = await tx.product.findFirst({
+        where: { businessId: toBusinessId, sku: srcSku },
+        select: { id: true },
+      });
+      if (clash) safeSku = null;
+    }
+
+    const targetCategoryId = await this.ensurePeerCategoryId(tx, toBusinessId, source.category);
+
+    const createdPeer = await tx.product.create({
+      data: {
+        businessId: toBusinessId,
+        categoryId: targetCategoryId,
+        supplierId: null,
+        name: source.name,
+        description: source.description,
+        barcode: safeBarcode,
+        sku: safeSku,
+        imageUrl: source.imageUrl,
+        price: source.price,
+        cost: source.cost,
+        wholesalePrice: source.wholesalePrice,
+        wholesaleMinQty: source.wholesaleMinQty,
+        taxIncluded: source.taxIncluded,
+        listPrice: source.listPrice,
+        markupPct: source.markupPct,
+        taxable: source.taxable,
+        allowDiscount: source.allowDiscount,
+        promoDiscountPct: source.promoDiscountPct,
+        unit: source.unit,
+        baseUnitName: source.baseUnitName,
+        isRecipe: false,
+        type: source.type,
+        sendToKitchen: source.sendToKitchen,
+        trackStock: source.trackStock,
+        stock: new Prisma.Decimal(0),
+        reservedStock: new Prisma.Decimal(0),
+        minStock: source.minStock,
+        maxStock: source.maxStock,
+        tracksBatches: source.tracksBatches,
+        isActive: true,
+        attributes: (source.attributes ?? {}) as any,
+        parentProductId: targetParentId,
+        isVariantParent: source.isVariantParent,
+        variantAxes: source.variantAxes ?? Prisma.JsonNull,
+        variantValues: source.variantValues ?? Prisma.JsonNull,
+        sharedProductId,
+        priceOverridden: false,
+      },
+      select: { id: true },
+    });
+
+    for (const pr of source.presentations) {
+      const pBarcode = cleanCode(pr.barcode);
+      let safePresBarcode = pBarcode;
+      if (pBarcode) {
+        const taken = await tx.productPresentation.findFirst({
+          where: { businessId: toBusinessId, barcode: pBarcode },
+          select: { id: true },
+        });
+        if (taken) safePresBarcode = null;
+      }
+      await tx.productPresentation.create({
+        data: {
+          businessId: toBusinessId,
+          productId: createdPeer.id,
+          name: pr.name,
+          factor: pr.factor,
+          price: pr.price,
+          listPrice: pr.listPrice,
+          wholesalePrice: pr.wholesalePrice,
+          wholesaleMinQty: pr.wholesaleMinQty,
+          barcode: safePresBarcode,
+          sku: cleanCode(pr.sku),
+          cost: pr.cost,
+          isDefaultPurchase: pr.isDefaultPurchase,
+          sortOrder: pr.sortOrder,
+          isActive: true,
+          sharedPresentationId: pr.sharedPresentationId!,
+          priceOverridden: false,
+        },
+      });
+    }
+
+    if (actor?.userId && actor.userId !== 'system') {
+      await this.auditService.record(
+        {
+          businessId: toBusinessId,
+          userId: actor.userId,
+          userRole: actor.userRole || UserRole.ENCARGADO,
+          action: 'SHARED_CATALOG_REPLICA_CREATED_BY_TRANSFER',
+          entityType: 'Product',
+          entityId: createdPeer.id,
+          after: {
+            sourceBusinessId: fromBusinessId,
+            sourceProductId: source.id,
+            sharedProductId,
+            name: source.name,
+          },
+          reason: `Réplica creada automáticamente en destino al recibir traslado de "${source.name}"`,
+        },
+        tx as any,
+      );
+    }
+
+    return { productId: createdPeer.id, sharedProductId, created: true };
+  }
 }
