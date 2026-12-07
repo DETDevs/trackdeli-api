@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { CreatePresentationDto } from './dto/create-presentation.dto';
 import { UpdatePresentationDto } from './dto/update-presentation.dto';
 import { round3 } from './product-unit.util';
@@ -34,6 +35,9 @@ export function formatPresentation(p: any, userRole?: string, productStock?: num
     isDefaultPurchase: Boolean(p.isDefaultPurchase),
     sortOrder: p.sortOrder != null ? Number(p.sortOrder) : 0,
     isActive: Boolean(p.isActive),
+    sharedPresentationId: p.sharedPresentationId ?? null,
+    priceOverridden: Boolean(p.priceOverridden),
+    isShared: Boolean(p.sharedPresentationId),
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,
   };
@@ -55,7 +59,10 @@ export function formatPresentation(p: any, userRole?: string, productStock?: num
 
 @Injectable()
 export class ProductPresentationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly sharedCatalogService: SharedCatalogService,
+  ) {}
 
   private validateWholesalePair(
     price: number,
@@ -272,7 +279,18 @@ export class ProductPresentationsService {
       });
     });
 
-    return formatPresentation(created, UserRole.ENCARGADO, Number(product.stock ?? 0));
+    const rep = await this.sharedCatalogService.replicatePresentationUpsert(
+      businessId,
+      productId,
+      created.id,
+    );
+    const refreshed = await this.prisma.productPresentation.findUnique({
+      where: { id: created.id },
+    });
+    const formatted = formatPresentation(refreshed || created, UserRole.ENCARGADO, Number(product.stock ?? 0));
+    return rep.warnings.length > 0 && formatted
+      ? { ...formatted, sharedCatalogWarnings: rep.warnings }
+      : formatted;
   }
 
   async update(
@@ -410,11 +428,76 @@ export class ProductPresentationsService {
           }),
           ...(dto.sortOrder !== undefined && { sortOrder: Number(dto.sortOrder) }),
           ...(dto.isActive !== undefined && { isActive: Boolean(dto.isActive) }),
+          ...((dto.priceOverridden !== undefined || dto.price_overridden !== undefined) && {
+            priceOverridden: Boolean(
+              dto.priceOverridden !== undefined ? dto.priceOverridden : dto.price_overridden,
+            ),
+          }),
         },
       });
     });
 
-    return formatPresentation(updated, UserRole.ENCARGADO, Number(existing.product?.stock ?? 0));
+    const requestedPriceOverridden =
+      dto.priceOverridden !== undefined
+        ? Boolean(dto.priceOverridden)
+        : dto.price_overridden !== undefined
+          ? Boolean(dto.price_overridden)
+          : undefined;
+
+    let finalPres = updated;
+    if (
+      requestedPriceOverridden === false &&
+      existing.priceOverridden === true &&
+      dto.price === undefined
+    ) {
+      const synced = await this.sharedCatalogService.syncPresentationPriceFromShared(
+        businessId,
+        productId,
+        updated.id,
+      );
+      if (synced) {
+        finalPres = (await this.prisma.productPresentation.findUnique({ where: { id: updated.id } })) || updated;
+      }
+    }
+
+    let repWarnings: any[] = [];
+    if (dto.isActive !== false) {
+      const rep = await this.sharedCatalogService.replicatePresentationUpsert(
+        businessId,
+        productId,
+        updated.id,
+      );
+      repWarnings = rep.warnings;
+    }
+
+    const formatted = formatPresentation(finalPres, UserRole.ENCARGADO, Number(existing.product?.stock ?? 0));
+    return repWarnings.length > 0 && formatted
+      ? { ...formatted, sharedCatalogWarnings: repWarnings }
+      : formatted;
+  }
+
+  async setPriceOverride(
+    businessId: string,
+    productId: string,
+    presentationId: string,
+    body: {
+      priceOverridden: boolean;
+      price?: number;
+      wholesalePrice?: number | null;
+      wholesaleMinQty?: number | null;
+    },
+  ) {
+    const dto: UpdatePresentationDto = {
+      priceOverridden: Boolean(body.priceOverridden),
+      ...(body.priceOverridden && body.price !== undefined ? { price: body.price } : {}),
+      ...(body.priceOverridden && body.wholesalePrice !== undefined
+        ? { wholesalePrice: body.wholesalePrice }
+        : {}),
+      ...(body.priceOverridden && body.wholesaleMinQty !== undefined
+        ? { wholesaleMinQty: body.wholesaleMinQty }
+        : {}),
+    };
+    return this.update(businessId, productId, presentationId, dto);
   }
 
   async remove(businessId: string, productId: string, presentationId: string) {

@@ -200,4 +200,12 @@ export class UpdateProductDto {
   @IsOptional()
   @IsBoolean()
   confirm?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  priceOverridden?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  price_overridden?: boolean;
 }

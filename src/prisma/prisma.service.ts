@@ -2321,6 +2321,7 @@ WHERE a."customerId" = c."id"
       await this.ensureMultiBranchSchema();
       await this.ensureMultiBranchPhase1Schema();
       await this.ensureDeviceBranchSeriesSchema();
+      await this.ensureSharedCatalogSchema();
       await this.ensureCommercialAgreementsSchema();
       await this.ensureCommercial302aSchema();
       await this.ensureBarcodeSequenceSchema();
@@ -4325,6 +4326,72 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 341g - Advertencia sincronizando esquema pos_device_branch_series: ${err.message}`);
+    }
+  }
+
+  /**
+   * 342a - Sucursales Fase 2 (Catálogo compartido — Opción A réplica):
+   * - organizations.shared_catalog_enabled (BOOLEAN DEFAULT false)
+   * - pos_products.shared_product_id (TEXT), price_overridden (BOOLEAN DEFAULT false)
+   * - pos_categories.shared_category_id (TEXT)
+   * - pos_product_presentations.shared_presentation_id (TEXT), price_overridden (BOOLEAN DEFAULT false)
+   * - Índices únicos parciales por (businessId, shared_product_id), (businessId, shared_category_id), (productId, shared_presentation_id)
+   * DDL idempotente con advisory lock 340002.
+   */
+  private async ensureSharedCatalogSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340002)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "organizations"
+          ADD COLUMN IF NOT EXISTS "shared_catalog_enabled" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_products"
+          ADD COLUMN IF NOT EXISTS "shared_product_id" TEXT,
+          ADD COLUMN IF NOT EXISTS "price_overridden" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_categories"
+          ADD COLUMN IF NOT EXISTS "shared_category_id" TEXT;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_product_presentations"
+          ADD COLUMN IF NOT EXISTS "shared_presentation_id" TEXT,
+          ADD COLUMN IF NOT EXISTS "price_overridden" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_products_business_shared_product_uq"
+          ON "pos_products"("businessId", "shared_product_id")
+          WHERE "shared_product_id" IS NOT NULL;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_categories_business_shared_category_uq"
+          ON "pos_categories"("businessId", "shared_category_id")
+          WHERE "shared_category_id" IS NOT NULL;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_product_presentations_product_shared_pres_uq"
+          ON "pos_product_presentations"("productId", "shared_presentation_id")
+          WHERE "shared_presentation_id" IS NOT NULL;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_products_shared_product_id_idx"
+          ON "pos_products"("shared_product_id")
+          WHERE "shared_product_id" IS NOT NULL;
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340002)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 342a - Advertencia sincronizando esquema catálogo compartido: ${err.message}`);
     }
   }
 

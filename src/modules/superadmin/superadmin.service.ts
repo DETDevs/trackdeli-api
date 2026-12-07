@@ -23,6 +23,7 @@ import { AddOrganizationOwnerDto } from './dto/add-organization-owner.dto';
 import { BusinessType, CommercialSaleModality, MembershipStatus, MembershipType, OrderStatus, Prisma, UserRole, BusinessProductType, BusinessProductStatus, BusinessProductAction, PosVertical, PaymentMethod, PosDeviceStatus } from '@prisma/client';
 import { CommercialService, normalizeSaleModality } from './commercial/commercial.service';
 import { AuditService } from '../pos/audit/audit.service';
+import { SharedCatalogService } from '../pos/shared-catalog/shared-catalog.service';
 import { UpdateDeviceDto } from '../pos/devices/dto/update-device.dto';
 import { UpdatePosSubscriptionDto } from '../pos/devices/dto/update-pos-subscription.dto';
 import { getSalonLabels } from '../pos/salon/salon-profile.util';
@@ -113,6 +114,7 @@ export class SuperAdminService {
     private readonly clientVersionService: ClientVersionService,
     private readonly pushService: PushService,
     private readonly commercialService: CommercialService,
+    private readonly sharedCatalogService: SharedCatalogService,
   ) { }
 
   private async fetchEnrichedBusinesses(now: Date = new Date()) {
@@ -6975,6 +6977,7 @@ export class SuperAdminService {
       return {
         id: org.id,
         name: org.name,
+        sharedCatalogEnabled: Boolean(org.sharedCatalogEnabled),
         businessCount: org._count.businesses,
         industry: firstIndustry ? { id: firstIndustry.id, name: firstIndustry.name } : null,
         owners: org.owners.map((o) => ({
@@ -7534,5 +7537,17 @@ export class SuperAdminService {
     );
 
     return { success: true, message: 'Dueño retirado del grupo exitosamente.' };
+  }
+
+  // 342a — Activar o previsualizar catálogo compartido del grupo
+  async activateOrganizationSharedCatalog(
+    organizationId: string,
+    dryRun: boolean,
+    actorUser?: JwtPayload,
+  ) {
+    return this.sharedCatalogService.activateSharedCatalog(organizationId, dryRun, {
+      userId: actorUser?.sub || 'system-superadmin',
+      userRole: actorUser?.role || UserRole.SUPERADMIN,
+    });
   }
 }

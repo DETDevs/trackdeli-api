@@ -3,6 +3,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { ProductsService } from './products.service';
 import { BatchesService } from '../batches/batches.service';
 import { UnitsService } from '../units/units.service';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { validateProductQuantity, DEFAULT_SYSTEM_UNITS } from './product-unit.util';
 import { ProductFieldDataType, StockMovementType, Prisma, UserRole } from '@prisma/client';
 import * as exceljs from 'exceljs';
@@ -115,6 +116,7 @@ export class ProductsImportService {
     private readonly productsService: ProductsService,
     private readonly batchesService: BatchesService,
     @Optional() private readonly unitsService?: UnitsService,
+    @Optional() private readonly sharedCatalogService?: SharedCatalogService,
   ) { }
 
   private normalizeStr(str: any): string {
@@ -1049,10 +1051,13 @@ export class ProductsImportService {
     }
 
     if (!dryRun) {
+      const createdProductIds: string[] = [];
+      const updatedProductIds: string[] = [];
       try {
         await this.prisma.$transaction(async (tx) => {
           for (const item of toCreate) {
             const p = await tx.product.create({ data: item.data });
+            createdProductIds.push(p.id);
             const stockNum = Number(p.stock);
             if (p.trackStock && stockNum > 0) {
               let batchId: string | null = null;
@@ -1159,8 +1164,25 @@ export class ProductsImportService {
               }
             }
             result.updated++;
+            updatedProductIds.push(p.id);
           }
         });
+
+        // 342a: Replicar productos importados a las demás sucursales del grupo si el catálogo compartido está activo
+        if (this.sharedCatalogService && (createdProductIds.length > 0 || updatedProductIds.length > 0)) {
+          for (const pid of createdProductIds) {
+            const rep = await this.sharedCatalogService.replicateProductCreate(businessId, pid, { userId });
+            for (const w of rep.warnings) {
+              result.warnings.push({ row: 0, column: 'sharedCatalog', message: w.message });
+            }
+          }
+          for (const pid of updatedProductIds) {
+            const rep = await this.sharedCatalogService.replicateProductUpdate(businessId, pid, { userId });
+            for (const w of rep.warnings) {
+              result.warnings.push({ row: 0, column: 'sharedCatalog', message: w.message });
+            }
+          }
+        }
       } catch (err: any) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
           const target = Array.isArray(err.meta?.target) ? err.meta.target.join(',') : String(err.meta?.target || '');

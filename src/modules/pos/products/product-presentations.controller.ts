@@ -61,6 +61,29 @@ export class ProductPresentationsController {
     return this.service.create(resolveBusinessId(user, qBid), productId, dto);
   }
 
+  @Patch(':presentationId/price-override')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  setPriceOverride(
+    @Param('id') productId: string,
+    @Param('presentationId') presentationId: string,
+    @Body()
+    body: {
+      priceOverridden: boolean;
+      price?: number;
+      wholesalePrice?: number | null;
+      wholesaleMinQty?: number | null;
+    },
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.setPriceOverride(
+      resolveBusinessId(user, qBid),
+      productId,
+      presentationId,
+      body,
+    );
+  }
+
   @Patch(':presentationId')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   update(

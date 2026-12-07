@@ -77,4 +77,12 @@ export class UpdatePresentationDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  priceOverridden?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  price_overridden?: boolean;
 }

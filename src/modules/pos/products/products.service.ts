@@ -25,6 +25,7 @@ import {
 
 import { BatchesService } from '../batches/batches.service';
 import { UnitsService } from '../units/units.service';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { buildBusinessDateRange, formatDateInTimezone } from '../../../common/utils/date.util';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
@@ -43,6 +44,7 @@ export class ProductsService {
     private readonly auditService: AuditService,
     private readonly batchesService: BatchesService,
     private readonly unitsService: UnitsService,
+    private readonly sharedCatalogService: SharedCatalogService,
   ) { }
 
   public async ensurePharmacyFieldDefinitions(businessId: string): Promise<void> {
@@ -114,6 +116,9 @@ export class ProductsService {
       isVariantParent: Boolean(product.isVariantParent),
       variantAxes: product.variantAxes ?? null,
       variantValues: product.variantValues ?? null,
+      sharedProductId: product.sharedProductId ?? null,
+      priceOverridden: Boolean(product.priceOverridden),
+      isShared: Boolean(product.sharedProductId),
       ...(isRecipe && components ? { components } : {}),
     };
 
@@ -1199,14 +1204,27 @@ export class ProductsService {
       ? { activeBatchCount: 0, nextExpiryDate: null }
       : undefined;
 
+    const repCreate = await this.sharedCatalogService.replicateProductCreate(
+      businessId,
+      product.id,
+      { userId },
+    );
+    const productForResponse = repCreate.sharedProductId
+      ? { ...product, sharedProductId: repCreate.sharedProductId }
+      : product;
+
     const formatted = this.filterActiveAttributes(
-      product,
+      productForResponse,
       activeKeys,
       undefined,
       business?.wholesaleEnabled,
     );
 
-    return batchInfo ? { ...formatted, ...batchInfo } : formatted;
+    return {
+      ...formatted,
+      ...(batchInfo || {}),
+      ...(repCreate.warnings.length > 0 ? { sharedCatalogWarnings: repCreate.warnings } : {}),
+    };
   }
 
   async update(id: string, dto: UpdateProductDto, businessId: string, userId?: string) {
@@ -1371,8 +1389,20 @@ export class ProductsService {
       min_stock,
       supplier_id,
       stock: _rawStock,
+      priceOverridden: rawPriceOverriddenCamel,
+      price_overridden: rawPriceOverriddenSnake,
       ...updateData
     } = dto as any;
+
+    const requestedPriceOverridden =
+      rawPriceOverriddenCamel !== undefined
+        ? Boolean(rawPriceOverriddenCamel)
+        : rawPriceOverriddenSnake !== undefined
+          ? Boolean(rawPriceOverriddenSnake)
+          : undefined;
+    if (requestedPriceOverridden !== undefined) {
+      (updateData as any).priceOverridden = requestedPriceOverridden;
+    }
 
     if (rawAllowDiscount !== undefined) {
       (updateData as any).allowDiscount = Boolean(rawAllowDiscount);
@@ -1621,7 +1651,79 @@ export class ProductsService {
     });
     const activeKeys = new Set(activeFields.map((f) => f.key));
 
-    return this.filterActiveAttributes(updated, activeKeys, undefined, business?.wholesaleEnabled);
+    let finalProduct: any = updated;
+    let repWarnings: any[] = [];
+
+    if (
+      requestedPriceOverridden === false &&
+      product.priceOverridden === true &&
+      dto.price === undefined
+    ) {
+      const synced = await this.sharedCatalogService.syncProductPriceFromShared(
+        businessId,
+        updated.id,
+      );
+      if (synced) {
+        finalProduct = await this.prisma.product.findUnique({
+          where: { id: updated.id },
+          include: {
+            category: true,
+            supplier: { select: { id: true, name: true } },
+            presentations: {
+              where: { isActive: true },
+              orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+            },
+          },
+        });
+      }
+    }
+
+    if (dto.isActive !== false) {
+      const rep = await this.sharedCatalogService.replicateProductUpdate(
+        businessId,
+        updated.id,
+        { userId },
+      );
+      repWarnings = rep.warnings;
+    }
+
+    const formatted = this.filterActiveAttributes(
+      finalProduct,
+      activeKeys,
+      undefined,
+      business?.wholesaleEnabled,
+    );
+    return repWarnings.length > 0
+      ? { ...formatted, sharedCatalogWarnings: repWarnings }
+      : formatted;
+  }
+
+  /**
+   * 342a punto 4: Marcar o quitar precio propio (priceOverridden) en un producto compartido.
+   * Al quitarlo (priceOverridden: false), vuelve a tomar el precio de la última edición compartida.
+   */
+  async setPriceOverride(
+    id: string,
+    businessId: string,
+    body: {
+      priceOverridden: boolean;
+      price?: number;
+      wholesalePrice?: number | null;
+      wholesaleMinQty?: number | null;
+    },
+    userId?: string,
+  ) {
+    const dto: UpdateProductDto = {
+      priceOverridden: Boolean(body.priceOverridden),
+      ...(body.priceOverridden && body.price !== undefined ? { price: body.price } : {}),
+      ...(body.priceOverridden && body.wholesalePrice !== undefined
+        ? { wholesalePrice: body.wholesalePrice }
+        : {}),
+      ...(body.priceOverridden && body.wholesaleMinQty !== undefined
+        ? { wholesaleMinQty: body.wholesaleMinQty }
+        : {}),
+    };
+    return this.update(id, dto, businessId, userId);
   }
 
   async remove(id: string, businessId: string) {
@@ -2163,7 +2265,7 @@ export class ProductsService {
       ? Math.round(computedRecipeCostSum * 10000) / 10000
       : undefined;
 
-    return await this.prisma.$transaction(async (tx) => {
+    const recipeRes = await this.prisma.$transaction(async (tx) => {
       // Reemplaza el conjunto completo
       await tx.productComponent.deleteMany({
         where: { parentProductId: productId, businessId },
@@ -2207,6 +2309,15 @@ export class ProductsService {
 
       return this.getRecipeComponents(productId, businessId, tx);
     });
+
+    const repRecipe = await this.sharedCatalogService.replicateRecipeComponents(
+      businessId,
+      productId,
+    );
+    if (repRecipe.warnings.length > 0 && recipeRes && typeof recipeRes === 'object' && !Array.isArray(recipeRes)) {
+      return { ...(recipeRes as any), sharedCatalogWarnings: repRecipe.warnings };
+    }
+    return recipeRes;
   }
 }
 

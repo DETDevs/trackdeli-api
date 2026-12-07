@@ -27,6 +27,7 @@ import { AuditService } from "../audit/audit.service";
 import { BatchesService } from "../batches/batches.service";
 import { ExchangeRateService } from "../exchange-rate/exchange-rate.service";
 import { BusinessProductsService } from "../../business-products/business-products.service";
+import { SharedCatalogService } from "../shared-catalog/shared-catalog.service";
 import { getSalePaymentBreakdown } from "../cash-register/pos-cash.utils";
 import {
   calculateSaleTotals,
@@ -116,6 +117,7 @@ export class OfflineBatchService {
     private readonly batchesService: BatchesService,
     private readonly exchangeRateService: ExchangeRateService,
     private readonly businessProductsService: BusinessProductsService,
+    private readonly sharedCatalogService: SharedCatalogService,
   ) {}
 
   async syncBatch(
@@ -854,6 +856,27 @@ export class OfflineBatchService {
 
       if (cleanLocalId && outcome.serverId) {
         batchLocalIdToServerId.set(cleanLocalId, outcome.serverId);
+      }
+
+      // 342a: Replicar creaciones y ediciones offline de productos cuando el grupo tiene catálogo compartido activo
+      if (outcome.serverId && (op.type === "PRODUCT_CREATE" || op.type === "PRODUCT_UPDATE")) {
+        try {
+          if (op.type === "PRODUCT_CREATE") {
+            await this.sharedCatalogService.replicateProductCreate(businessId, outcome.serverId, {
+              userId: actor.sub,
+              userRole: actor.role,
+            });
+          } else {
+            await this.sharedCatalogService.replicateProductUpdate(businessId, outcome.serverId, {
+              userId: actor.sub,
+              userRole: actor.role,
+            });
+          }
+        } catch (repErr: any) {
+          this.logger.warn(
+            `[syncBatch] Advertencia replicando ${op.type} (${outcome.serverId}) a sucursales: ${repErr?.message}`,
+          );
+        }
       }
 
       return {

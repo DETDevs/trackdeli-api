@@ -1084,9 +1084,10 @@ model Category {
   description String?
   color       String?   @db.VarChar(10)
   icon        String?   @db.VarChar(50)
-  sortOrder   Int       @default(0)
-  isActive    Boolean   @default(true)
-  products    Product[]
+  sortOrder        Int       @default(0)
+  isActive         Boolean   @default(true)
+  sharedCategoryId String?   @map("shared_category_id")
+  products         Product[]
   createdAt   DateTime  @default(now())
 
   @@unique([businessId, name])
@@ -1152,8 +1153,10 @@ model Product {
   maxStock    Decimal? @db.Decimal(12, 3)
   tracksBatches Boolean @default(false)
 
-  isActive    Boolean   @default(true)
-  attributes  Json      @default("{}")
+  isActive        Boolean   @default(true)
+  attributes      Json      @default("{}")
+  sharedProductId String?   @map("shared_product_id")
+  priceOverridden Boolean   @default(false) @map("price_overridden")
 
   parentProductId String?
   parentProduct   Product?  @relation("ProductVariants", fields: [parentProductId], references: [id], onDelete: Cascade)
@@ -1396,9 +1399,11 @@ model ProductPresentation {
   barcode           String?  @db.VarChar(50)
   sku               String?  @db.VarChar(50)
   cost              Decimal? @db.Decimal(12, 4)
-  isDefaultPurchase Boolean  @default(false)
-  sortOrder         Int      @default(0)
-  isActive          Boolean  @default(true)
+  isDefaultPurchase    Boolean  @default(false)
+  sortOrder            Int      @default(0)
+  isActive             Boolean  @default(true)
+  sharedPresentationId String?  @map("shared_presentation_id")
+  priceOverridden      Boolean  @default(false) @map("price_overridden")
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -3342,10 +3347,11 @@ model PresaleTicketEvent {
 
 // 240a / 341a - Empresa y sucursales (Fase 1)
 model Organization {
-  id         String              @id @default(uuid())
-  name       String              @db.VarChar(150)
-  createdAt  DateTime            @default(now()) @map("created_at")
-  updatedAt  DateTime            @updatedAt @map("updated_at")
+  id                   String              @id @default(uuid())
+  name                 String              @db.VarChar(150)
+  sharedCatalogEnabled Boolean             @default(false) @map("shared_catalog_enabled")
+  createdAt            DateTime            @default(now()) @map("created_at")
+  updatedAt            DateTime            @updatedAt @map("updated_at")
 
   businesses Business[]
   owners     OrganizationOwner[]

@@ -1765,6 +1765,9 @@ export class OfflineService {
             : [],
           trackInventory: p.trackStock,
           isRecipe,
+          sharedProductId: (p as any).sharedProductId ?? null,
+          priceOverridden: Boolean((p as any).priceOverridden),
+          isShared: Boolean((p as any).sharedProductId),
           soldQty30d: soldMap.get(p.id) ?? 0,
           ...(business?.tracksBatches
             ? {

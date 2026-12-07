@@ -515,5 +515,20 @@ export class SuperAdminController {
   ) {
     return this.superAdminService.removeOrganizationOwner(id, userId, user);
   }
+
+  // 342a — Activar o previsualizar catálogo compartido del grupo
+  @Post('organizations/:id/shared-catalog')
+  async activateSharedCatalog(
+    @Param('id') id: string,
+    @Query('dryRun') dryRunQuery?: string,
+    @Body() body?: { dryRun?: boolean },
+    @CurrentUser() user?: JwtPayload,
+  ) {
+    const isDryRun =
+      dryRunQuery === 'true' ||
+      dryRunQuery === '1' ||
+      body?.dryRun === true;
+    return this.superAdminService.activateOrganizationSharedCatalog(id, isDryRun, user);
+  }
 }
 
