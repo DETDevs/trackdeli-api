@@ -462,6 +462,14 @@ export class SuperAdminController {
     return this.superAdminService.getOrganization(id);
   }
 
+  @Delete('organizations/:id')
+  async deleteOrganization(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.superAdminService.deleteOrganization(id, user);
+  }
+
   @Patch('businesses/:id/organization')
   async updateBusinessOrganization(
     @Param('id') id: string,

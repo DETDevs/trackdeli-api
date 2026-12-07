@@ -1429,8 +1429,79 @@ export class PosDevicesService {
   }
 
   /**
-   * 326a — Emite el paquete firmado de credenciales offline para una computadora
-   * DESKTOP registrada y activa del negocio.
+   * 341d: Misma regla de acceso a sucursal que AuthService.resolveBranchAccess (341a).
+   */
+  private async canActorAccessBusiness(
+    actor: JwtPayload,
+    targetBiz: { id: string; isActive: boolean; organizationId: string | null },
+  ): Promise<boolean> {
+    if (!targetBiz.isActive) {
+      return false;
+    }
+
+    const actorUser = await this.prisma.user.findUnique({
+      where: { id: actor.sub },
+      select: {
+        id: true,
+        role: true,
+        businessId: true,
+        isActive: true,
+        business: { select: { organizationId: true } },
+      },
+    });
+
+    if (!actorUser || !actorUser.isActive) {
+      return false;
+    }
+
+    if (actorUser.role === UserRole.SUPERADMIN) {
+      return true;
+    }
+
+    if (targetBiz.organizationId) {
+      const ownerRow = await this.prisma.organizationOwner.findUnique({
+        where: {
+          organizationId_userId: {
+            organizationId: targetBiz.organizationId,
+            userId: actorUser.id,
+          },
+        },
+        select: { id: true },
+      });
+      if (ownerRow) {
+        return true;
+      }
+    }
+
+    if (actorUser.businessId === targetBiz.id) {
+      return true;
+    }
+
+    if (
+      actorUser.role === UserRole.ENCARGADO &&
+      targetBiz.organizationId &&
+      actorUser.business?.organizationId === targetBiz.organizationId
+    ) {
+      const access = await this.prisma.userBusinessAccess.findUnique({
+        where: {
+          userId_businessId: {
+            userId: actorUser.id,
+            businessId: targetBiz.id,
+          },
+        },
+        select: { id: true },
+      });
+      if (access) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * 326a / 341d — Emite el paquete firmado de credenciales offline para una computadora
+   * DESKTOP registrada y activa del negocio (o de otra sucursal del mismo grupo sin consumir cupo).
    */
   async getOfflineCredentials(
     businessId: string,
@@ -1445,6 +1516,20 @@ export class PosDevicesService {
         error: 'Forbidden',
         code: 'DEVICE_ID_REQUIRED',
         message: 'Se requiere identificar la computadora para obtener credenciales sin conexión.',
+      });
+    }
+
+    const businessInfo = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: { id: true, name: true, isActive: true, organizationId: true },
+    });
+
+    if (!businessInfo || !(await this.canActorAccessBusiness(actor, businessInfo))) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'BRANCH_ACCESS_DENIED',
+        message: 'No tenés acceso a esta sucursal.',
       });
     }
 
@@ -1482,7 +1567,28 @@ export class PosDevicesService {
       });
     }
 
-    const device = await this.prisma.posDevice.findUnique({
+    // 341d: Si el negocio pertenece a un grupo, un equipo revocado en cualquier sucursal del grupo queda bloqueado
+    if (businessInfo.organizationId) {
+      const revokedInOrg = await this.prisma.posDevice.findFirst({
+        where: {
+          deviceId: cleanDeviceId,
+          status: PosDeviceStatus.REVOKED,
+          business: { organizationId: businessInfo.organizationId },
+        },
+        select: { id: true, businessId: true },
+      });
+
+      if (revokedInOrg) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'DEVICE_REVOKED',
+          message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
+        });
+      }
+    }
+
+    const localDevice = await this.prisma.posDevice.findUnique({
       where: {
         businessId_deviceId: {
           businessId,
@@ -1491,21 +1597,50 @@ export class PosDevicesService {
       },
     });
 
-    if (!device || device.category !== 'DESKTOP') {
+    let device = localDevice;
+    let isCrossBranchDevice = false;
+
+    if (localDevice) {
+      if (localDevice.category !== 'DESKTOP') {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'DEVICE_NOT_REGISTERED',
+          message: 'Esta computadora no está registrada en este negocio.',
+        });
+      }
+      if (localDevice.status !== PosDeviceStatus.ACTIVE) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'DEVICE_REVOKED',
+          message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
+        });
+      }
+    } else if (businessInfo.organizationId) {
+      // 341d: Aceptar equipo DESKTOP activo registrado en otra sucursal del mismo grupo sin crear registro ni consumir cupo en destino
+      const groupDevice = await this.prisma.posDevice.findFirst({
+        where: {
+          deviceId: cleanDeviceId,
+          category: 'DESKTOP',
+          status: PosDeviceStatus.ACTIVE,
+          business: { organizationId: businessInfo.organizationId },
+        },
+        orderBy: [{ firstSeenAt: 'asc' }, { createdAt: 'asc' }],
+      });
+
+      if (groupDevice) {
+        device = groupDevice;
+        isCrossBranchDevice = true;
+      }
+    }
+
+    if (!device) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
         code: 'DEVICE_NOT_REGISTERED',
         message: 'Esta computadora no está registrada en este negocio.',
-      });
-    }
-
-    if (device.status !== PosDeviceStatus.ACTIVE) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'Forbidden',
-        code: 'DEVICE_REVOKED',
-        message: 'Este dispositivo ha sido revocado. Contacta al administrador para reactivarlo.',
       });
     }
 
@@ -1548,7 +1683,7 @@ export class PosDevicesService {
       UserRole.VENDEDOR,
     ];
 
-    const [localUsers, businessInfo, policies] = await Promise.all([
+    const [localUsers, policies] = await Promise.all([
       this.prisma.user.findMany({
         where: {
           businessId,
@@ -1564,14 +1699,10 @@ export class PosDevicesService {
         },
         orderBy: [{ role: 'asc' }, { name: 'asc' }],
       }),
-      this.prisma.business.findUnique({
-        where: { id: businessId },
-        select: { id: true, name: true, organizationId: true },
-      }),
       this.policiesService.get(businessId),
     ]);
 
-    // Incluir encargados activos con acceso multi-sucursal a este negocio
+    // Incluir usuarios locales, dueños del grupo (rol efectivo ENCARGADO) y usuarios con acceso por user_business_access (con su rol efectivo)
     const usersById = new Map<
       string,
       { id: string; name: string; email: string; role: UserRole; pinHash: string | null }
@@ -1580,31 +1711,68 @@ export class PosDevicesService {
       usersById.set(u.id, u);
     }
 
-    if (businessInfo?.organizationId) {
-      const accesses = await this.prisma.userBusinessAccess.findMany({
-        where: {
-          businessId,
-          user: {
-            isActive: true,
-            role: UserRole.ENCARGADO,
-            business: { organizationId: businessInfo.organizationId },
+    if (businessInfo.organizationId) {
+      const [orgOwners, accesses] = await Promise.all([
+        this.prisma.organizationOwner.findMany({
+          where: {
+            organizationId: businessInfo.organizationId,
+            user: { isActive: true },
           },
-        },
-        include: {
-          user: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              role: true,
-              pinHash: true,
+          include: {
+            user: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+                pinHash: true,
+              },
             },
           },
-        },
-      });
+        }),
+        this.prisma.userBusinessAccess.findMany({
+          where: {
+            businessId,
+            user: {
+              isActive: true,
+              role: UserRole.ENCARGADO,
+              business: { organizationId: businessInfo.organizationId },
+            },
+          },
+          include: {
+            user: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+                pinHash: true,
+              },
+            },
+          },
+        }),
+      ]);
+
+      // Dueños del grupo siempre operan con rol efectivo ENCARGADO
+      for (const owner of orgOwners) {
+        if (owner.user) {
+          usersById.set(owner.user.id, {
+            ...owner.user,
+            role: UserRole.ENCARGADO,
+          });
+        }
+      }
+
+      // Usuarios con acceso por user_business_access usando su rol efectivo (sin sobreescribir dueño ni usuario local)
       for (const acc of accesses) {
         if (acc.user && !usersById.has(acc.user.id)) {
-          usersById.set(acc.user.id, acc.user);
+          const effectiveRole = acc.role ?? acc.user.role;
+          if (desktopRoles.includes(effectiveRole)) {
+            usersById.set(acc.user.id, {
+              ...acc.user,
+              role: effectiveRole,
+            });
+          }
         }
       }
     }
@@ -1645,7 +1813,20 @@ export class PosDevicesService {
 
     const maxOfflineDays = Math.min(15, Math.max(1, Number(posSub.maxOfflineDays ?? 3)));
     const offlineCapabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
-    const series = await this.ensureDesktopSeriesPrefix(businessId, device.id);
+    let series: { offlineSeriesPrefix: string; offlineInvoiceCounter: number };
+    if (isCrossBranchDevice) {
+      const homeSeries = await this.ensureDesktopSeriesPrefix(device.businessId, device.id);
+      const maxSeqRow = await this.prisma.sale.aggregate({
+        where: { businessId, offlineSeriesPrefix: homeSeries.offlineSeriesPrefix },
+        _max: { offlineInvoiceSeq: true },
+      });
+      series = {
+        offlineSeriesPrefix: homeSeries.offlineSeriesPrefix,
+        offlineInvoiceCounter: Math.max(1, Number(maxSeqRow._max.offlineInvoiceSeq || 0) + 1),
+      };
+    } else {
+      series = await this.ensureDesktopSeriesPrefix(businessId, device.id);
+    }
     const barcodeBlock = await this.ensureActiveBarcodeBlock(businessId, device.deviceId);
     const issuedAtDate = new Date();
     const expiresAtDate = new Date(issuedAtDate.getTime() + maxOfflineDays * 24 * 60 * 60 * 1000);
@@ -1676,8 +1857,27 @@ export class PosDevicesService {
       'trackdeli-offline-fallback-key';
     const { signatureAlg, signature } = signOfflineCredentialsBundle(signedPayload, signingSecret);
 
+    if (isCrossBranchDevice) {
+      await this.auditService.record({
+        businessId,
+        userId: actor.sub,
+        userRole: actor.role,
+        action: 'OFFLINE_CREDENTIALS_CROSS_BRANCH',
+        entityType: 'PosDevice',
+        entityId: device.id,
+        terminalId: device.deviceId,
+        after: {
+          targetBusinessId: businessId,
+          deviceHomeBusinessId: device.businessId,
+          organizationId: businessInfo.organizationId,
+          usersCount: credentialUsers.length,
+        },
+        reason: 'Credenciales sin conexión entregadas a un equipo registrado en otra sucursal del mismo grupo',
+      });
+    }
+
     this.logger.log(
-      `[getOfflineCredentials] Credenciales emitidas para businessId=${businessId} deviceId=${device.deviceId} users=${credentialUsers.length} maxOfflineDays=${maxOfflineDays}`,
+      `[getOfflineCredentials] Credenciales emitidas para businessId=${businessId} deviceId=${device.deviceId} crossBranch=${isCrossBranchDevice} users=${credentialUsers.length} maxOfflineDays=${maxOfflineDays}`,
     );
 
     return {

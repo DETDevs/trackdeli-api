@@ -87,6 +87,10 @@ export class CreateBusinessSuperAdminDto {
   @IsString()
   industryId?: string;
 
+  @IsOptional()
+  @IsString()
+  organizationId?: string;
+
   @IsString()
   @IsOptional()
   whatsappNumber?: string;
