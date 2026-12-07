@@ -1423,6 +1423,7 @@ export class OfflineService {
           autoUpdatePriceOnPurchase: true,
           twoStepSaleEnabled: true,
           twoStepTicketTtlHours: true,
+          organization: { select: { sharedCatalogEnabled: true } },
         },
       }),
       this.prisma.productFieldDefinition.findMany({
@@ -1708,6 +1709,7 @@ export class OfflineService {
       }));
     }
 
+    const sharedCatalogEnabled = Boolean((business as any)?.organization?.sharedCatalogEnabled);
     const finalSnapshotVersion = latestUpdate.toISOString();
 
     if (since && new Date(since).getTime() >= latestUpdate.getTime()) {
@@ -1721,6 +1723,8 @@ export class OfflineService {
         wholesaleEnabled: business?.wholesaleEnabled ?? false,
         tracks_batches: business?.tracksBatches ?? false,
         tracksBatches: business?.tracksBatches ?? false,
+        shared_catalog_enabled: sharedCatalogEnabled,
+        sharedCatalogEnabled,
         use_list_price: business?.useListPrice ?? false,
         useListPrice: business?.useListPrice ?? false,
         default_markup_pct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
@@ -1744,6 +1748,8 @@ export class OfflineService {
       wholesaleEnabled: business?.wholesaleEnabled ?? false,
       tracks_batches: business?.tracksBatches ?? false,
       tracksBatches: business?.tracksBatches ?? false,
+      shared_catalog_enabled: sharedCatalogEnabled,
+      sharedCatalogEnabled,
       use_list_price: business?.useListPrice ?? false,
       useListPrice: business?.useListPrice ?? false,
       default_markup_pct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,

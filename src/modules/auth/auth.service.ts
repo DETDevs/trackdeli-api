@@ -432,6 +432,9 @@ export class AuthService {
     const b = await this.prisma.business.findUnique({
       where: { id: businessId },
       include: {
+        organization: {
+          select: { id: true, sharedCatalogEnabled: true },
+        },
         memberships: {
           include: { paymentProducts: true },
           orderBy: { endDate: 'desc' },
@@ -468,6 +471,7 @@ export class AuthService {
         salonLabels,
         posVertical: b.posVertical,
         tracksBatches: b.tracksBatches ?? false,
+        sharedCatalogEnabled: Boolean(b.organization?.sharedCatalogEnabled),
         useListPrice: b.useListPrice ?? false,
         defaultMarkupPct: b.defaultMarkupPct != null ? Number(b.defaultMarkupPct) : null,
         autoUpdatePriceOnPurchase: b.autoUpdatePriceOnPurchase ?? false,

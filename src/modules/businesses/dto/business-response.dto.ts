@@ -46,6 +46,7 @@ export class BusinessResponseDto {
   posFooter?: string | null;
 
   tracksBatches?: boolean;
+  sharedCatalogEnabled?: boolean;
   useListPrice?: boolean;
   twoStepSaleEnabled?: boolean;
   twoStepTicketTtlHours?: number;

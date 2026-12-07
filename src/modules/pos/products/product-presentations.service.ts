@@ -257,6 +257,10 @@ export class ProductPresentationsService {
         });
       }
 
+      const priceOverridden = Boolean(
+        dto.priceOverridden ?? dto.price_overridden ?? false,
+      );
+
       return tx.productPresentation.create({
         data: {
           businessId,
@@ -274,6 +278,7 @@ export class ProductPresentationsService {
           cost: dto.cost != null ? new Prisma.Decimal(Number(dto.cost)) : null,
           isDefaultPurchase: Boolean(dto.isDefaultPurchase),
           sortOrder: dto.sortOrder !== undefined ? Number(dto.sortOrder) : 0,
+          priceOverridden,
           isActive: true,
         },
       });

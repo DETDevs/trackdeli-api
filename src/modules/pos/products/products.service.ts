@@ -1108,8 +1108,17 @@ export class ProductsService {
       list_price,
       min_stock,
       supplier_id,
+      priceOverridden: rawPriceOverriddenCamel,
+      price_overridden: rawPriceOverriddenSnake,
       ...productData
     } = dto as any;
+
+    const requestedPriceOverridden =
+      rawPriceOverriddenCamel !== undefined
+        ? Boolean(rawPriceOverriddenCamel)
+        : rawPriceOverriddenSnake !== undefined
+          ? Boolean(rawPriceOverriddenSnake)
+          : false;
 
     if (dto.listPrice !== undefined) productData.listPrice = dto.listPrice;
     if (dto.minStock !== undefined) productData.minStock = dto.minStock;
@@ -1118,6 +1127,7 @@ export class ProductsService {
     const product = await this.prisma.product.create({
       data: {
         ...productData,
+        priceOverridden: requestedPriceOverridden,
         wholesalePrice: rawWholesalePrice != null ? new Prisma.Decimal(rawWholesalePrice) : null,
         wholesaleMinQty: rawWholesaleMinQty != null ? new Prisma.Decimal(rawWholesaleMinQty) : null,
         allowDiscount: rawAllowDiscount !== undefined ? Boolean(rawAllowDiscount) : true,

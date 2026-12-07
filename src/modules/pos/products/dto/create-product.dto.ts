@@ -199,4 +199,12 @@ export class CreateProductDto {
   @IsOptional()
   @IsDateString({}, { message: 'initialExpiryDate debe ser una fecha válida (AAAA-MM-DD o ISO)' })
   initialExpiryDate?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  priceOverridden?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  price_overridden?: boolean;
 }
