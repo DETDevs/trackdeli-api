@@ -208,4 +208,10 @@ export class UpdateProductDto {
   @IsOptional()
   @IsBoolean()
   price_overridden?: boolean;
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  @MaxLength(500, { message: 'El motivo del ajuste no puede superar los 500 caracteres' })
+  stockAdjustmentReason?: string;
 }

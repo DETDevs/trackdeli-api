@@ -5,11 +5,13 @@ import {
   Get,
   Param,
   Patch,
+  Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
+import { RolesGuard } from '../../../common/guards/roles.guard';
 import { PosPermissionsGuard } from '../permissions/permissions.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
@@ -20,12 +22,27 @@ import { resolveBusinessId } from '../pos.utils';
 import { BatchesService } from './batches.service';
 import { GetExpiringBatchesDto } from './dto/get-expiring-batches.dto';
 import { UpdateBatchDto } from './dto/update-batch.dto';
+import { RegularizeBatchDto } from './dto/regularize-batch.dto';
 
 @SkipMembershipCheck()
-@UseGuards(JwtAuthGuard, PosGuard, PosPermissionsGuard)
-@Controller('pos/inventory/batches')
+@UseGuards(JwtAuthGuard, PosGuard, RolesGuard, PosPermissionsGuard)
+@Controller(['pos/inventory/batches', 'pos/batches'])
 export class BatchesController {
   constructor(private readonly batchesService: BatchesService) {}
+
+  /**
+   * GET /pos/batches/mismatches (y alias /pos/inventory/batches/mismatches)
+   * Lista productos con control de lotes donde Product.stock != SUM(ProductBatch.quantity).
+   */
+  @Get('mismatches')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async getMismatches(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    const businessId = resolveBusinessId(user, qBid);
+    return this.batchesService.getMismatches(businessId);
+  }
 
   /**
    * GET /pos/inventory/batches/expiring?days=30|60|90
@@ -75,5 +92,34 @@ export class BatchesController {
     }
     const businessId = resolveBusinessId(user, qBid);
     return this.batchesService.getBatchesByProduct(businessId, productId);
+  }
+}
+
+@SkipMembershipCheck()
+@UseGuards(JwtAuthGuard, PosGuard, RolesGuard, PosPermissionsGuard)
+@Controller('pos/products/:id/batches')
+export class ProductBatchesController {
+  constructor(private readonly batchesService: BatchesService) {}
+
+  /**
+   * POST /pos/products/:id/batches/regularize
+   * Regulariza el desfase entre Product.stock y la suma de lotes del producto.
+   */
+  @Post('regularize')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async regularize(
+    @Param('id') productId: string,
+    @Body() dto: RegularizeBatchDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    const businessId = resolveBusinessId(user, qBid);
+    return this.batchesService.regularizeProductBatches(
+      businessId,
+      productId,
+      dto,
+      user.sub,
+      user.role,
+    );
   }
 }

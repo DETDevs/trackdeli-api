@@ -391,8 +391,19 @@ export class InventoryService {
           false,
           unitRow?.allowsDecimals,
         );
+        const business = await tx.business.findUnique({
+          where: { id: businessId },
+          select: { id: true, tracksBatches: true },
+        });
+        const isTracked = this.batchesService.isTracked(business, product);
+
         const stockBefore = Number(product.stock);
-        const qtyDelta = round3(validCounted - stockBefore);
+        const batchesSum = isTracked
+          ? await this.batchesService.getBatchesSum(tx, businessId, product.id)
+          : stockBefore;
+        const qtyDelta = isTracked
+          ? round3(validCounted - batchesSum)
+          : round3(validCounted - stockBefore);
         const stockAfter = validCounted;
 
         if (stockAfter < 0 && !policies.allowNegativeStock) {
@@ -417,22 +428,20 @@ export class InventoryService {
           });
         }
 
-        const business = await tx.business.findUnique({
-          where: { id: businessId },
-          select: { id: true, tracksBatches: true },
-        });
-        const isTracked = this.batchesService.isTracked(business, product);
-
         let batchIdForMovement: string | null = null;
         if (isTracked) {
-          const adjRes = await this.batchesService.adjust(tx, {
-            businessId,
-            productId: product.id,
-            delta: qtyDelta,
-            type: InventoryAdjustmentType.COUNT,
-          });
-          if (adjRes) {
-            batchIdForMovement = adjRes.batchId;
+          if (qtyDelta !== 0) {
+            const adjRes = await this.batchesService.adjust(tx, {
+              businessId,
+              productId: product.id,
+              delta: qtyDelta,
+              type: InventoryAdjustmentType.COUNT,
+            });
+            if (adjRes) {
+              batchIdForMovement = adjRes.batchId;
+            }
+          } else {
+            await this.batchesService.syncProductStock(tx, product.id);
           }
         } else {
           await tx.product.update({

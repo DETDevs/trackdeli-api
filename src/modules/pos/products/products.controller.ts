@@ -208,7 +208,7 @@ export class ProductsController {
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
   ) {
-    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub);
+    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub, user?.role);
   }
 
   @Put(":id")
@@ -219,7 +219,7 @@ export class ProductsController {
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
   ) {
-    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub);
+    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub, user?.role);
   }
 
   @Delete(":id")

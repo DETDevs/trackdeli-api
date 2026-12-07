@@ -1145,21 +1145,53 @@ export class ProductsImportService {
                   batchId,
                 },
               });
-            } else if (business?.tracksBatches && p.tracksBatches && item.lotNumber) {
+            } else if (business?.tracksBatches && p.tracksBatches) {
               const currentStock = Number(p.stock);
               if (currentStock > 0) {
-                const existingBatch = await tx.productBatch.findFirst({
-                  where: { businessId, productId: p.id, batchNumber: item.lotNumber },
-                });
-                if (!existingBatch) {
-                  await this.batchesService.receive(tx, {
-                    businessId,
-                    productId: p.id,
-                    batchNumber: item.lotNumber,
-                    expiryDate: item.expiryDate,
-                    qty: currentStock,
-                    cost: p.cost ? Number(p.cost) : null,
-                  });
+                const batchesSum = await this.batchesService.getBatchesSum(
+                  tx,
+                  businessId,
+                  p.id,
+                );
+                const diff = Math.round((currentStock - batchesSum) * 1000) / 1000;
+                if (diff > 0) {
+                  if (item.lotNumber) {
+                    const batch = await this.batchesService.receive(tx, {
+                      businessId,
+                      productId: p.id,
+                      batchNumber: item.lotNumber,
+                      expiryDate: item.expiryDate,
+                      qty: diff,
+                      cost: p.cost ? Number(p.cost) : null,
+                    });
+                    await tx.stockMovement.create({
+                      data: {
+                        businessId,
+                        productId: p.id,
+                        userId,
+                        type: StockMovementType.INITIAL,
+                        quantity: diff,
+                        stockBefore: currentStock,
+                        stockAfter: currentStock,
+                        concept: `Importación de catálogo (lote inicial ${batch.batchNumber})`,
+                        batchId: batch.id,
+                      },
+                    });
+                  } else {
+                    await this.batchesService.ensureInitialBatch(
+                      tx,
+                      businessId,
+                      p.id,
+                      currentStock,
+                      p.cost ? Number(p.cost) : null,
+                      undefined,
+                      {
+                        userId,
+                        recordMovement: true,
+                        concept: 'Importación de catálogo (activación de lotes)',
+                      },
+                    );
+                  }
                 }
               }
             }

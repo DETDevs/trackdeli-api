@@ -2322,6 +2322,7 @@ WHERE a."customerId" = c."id"
       await this.ensureMultiBranchPhase1Schema();
       await this.ensureDeviceBranchSeriesSchema();
       await this.ensureSharedCatalogSchema();
+      await this.ensureInventoryTrackingBatchSchema();
       await this.ensureCommercialAgreementsSchema();
       await this.ensureCommercial302aSchema();
       await this.ensureBarcodeSequenceSchema();
@@ -4392,6 +4393,26 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 342a - Advertencia sincronizando esquema catálogo compartido: ${err.message}`);
+    }
+  }
+
+  /**
+   * 344b - Rastreo de inventario y cuadre de lotes:
+   * - Agrega valor REGULARIZACION al enum StockMovementType.
+   * DDL idempotente con advisory lock 340008.
+   */
+  private async ensureInventoryTrackingBatchSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340008)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'REGULARIZACION';
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340008)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 344b - Advertencia sincronizando enum StockMovementType.REGULARIZACION: ${err.message}`);
     }
   }
 

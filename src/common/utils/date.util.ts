@@ -383,7 +383,7 @@ export function resolveBusinessDateRange(
 /**
  * Retorna el filtro `{ gte?: Date, lte?: Date }` para Prisma WhereInput interpretando from y to en la zona del negocio.
  * Si no se especifica ni from ni to, retorna `{}` vacío.
- * Si se especifica solo from, cubre todo el día local de from.
+ * Si se especifica solo from (sin to), cubre desde el inicio del día local de from hasta el fin del día de hoy.
  * Si se especifica solo to, cubre todo el día local de to.
  */
 export function buildBusinessDateRange(
@@ -394,6 +394,19 @@ export function buildBusinessDateRange(
   const cleanFrom = from?.trim();
   const cleanTo = to?.trim();
   if (!cleanFrom && !cleanTo) return {};
+
+  if (cleanFrom && !cleanTo) {
+    const startDate = getStartOfDayInTimezone(cleanFrom, timezone);
+    if (isNaN(startDate.getTime())) {
+      throw new BadRequestException('Formato de fecha inválido');
+    }
+    const todayStr = formatDateInTimezone(new Date(), timezone);
+    const endDate = getEndOfDayInTimezone(todayStr, timezone);
+    if (startDate > endDate) {
+      return { gte: startDate };
+    }
+    return { gte: startDate, lte: endDate };
+  }
 
   const range = resolveBusinessDateRange({ from: cleanFrom, to: cleanTo, timezone });
   return { gte: range.startDate, lte: range.endDate };

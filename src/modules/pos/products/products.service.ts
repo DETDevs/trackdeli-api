@@ -6,7 +6,7 @@ import {
   UnprocessableEntityException,
   Logger,
 } from "@nestjs/common";
-import { BusinessProductType, PosVertical, Prisma, ProductFieldDataType, StockMovementType, UserRole } from "@prisma/client";
+import { BusinessProductType, InventoryAdjustmentType, PosVertical, Prisma, ProductFieldDataType, StockMovementType, UserRole } from "@prisma/client";
 import { PrismaService } from "../../../prisma/prisma.service";
 import { AuditService } from "../audit/audit.service";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
@@ -1227,7 +1227,13 @@ export class ProductsService {
     };
   }
 
-  async update(id: string, dto: UpdateProductDto, businessId: string, userId?: string) {
+  async update(
+    id: string,
+    dto: UpdateProductDto,
+    businessId: string,
+    userId?: string,
+    userRole?: string,
+  ) {
     const product = await this.prisma.product.findFirst({ where: { id, businessId } });
     if (!product) throw new NotFoundException("Producto no encontrado");
 
@@ -1236,6 +1242,7 @@ export class ProductsService {
       select: {
         wholesaleEnabled: true,
         useListPrice: true,
+        tracksBatches: true,
         industry: { select: { code: true } },
       },
     });
@@ -1340,18 +1347,7 @@ export class ProductsService {
     }
 
     if (dto.tracksBatches !== undefined) {
-      if (dto.tracksBatches === true && !product.tracksBatches) {
-        const currentStock = Number(product.stock);
-        if (currentStock > 0) {
-          await this.batchesService.ensureInitialBatch(
-            this.prisma,
-            businessId,
-            product.id,
-            currentStock,
-            product.cost != null ? Number(product.cost) : null,
-          );
-        }
-      } else if (dto.tracksBatches === false && product.tracksBatches) {
+      if (dto.tracksBatches === false && product.tracksBatches) {
         const activeBatchesCount = await this.prisma.productBatch.count({
           where: { businessId, productId: product.id, quantity: { gt: 0 } },
         });
@@ -1389,6 +1385,7 @@ export class ProductsService {
       min_stock,
       supplier_id,
       stock: _rawStock,
+      stockAdjustmentReason: rawStockAdjustmentReason,
       priceOverridden: rawPriceOverriddenCamel,
       price_overridden: rawPriceOverriddenSnake,
       ...updateData
@@ -1517,6 +1514,14 @@ export class ProductsService {
     }
 
     this.logger.log(`[update] id=${id} businessId=${businessId}`);
+    const effectiveTracksBatches =
+      dto.tracksBatches !== undefined ? dto.tracksBatches : product.tracksBatches;
+    const isCurrentlyTracked = this.batchesService.isTracked(business, product);
+    const willBeTracked = this.batchesService.isTracked(business, {
+      tracksBatches: effectiveTracksBatches,
+    });
+    const isActivatingBatches = dto.tracksBatches === true && !product.tracksBatches;
+
     const updated = await this.prisma.$transaction(async (tx) => {
       let lockedStockBefore: number | null = null;
       let lockedStockDiff = 0;
@@ -1525,7 +1530,10 @@ export class ProductsService {
         product.cost != null ? new Prisma.Decimal(product.cost.toString()) : null;
       const txUpdateData: any = { ...updateData };
 
-      if (!product.isVariantParent && requestedStock !== undefined) {
+      const needsStockLock =
+        (!product.isVariantParent && requestedStock !== undefined) || isActivatingBatches;
+
+      if (needsStockLock) {
         const lockedRows = await tx.$queryRaw<
           Array<{ stock: Prisma.Decimal; trackStock: boolean; cost: Prisma.Decimal | null }>
         >`
@@ -1541,12 +1549,33 @@ export class ProductsService {
         lockedTrackStock = trackStock ?? lockedRows[0].trackStock;
         lockedCost =
           lockedRows[0].cost != null ? new Prisma.Decimal(lockedRows[0].cost.toString()) : null;
-        lockedStockDiff = round3(requestedStock - lockedStockBefore);
 
-        if (lockedStockDiff > 0) {
-          txUpdateData.stock = { increment: lockedStockDiff };
-        } else if (lockedStockDiff < 0) {
-          txUpdateData.stock = { decrement: round3(Math.abs(lockedStockDiff)) };
+        if (!product.isVariantParent && requestedStock !== undefined) {
+          lockedStockDiff = round3(requestedStock - lockedStockBefore);
+
+          if (lockedStockDiff !== 0) {
+            if (isCurrentlyTracked || willBeTracked) {
+              throw new UnprocessableEntityException({
+                statusCode: 422,
+                error: 'Unprocessable Entity',
+                code: 'BATCH_PRODUCT_DIRECT_STOCK_EDIT_FORBIDDEN',
+                message:
+                  'Este producto controla lotes. Para cambiar el stock usá Compras, Ajuste de inventario o Regularizar lotes.',
+              });
+            }
+
+            if (!userId || !userId.trim() || userId === 'system') {
+              throw new BadRequestException(
+                'Se requiere un usuario autenticado para registrar el cambio de stock.',
+              );
+            }
+
+            if (lockedStockDiff > 0) {
+              txUpdateData.stock = { increment: lockedStockDiff };
+            } else {
+              txUpdateData.stock = { decrement: round3(Math.abs(lockedStockDiff)) };
+            }
+          }
         }
       }
 
@@ -1563,23 +1592,74 @@ export class ProductsService {
         },
       });
 
+      if (isActivatingBatches && lockedStockBefore !== null && lockedStockBefore > 0 && saved.trackStock) {
+        await this.batchesService.ensureInitialBatch(
+          tx,
+          businessId,
+          product.id,
+          lockedStockBefore,
+          saved.cost != null ? Number(saved.cost) : null,
+          undefined,
+          {
+            userId: userId && userId !== 'system' ? userId : undefined,
+            recordMovement: true,
+            concept: 'Activación de control de lotes (lote inicial)',
+          },
+        );
+      }
+
       if (
         !product.isVariantParent &&
         lockedStockBefore !== null &&
         lockedStockDiff !== 0 &&
         lockedTrackStock
       ) {
+        const stockAfter = round3(lockedStockBefore + lockedStockDiff);
+        const adjustmentReason =
+          typeof rawStockAdjustmentReason === 'string' && rawStockAdjustmentReason.trim()
+            ? rawStockAdjustmentReason.trim()
+            : 'Edición manual desde ficha de producto';
+
+        const adjustment = await tx.inventoryAdjustment.create({
+          data: {
+            businessId,
+            productId: product.id,
+            type: InventoryAdjustmentType.CORRECTION,
+            qtyDelta: lockedStockDiff,
+            reason: adjustmentReason,
+            notes: null,
+            userId: userId!,
+            approvedById: null,
+            costAtTime: lockedCost,
+          },
+        });
+
         await tx.stockMovement.create({
           data: {
             businessId,
             productId: product.id,
-            userId: userId || 'system',
+            userId: userId!,
             type: StockMovementType.AJUSTE,
             quantity: lockedStockDiff,
             stockBefore: lockedStockBefore,
-            stockAfter: round3(lockedStockBefore + lockedStockDiff),
+            stockAfter,
             cost: lockedCost,
-            concept: 'Edición manual de producto',
+            concept: adjustmentReason,
+            reference: adjustment.id,
+          },
+        });
+
+        await tx.posAuditLog.create({
+          data: {
+            businessId,
+            userId: userId!,
+            userRole: userRole || 'ENCARGADO',
+            action: 'PRODUCT_STOCK_MANUAL_EDIT',
+            entityType: 'Product',
+            entityId: product.id,
+            before: { stock: lockedStockBefore },
+            after: { stock: stockAfter, qtyDelta: lockedStockDiff },
+            reason: adjustmentReason,
           },
         });
       }
