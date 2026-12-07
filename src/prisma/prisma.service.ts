@@ -2320,6 +2320,7 @@ WHERE a."customerId" = c."id"
       await this.ensureDeviceCashRegisterSchema();
       await this.ensureMultiBranchSchema();
       await this.ensureMultiBranchPhase1Schema();
+      await this.ensureDeviceBranchSeriesSchema();
       await this.ensureCommercialAgreementsSchema();
       await this.ensureCommercial302aSchema();
       await this.ensureBarcodeSequenceSchema();
@@ -4282,6 +4283,48 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 341a - Advertencia sincronizando esquema sucursales fase 1: ${err.message}`);
+    }
+  }
+
+  /**
+   * 341g - Serie offline propia (V1, V2, ...) para equipos registrados en otra sucursal del grupo:
+   * - Tabla pos_device_branch_series con UNIQUE(businessId, deviceId) y UNIQUE(businessId, offlineSeriesPrefix)
+   * DDL idempotente con advisory lock 340007.
+   */
+  private async ensureDeviceBranchSeriesSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340007)`);
+      try {
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_device_branch_series" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "deviceId" VARCHAR(100) NOT NULL,
+            "homeBusinessId" TEXT NOT NULL,
+            "offlineSeriesPrefix" VARCHAR(16) NOT NULL,
+            "offlineInvoiceCounter" INTEGER NOT NULL DEFAULT 1,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_device_branch_series_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_device_branch_series_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_device_branch_series_homeBusinessId_fkey" FOREIGN KEY ("homeBusinessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_device_branch_series_businessId_deviceId_key" UNIQUE ("businessId", "deviceId"),
+            CONSTRAINT "pos_device_branch_series_businessId_offlineSeriesPrefix_key" UNIQUE ("businessId", "offlineSeriesPrefix")
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_device_branch_series_businessId_idx" ON "pos_device_branch_series"("businessId");
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_device_branch_series_homeBusinessId_idx" ON "pos_device_branch_series"("homeBusinessId");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340007)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 341g - Advertencia sincronizando esquema pos_device_branch_series: ${err.message}`);
     }
   }
 

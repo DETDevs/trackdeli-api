@@ -416,10 +416,12 @@ model Business {
   pedidosYaRequireOrderNumber  Boolean                 @default(true)
   pedidosYaSettlements         PedidosYaSettlement[]
 
-  // 240a - Empresa y sucursales
+  // 240a / 341g - Empresa, sucursales y series de equipos visitantes
   organizationId               String?                 @map("organization_id")
   organization                 Organization?           @relation(fields: [organizationId], references: [id])
   userBusinessAccesses         UserBusinessAccess[]
+  visitorDeviceSeries          PosDeviceBranchSeries[] @relation("BranchSeriesTarget")
+  homeDeviceBranchSeries       PosDeviceBranchSeries[] @relation("BranchSeriesHome")
 
   // 244a - Acuerdo comercial por negocio
   commercialAgreement          BusinessCommercialAgreement?
@@ -3382,6 +3384,26 @@ model UserBusinessAccess {
   @@index([userId])
   @@index([businessId])
   @@map("user_business_access")
+}
+
+// 341g - Serie y correlativo offline propios para equipos registrados en otra sucursal del grupo
+model PosDeviceBranchSeries {
+  id                    String   @id @default(uuid())
+  businessId            String
+  business              Business @relation("BranchSeriesTarget", fields: [businessId], references: [id], onDelete: Cascade)
+  deviceId              String   @db.VarChar(100)
+  homeBusinessId        String
+  homeBusiness          Business @relation("BranchSeriesHome", fields: [homeBusinessId], references: [id], onDelete: Cascade)
+  offlineSeriesPrefix   String   @db.VarChar(16)
+  offlineInvoiceCounter Int      @default(1)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([businessId, deviceId])
+  @@unique([businessId, offlineSeriesPrefix])
+  @@index([businessId])
+  @@index([homeBusinessId])
+  @@map("pos_device_branch_series")
 }
 
 // 244a - Acuerdo comercial por negocio

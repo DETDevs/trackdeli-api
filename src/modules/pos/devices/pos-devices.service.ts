@@ -510,6 +510,361 @@ export class PosDevicesService {
     });
   }
 
+  /**
+   * 341g: Garantiza una serie offline propia (V1, V2, ...) para un equipo registrado
+   * en otra sucursal del grupo cuando opera en `businessId`, sin crear fila en `pos_devices`
+   * ni consumir cupo de equipos. Usa el mismo advisory lock de serie del negocio destino.
+   */
+  async ensureVisitorBranchSeries(
+    businessId: string,
+    deviceId: string,
+    homeBusinessId: string,
+    actor: JwtPayload,
+  ): Promise<{
+    id: string;
+    offlineSeriesPrefix: string;
+    offlineInvoiceCounter: number;
+  }> {
+    const res = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:device_series`}))`;
+
+      const existing = await tx.posDeviceBranchSeries.findUnique({
+        where: {
+          businessId_deviceId: {
+            businessId,
+            deviceId,
+          },
+        },
+      });
+
+      if (existing) {
+        const maxSeqRow = await tx.sale.aggregate({
+          where: {
+            businessId,
+            offlineSeriesPrefix: existing.offlineSeriesPrefix,
+          },
+          _max: { offlineInvoiceSeq: true },
+        });
+        const nextCounter = Math.max(
+          1,
+          Number(existing.offlineInvoiceCounter || 1),
+          Number(maxSeqRow._max.offlineInvoiceSeq || 0) + 1,
+        );
+        if (
+          nextCounter !== existing.offlineInvoiceCounter ||
+          existing.homeBusinessId !== homeBusinessId
+        ) {
+          await tx.posDeviceBranchSeries.update({
+            where: { id: existing.id },
+            data: {
+              offlineInvoiceCounter: nextCounter,
+              homeBusinessId,
+            },
+          });
+        }
+        return {
+          id: existing.id,
+          offlineSeriesPrefix: existing.offlineSeriesPrefix,
+          offlineInvoiceCounter: nextCounter,
+          created: false,
+        };
+      }
+
+      const [localPrefixes, visitorPrefixes] = await Promise.all([
+        tx.posDevice.findMany({
+          where: { businessId, offlineSeriesPrefix: { not: null } },
+          select: { offlineSeriesPrefix: true },
+        }),
+        tx.posDeviceBranchSeries.findMany({
+          where: { businessId },
+          select: { offlineSeriesPrefix: true },
+        }),
+      ]);
+
+      const used = new Set<string>();
+      for (const row of localPrefixes) {
+        if (row.offlineSeriesPrefix) {
+          used.add(row.offlineSeriesPrefix.trim().toUpperCase());
+        }
+      }
+      for (const row of visitorPrefixes) {
+        if (row.offlineSeriesPrefix) {
+          used.add(row.offlineSeriesPrefix.trim().toUpperCase());
+        }
+      }
+
+      let nextNum = 1;
+      while (used.has(`V${nextNum}`)) {
+        nextNum += 1;
+      }
+      const assigned = `V${nextNum}`;
+
+      const maxSeqRow = await tx.sale.aggregate({
+        where: { businessId, offlineSeriesPrefix: assigned },
+        _max: { offlineInvoiceSeq: true },
+      });
+      const initialCounter = Math.max(1, Number(maxSeqRow._max.offlineInvoiceSeq || 0) + 1);
+
+      const created = await tx.posDeviceBranchSeries.create({
+        data: {
+          businessId,
+          deviceId,
+          homeBusinessId,
+          offlineSeriesPrefix: assigned,
+          offlineInvoiceCounter: initialCounter,
+        },
+      });
+
+      return {
+        id: created.id,
+        offlineSeriesPrefix: created.offlineSeriesPrefix,
+        offlineInvoiceCounter: created.offlineInvoiceCounter,
+        created: true,
+      };
+    });
+
+    if (res.created) {
+      await this.auditService.record({
+        businessId,
+        userId: actor.sub,
+        userRole: actor.role,
+        action: 'VISITOR_DEVICE_SERIES_ASSIGNED',
+        entityType: 'PosDeviceBranchSeries',
+        entityId: res.id,
+        terminalId: deviceId,
+        after: {
+          deviceId,
+          homeBusinessId,
+          targetBusinessId: businessId,
+          offlineSeriesPrefix: res.offlineSeriesPrefix,
+          offlineInvoiceCounter: res.offlineInvoiceCounter,
+        },
+        reason: `Serie visitante ${res.offlineSeriesPrefix} asignada para equipo registrado en otra sucursal del grupo`,
+      });
+    }
+
+    return {
+      id: res.id,
+      offlineSeriesPrefix: res.offlineSeriesPrefix,
+      offlineInvoiceCounter: res.offlineInvoiceCounter,
+    };
+  }
+
+  /**
+   * 341g: Resuelve y valida un equipo DESKTOP para sync/operaciones offline en `businessId`.
+   * - Si está en `pos_devices` de `businessId`: flujo habitual (serie C...).
+   * - Si no está en `pos_devices` de `businessId`: se acepta solo si existe su fila en
+   *   `pos_device_branch_series` para `businessId`, sigue activo (y no revocado en ninguna
+   *   sucursal del grupo) en su `homeBusinessId`, ambas sucursales siguen en el mismo grupo
+   *   y la sesión tiene acceso válido a `businessId`.
+   */
+  async resolveOfflineSyncDevice(
+    businessId: string,
+    actor: JwtPayload,
+    rawDeviceId: string,
+    rawDeviceSecret?: string,
+  ): Promise<{
+    device: {
+      id: string;
+      businessId: string;
+      deviceId: string;
+      name: string;
+      status: PosDeviceStatus;
+      secretHash: string | null;
+    };
+    isVisitor: boolean;
+    branchSeriesId: string | null;
+    offlineSeriesPrefix: string;
+    offlineInvoiceCounter: number;
+  }> {
+    const cleanDeviceId = (rawDeviceId || '').trim();
+    if (!cleanDeviceId) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_ID_REQUIRED',
+        message: 'Se requiere identificar la computadora para sincronizar.',
+      });
+    }
+
+    const businessInfo = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: { id: true, isActive: true, organizationId: true },
+    });
+
+    if (!businessInfo || !(await this.canActorAccessBusiness(actor, businessInfo))) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'BRANCH_ACCESS_DENIED',
+        message: 'No tenés acceso a esta sucursal.',
+      });
+    }
+
+    // Un equipo revocado en cualquier sucursal del grupo queda bloqueado
+    if (businessInfo.organizationId) {
+      const revokedInOrg = await this.prisma.posDevice.findFirst({
+        where: {
+          deviceId: cleanDeviceId,
+          status: PosDeviceStatus.REVOKED,
+          business: { organizationId: businessInfo.organizationId },
+        },
+        select: { id: true },
+      });
+      if (revokedInOrg) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'DEVICE_REVOKED',
+          message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
+        });
+      }
+    }
+
+    const localDevice = await this.prisma.posDevice.findUnique({
+      where: {
+        businessId_deviceId: {
+          businessId,
+          deviceId: cleanDeviceId,
+        },
+      },
+    });
+
+    const cleanSecret = (rawDeviceSecret || '').trim();
+
+    if (localDevice) {
+      if (localDevice.category !== 'DESKTOP') {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'DEVICE_NOT_REGISTERED',
+          message: 'Esta computadora no está registrada en este negocio.',
+        });
+      }
+      if (localDevice.status !== PosDeviceStatus.ACTIVE) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'DEVICE_REVOKED',
+          message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
+        });
+      }
+      if (cleanSecret && localDevice.secretHash) {
+        const providedHash = hashDeviceSecret(cleanSecret);
+        if (!timingSafeHexEqual(providedHash, localDevice.secretHash)) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: 'INVALID_DEVICE_SECRET',
+            message: 'Las credenciales de esta computadora no son válidas.',
+          });
+        }
+      }
+
+      const series = await this.ensureDesktopSeriesPrefix(businessId, localDevice.id);
+      return {
+        device: localDevice,
+        isVisitor: false,
+        branchSeriesId: null,
+        offlineSeriesPrefix: series.offlineSeriesPrefix,
+        offlineInvoiceCounter: series.offlineInvoiceCounter,
+      };
+    }
+
+    // Equipo visitante: exige fila en pos_device_branch_series + mismo grupo + equipo activo en homeBusinessId
+    if (!businessInfo.organizationId) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_NOT_REGISTERED',
+        message: 'Esta computadora no está registrada en este negocio.',
+      });
+    }
+
+    const branchSeries = await this.prisma.posDeviceBranchSeries.findUnique({
+      where: {
+        businessId_deviceId: {
+          businessId,
+          deviceId: cleanDeviceId,
+        },
+      },
+    });
+
+    if (!branchSeries) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_NOT_REGISTERED',
+        message: 'Esta computadora no está registrada en este negocio.',
+      });
+    }
+
+    const homeBusiness = await this.prisma.business.findUnique({
+      where: { id: branchSeries.homeBusinessId },
+      select: { id: true, isActive: true, organizationId: true },
+    });
+
+    if (
+      !homeBusiness ||
+      !homeBusiness.organizationId ||
+      homeBusiness.organizationId !== businessInfo.organizationId
+    ) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_NOT_REGISTERED',
+        message: 'Esta computadora no está registrada en este negocio.',
+      });
+    }
+
+    const homeDevice = await this.prisma.posDevice.findUnique({
+      where: {
+        businessId_deviceId: {
+          businessId: branchSeries.homeBusinessId,
+          deviceId: cleanDeviceId,
+        },
+      },
+    });
+
+    if (!homeDevice || homeDevice.category !== 'DESKTOP') {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_NOT_REGISTERED',
+        message: 'Esta computadora no está registrada en este negocio.',
+      });
+    }
+
+    if (homeDevice.status !== PosDeviceStatus.ACTIVE) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'DEVICE_REVOKED',
+        message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
+      });
+    }
+
+    if (cleanSecret && homeDevice.secretHash) {
+      const providedHash = hashDeviceSecret(cleanSecret);
+      if (!timingSafeHexEqual(providedHash, homeDevice.secretHash)) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'INVALID_DEVICE_SECRET',
+          message: 'Las credenciales de esta computadora no son válidas.',
+        });
+      }
+    }
+
+    return {
+      device: homeDevice,
+      isVisitor: true,
+      branchSeriesId: branchSeries.id,
+      offlineSeriesPrefix: branchSeries.offlineSeriesPrefix,
+      offlineInvoiceCounter: Math.max(1, Number(branchSeries.offlineInvoiceCounter || 1)),
+    };
+  }
+
   async getBusinessDevices(businessId: string) {
     const devices = await this.prisma.posDevice.findMany({
       where: { businessId, archivedAt: null },
@@ -549,15 +904,24 @@ export class PosDevicesService {
           message: 'La serie de comprobantes debe tener entre 1 y 12 letras o números (por ejemplo, C1 o CAJA1).',
         });
       }
-      const existingPrefix = await this.prisma.posDevice.findFirst({
-        where: {
-          businessId,
-          id: { not: device.id },
-          offlineSeriesPrefix: cleaned,
-        },
-        select: { id: true, name: true },
-      });
-      if (existingPrefix) {
+      const [existingPrefix, existingVisitorPrefix] = await Promise.all([
+        this.prisma.posDevice.findFirst({
+          where: {
+            businessId,
+            id: { not: device.id },
+            offlineSeriesPrefix: cleaned,
+          },
+          select: { id: true, name: true },
+        }),
+        this.prisma.posDeviceBranchSeries.findFirst({
+          where: {
+            businessId,
+            offlineSeriesPrefix: cleaned,
+          },
+          select: { id: true },
+        }),
+      ]);
+      if (existingPrefix || existingVisitorPrefix) {
         throw new ConflictException({
           statusCode: 409,
           error: 'Conflict',
@@ -1815,15 +2179,12 @@ export class PosDevicesService {
     const offlineCapabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
     let series: { offlineSeriesPrefix: string; offlineInvoiceCounter: number };
     if (isCrossBranchDevice) {
-      const homeSeries = await this.ensureDesktopSeriesPrefix(device.businessId, device.id);
-      const maxSeqRow = await this.prisma.sale.aggregate({
-        where: { businessId, offlineSeriesPrefix: homeSeries.offlineSeriesPrefix },
-        _max: { offlineInvoiceSeq: true },
-      });
-      series = {
-        offlineSeriesPrefix: homeSeries.offlineSeriesPrefix,
-        offlineInvoiceCounter: Math.max(1, Number(maxSeqRow._max.offlineInvoiceSeq || 0) + 1),
-      };
+      series = await this.ensureVisitorBranchSeries(
+        businessId,
+        device.deviceId,
+        device.businessId,
+        actor,
+      );
     } else {
       series = await this.ensureDesktopSeriesPrefix(businessId, device.id);
     }
@@ -1977,45 +2338,13 @@ export class PosDevicesService {
       });
     }
 
-    const device = await this.prisma.posDevice.findUnique({
-      where: {
-        businessId_deviceId: {
-          businessId,
-          deviceId: cleanDeviceId,
-        },
-      },
-    });
-
-    if (!device || device.category !== 'DESKTOP') {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'Forbidden',
-        code: 'DEVICE_NOT_REGISTERED',
-        message: 'Esta computadora no está registrada en este negocio.',
-      });
-    }
-
-    if (device.status !== PosDeviceStatus.ACTIVE) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'Forbidden',
-        code: 'DEVICE_REVOKED',
-        message: 'Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.',
-      });
-    }
-
-    const cleanHeaderSecret = (rawDeviceSecret || '').trim();
-    if (cleanHeaderSecret && device.secretHash) {
-      const providedHash = hashDeviceSecret(cleanHeaderSecret);
-      if (!timingSafeHexEqual(providedHash, device.secretHash)) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'INVALID_DEVICE_SECRET',
-          message: 'Las credenciales de esta computadora no son válidas.',
-        });
-      }
-    }
+    const resolved = await this.resolveOfflineSyncDevice(
+      businessId,
+      actor,
+      cleanDeviceId,
+      rawDeviceSecret,
+    );
+    const device = resolved.device;
 
     const cleanReqId =
       typeof body?.clientRequestId === 'string' && body.clientRequestId.trim()

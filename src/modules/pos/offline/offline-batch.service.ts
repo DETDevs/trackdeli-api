@@ -158,51 +158,15 @@ export class OfflineBatchService {
       });
     }
 
-    const device = await this.prisma.posDevice.findUnique({
-      where: {
-        businessId_deviceId: {
-          businessId,
-          deviceId: rawDeviceId,
-        },
-      },
-    });
-
-    if (!device || device.category !== "DESKTOP") {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: "Forbidden",
-        code: "DEVICE_NOT_REGISTERED",
-        message: "Esta computadora no está registrada en este negocio.",
-      });
-    }
-
-    if (device.status !== PosDeviceStatus.ACTIVE) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: "Forbidden",
-        code: "DEVICE_REVOKED",
-        message: "Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.",
-      });
-    }
-
-    const cleanSecret = (headerDeviceSecret || "").trim();
-    if (cleanSecret && device.secretHash) {
-      const providedHash = hashDeviceSecret(cleanSecret);
-      if (!timingSafeHexEqual(providedHash, device.secretHash)) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: "Forbidden",
-          code: "INVALID_DEVICE_SECRET",
-          message: "Las credenciales de esta computadora no son válidas.",
-        });
-      }
-    }
-
-    const series = await this.posDevicesService.ensureDesktopSeriesPrefix(
+    const resolvedSyncDevice = await this.posDevicesService.resolveOfflineSyncDevice(
       businessId,
-      device.id,
+      actor,
+      rawDeviceId,
+      headerDeviceSecret,
     );
-    const deviceSeriesPrefix = series.offlineSeriesPrefix;
+    const device = resolvedSyncDevice.device;
+    const deviceSeriesPrefix = resolvedSyncDevice.offlineSeriesPrefix;
+    const visitorBranchSeriesId = resolvedSyncDevice.branchSeriesId;
 
     const capabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
     const policies = await this.policiesService.get(businessId);
@@ -251,6 +215,7 @@ export class OfflineBatchService {
           deviceId: device.deviceId,
           name: device.name,
           offlineSeriesPrefix: deviceSeriesPrefix,
+          branchSeriesId: visitorBranchSeriesId,
         },
         capabilities,
         hasCartera,
@@ -262,12 +227,17 @@ export class OfflineBatchService {
       results.push(result);
     }
 
-    const refreshedDevice = await this.prisma.posDevice.findUnique({
-      where: { id: device.id },
-      select: { offlineSeriesPrefix: true, offlineInvoiceCounter: true },
-    });
-    const nextCounter = Math.max(1, Number(refreshedDevice?.offlineInvoiceCounter || 1));
-    const finalPrefix = refreshedDevice?.offlineSeriesPrefix || deviceSeriesPrefix;
+    const refreshedSeries = visitorBranchSeriesId
+      ? await this.prisma.posDeviceBranchSeries.findUnique({
+          where: { id: visitorBranchSeriesId },
+          select: { offlineSeriesPrefix: true, offlineInvoiceCounter: true },
+        })
+      : await this.prisma.posDevice.findUnique({
+          where: { id: device.id },
+          select: { offlineSeriesPrefix: true, offlineInvoiceCounter: true },
+        });
+    const nextCounter = Math.max(1, Number(refreshedSeries?.offlineInvoiceCounter || 1));
+    const finalPrefix = refreshedSeries?.offlineSeriesPrefix || deviceSeriesPrefix;
 
     this.logger.log(
       `[syncBatch] businessId=${businessId} deviceId=${device.deviceId} totalOps=${results.length} applied=${results.filter((r) => r.status === "APPLIED").length} alreadyApplied=${results.filter((r) => r.status === "ALREADY_APPLIED").length} needsReview=${results.filter((r) => r.status === "NEEDS_REVIEW").length} rejected=${results.filter((r) => r.status === "REJECTED").length}`,
@@ -366,6 +336,24 @@ export class OfflineBatchService {
 
     let belongs =
       found.businessId === businessId || found.role === UserRole.SUPERADMIN;
+    let effectiveRole: UserRole = found.role;
+
+    if (organizationId) {
+      const ownerRow = await tx.organizationOwner.findUnique({
+        where: {
+          organizationId_userId: {
+            organizationId,
+            userId: found.id,
+          },
+        },
+        select: { id: true },
+      });
+      if (ownerRow) {
+        belongs = true;
+        effectiveRole =
+          found.role === UserRole.SUPERADMIN ? UserRole.SUPERADMIN : UserRole.ENCARGADO;
+      }
+    }
 
     if (
       !belongs &&
@@ -375,9 +363,12 @@ export class OfflineBatchService {
     ) {
       const access = await tx.userBusinessAccess.findUnique({
         where: { userId_businessId: { userId: found.id, businessId } },
-        select: { id: true },
+        select: { id: true, role: true },
       });
-      if (access) belongs = true;
+      if (access) {
+        belongs = true;
+        effectiveRole = access.role ?? found.role;
+      }
     }
 
     if (!belongs) {
@@ -391,7 +382,7 @@ export class OfflineBatchService {
       user: {
         id: found.id,
         name: found.name,
-        role: found.role,
+        role: effectiveRole,
         isActive: found.isActive,
       },
       inactiveWarning: !found.isActive,
@@ -419,17 +410,31 @@ export class OfflineBatchService {
     });
 
     if (!approver || !approver.isActive) return null;
-    if (
-      approver.role !== UserRole.ENCARGADO &&
-      approver.role !== UserRole.SUPERADMIN
-    ) {
+
+    if (approver.role === UserRole.SUPERADMIN) {
+      return approver.id;
+    }
+
+    if (organizationId) {
+      const ownerRow = await tx.organizationOwner.findUnique({
+        where: {
+          organizationId_userId: {
+            organizationId,
+            userId: approver.id,
+          },
+        },
+        select: { id: true },
+      });
+      if (ownerRow) {
+        return approver.id;
+      }
+    }
+
+    if (approver.role !== UserRole.ENCARGADO) {
       return null;
     }
 
-    if (
-      approver.role === UserRole.SUPERADMIN ||
-      approver.businessId === businessId
-    ) {
+    if (approver.businessId === businessId) {
       return approver.id;
     }
 
@@ -439,9 +444,15 @@ export class OfflineBatchService {
     ) {
       const access = await tx.userBusinessAccess.findUnique({
         where: { userId_businessId: { userId: approver.id, businessId } },
-        select: { id: true },
+        select: { id: true, role: true },
       });
-      if (access) return approver.id;
+      const effectiveRole = access ? (access.role ?? approver.role) : null;
+      if (
+        effectiveRole === UserRole.ENCARGADO ||
+        effectiveRole === UserRole.SUPERADMIN
+      ) {
+        return approver.id;
+      }
     }
 
     return null;
@@ -520,6 +531,7 @@ export class OfflineBatchService {
       deviceId: string;
       name: string;
       offlineSeriesPrefix: string;
+      branchSeriesId?: string | null;
     };
     capabilities: OfflineCapabilities;
     hasCartera: boolean;
@@ -1126,6 +1138,7 @@ export class OfflineBatchService {
         deviceId: string;
         name: string;
         offlineSeriesPrefix: string;
+        branchSeriesId?: string | null;
       };
       opUser: ResolvedOpUser;
       inactiveWarning: boolean;
@@ -1372,11 +1385,16 @@ export class OfflineBatchService {
     const prefix = device.offlineSeriesPrefix;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:series:${prefix}`}))`;
 
-    const devRow = await tx.posDevice.findUnique({
-      where: { id: device.id },
-      select: { offlineInvoiceCounter: true },
-    });
-    let currentCounter = Math.max(1, Number(devRow?.offlineInvoiceCounter || 1));
+    const counterRow = device.branchSeriesId
+      ? await tx.posDeviceBranchSeries.findUnique({
+          where: { id: device.branchSeriesId },
+          select: { offlineInvoiceCounter: true },
+        })
+      : await tx.posDevice.findUnique({
+          where: { id: device.id },
+          select: { offlineInvoiceCounter: true },
+        });
+    let currentCounter = Math.max(1, Number(counterRow?.offlineInvoiceCounter || 1));
 
     const requestedInvoiceRaw =
       typeof payload.invoiceNumber === "string"
@@ -1446,10 +1464,17 @@ export class OfflineBatchService {
 
     const finalInvoiceNumber = formatOfflineInvoiceNumber(prefix, chosenSeq);
     const nextCounterToPersist = Math.max(currentCounter, chosenSeq + 1);
-    await tx.posDevice.update({
-      where: { id: device.id },
-      data: { offlineInvoiceCounter: nextCounterToPersist },
-    });
+    if (device.branchSeriesId) {
+      await tx.posDeviceBranchSeries.update({
+        where: { id: device.branchSeriesId },
+        data: { offlineInvoiceCounter: nextCounterToPersist },
+      });
+    } else {
+      await tx.posDevice.update({
+        where: { id: device.id },
+        data: { offlineInvoiceCounter: nextCounterToPersist },
+      });
+    }
 
     // ── Pagos ──
     const rawPayments = Array.isArray(payload.payments) ? payload.payments : [];
