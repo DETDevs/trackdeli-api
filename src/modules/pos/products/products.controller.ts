@@ -183,6 +183,23 @@ export class ProductsController {
     return this.service.bulkUpdate(resolveBusinessId(user, qBid), dto, user);
   }
 
+  @Patch(":id/price-override")
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  setPriceOverride(
+    @Param("id") id: string,
+    @Body()
+    body: {
+      priceOverridden: boolean;
+      price?: number;
+      wholesalePrice?: number | null;
+      wholesaleMinQty?: number | null;
+    },
+    @CurrentUser() user: JwtPayload,
+    @Query("businessId") qBid?: string,
+  ) {
+    return this.service.setPriceOverride(id, resolveBusinessId(user, qBid), body, user?.sub);
+  }
+
   @Patch(":id")
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   update(
@@ -191,7 +208,7 @@ export class ProductsController {
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
   ) {
-    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub);
+    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub, user?.role);
   }
 
   @Put(":id")
@@ -202,7 +219,7 @@ export class ProductsController {
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
   ) {
-    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub);
+    return this.service.update(id, dto, resolveBusinessId(user, qBid), user?.sub, user?.role);
   }
 
   @Delete(":id")

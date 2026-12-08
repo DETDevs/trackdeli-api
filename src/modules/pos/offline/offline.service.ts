@@ -25,6 +25,8 @@ import { BusinessProductsService } from "../../business-products/business-produc
 import { BusinessProductType } from "@prisma/client";
 import { calculateSaleTotals, RawSaleItemCalculationInput } from "../sales/utils/sale-calculation.util";
 import { PosPaymentMethod, Prisma, ProductFieldDataType, UserRole } from "@prisma/client";
+import { isCostHiddenRole } from "../../../common/utils/user-hierarchy.util";
+import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
 
 @Injectable()
 export class OfflineService {
@@ -274,19 +276,12 @@ export class OfflineService {
               select: { id: true, businessId: true, isActive: true, role: true },
             });
 
-            let belongsToBusiness = Boolean(offlineUser && offlineUser.businessId === businessId);
-            if (!belongsToBusiness && offlineUser && offlineUser.role === UserRole.ENCARGADO) {
-              const branchAccess = await tx.userBusinessAccess.findUnique({
-                where: {
-                  userId_businessId: {
-                    userId: offlineUser.id,
-                    businessId,
-                  },
-                },
-                select: { id: true },
-              });
-              belongsToBusiness = Boolean(branchAccess);
-            }
+            const access = offlineUser
+              ? await resolveBranchAccess(tx, offlineUser, businessId, {
+                  ignoreInactiveUser: true,
+                })
+              : null;
+            const belongsToBusiness = Boolean(access?.allowed);
 
             if (belongsToBusiness && offlineUser) {
               effectiveCashierId = offlineUser.id;
@@ -1387,7 +1382,8 @@ export class OfflineService {
     };
   }
 
-  async getCatalogSnapshot(businessId: string, since?: string) {
+  async getCatalogSnapshot(businessId: string, since?: string, userRole?: UserRole | string) {
+    const hideCost = isCostHiddenRole(userRole);
     const [categories, products, business, activeFieldsWithOptions, presentationAgg, soldAggs] = await Promise.all([
       this.prisma.category.findMany({
         where: { businessId, isActive: true },
@@ -1423,6 +1419,7 @@ export class OfflineService {
           autoUpdatePriceOnPurchase: true,
           twoStepSaleEnabled: true,
           twoStepTicketTtlHours: true,
+          organization: { select: { sharedCatalogEnabled: true } },
         },
       }),
       this.prisma.productFieldDefinition.findMany({
@@ -1469,26 +1466,56 @@ export class OfflineService {
       (f) => f.dataType === ProductFieldDataType.LIST,
     );
 
-    let batchMap = new Map<string, { activeBatchCount: number; nextExpiryDate: string | null }>();
+    let batchMap = new Map<
+      string,
+      { activeBatchCount: number; nextExpiryDate: string | null; validBatchesStock: number }
+    >();
+    let latestBatchUpdate: Date | null = null;
     if (business?.tracksBatches) {
+      const todayManaguaYmd = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Managua',
+      }).format(new Date());
+
       const batchAggs: any[] = await this.prisma.$queryRaw`
         SELECT
           b."productId",
           COUNT(*)::int AS "activeBatchCount",
-          MIN(b."expiryDate") AS "nextExpiryDate"
+          MIN(b."expiryDate") AS "nextExpiryDate",
+          COALESCE(
+            SUM(
+              CASE
+                WHEN b."expiryDate" IS NULL OR b."expiryDate" >= ${todayManaguaYmd}::date
+                THEN b."quantity"
+                ELSE 0
+              END
+            ),
+            0
+          )::numeric AS "validBatchesStock",
+          MAX(b."updatedAt") AS "latestUpdatedAt"
         FROM pos_product_batches b
-        WHERE b."businessId" = ${businessId} AND b.quantity > 0
+        WHERE b."businessId" = ${businessId} AND b."quantity" > 0
         GROUP BY b."productId";
       `;
       for (const row of batchAggs) {
+        const validStock = Math.round(Number(row.validBatchesStock || 0) * 1000) / 1000;
         batchMap.set(row.productId, {
           activeBatchCount: Number(row.activeBatchCount || 0),
           nextExpiryDate: row.nextExpiryDate ? new Date(row.nextExpiryDate).toISOString().split('T')[0] : null,
+          validBatchesStock: validStock,
         });
+        if (row.latestUpdatedAt) {
+          const dt = new Date(row.latestUpdatedAt);
+          if (!isNaN(dt.getTime()) && (!latestBatchUpdate || dt > latestBatchUpdate)) {
+            latestBatchUpdate = dt;
+          }
+        }
       }
     }
 
     let latestUpdate = new Date(0);
+    if (latestBatchUpdate && latestBatchUpdate > latestUpdate) {
+      latestUpdate = latestBatchUpdate;
+    }
     for (const p of products) {
       if (p.updatedAt > latestUpdate) latestUpdate = p.updatedAt;
     }
@@ -1678,6 +1705,7 @@ export class OfflineService {
       }));
     }
 
+    const sharedCatalogEnabled = Boolean((business as any)?.organization?.sharedCatalogEnabled);
     const finalSnapshotVersion = latestUpdate.toISOString();
 
     if (since && new Date(since).getTime() >= latestUpdate.getTime()) {
@@ -1691,6 +1719,8 @@ export class OfflineService {
         wholesaleEnabled: business?.wholesaleEnabled ?? false,
         tracks_batches: business?.tracksBatches ?? false,
         tracksBatches: business?.tracksBatches ?? false,
+        shared_catalog_enabled: sharedCatalogEnabled,
+        sharedCatalogEnabled,
         use_list_price: business?.useListPrice ?? false,
         useListPrice: business?.useListPrice ?? false,
         default_markup_pct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
@@ -1714,6 +1744,8 @@ export class OfflineService {
       wholesaleEnabled: business?.wholesaleEnabled ?? false,
       tracks_batches: business?.tracksBatches ?? false,
       tracksBatches: business?.tracksBatches ?? false,
+      shared_catalog_enabled: sharedCatalogEnabled,
+      sharedCatalogEnabled,
       use_list_price: business?.useListPrice ?? false,
       useListPrice: business?.useListPrice ?? false,
       default_markup_pct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
@@ -1738,10 +1770,24 @@ export class OfflineService {
       product_fields: productFields,
       products: products.map((p) => {
         const isRecipe = Boolean(p.isRecipe);
-        const { recipeComponents, reservedStock: _rStock, presentations: rawPresentations, ...rest } = p as any;
+        const {
+          recipeComponents,
+          reservedStock: _rStock,
+          presentations: rawPresentations,
+          cost: rawCost,
+          markupPct: rawMarkupPct,
+          ...rest
+        } = p as any;
         const stockNum = Number(p.stock);
         return {
           ...rest,
+          ...(hideCost
+            ? {}
+            : {
+                cost: rawCost,
+                markup_pct: rawMarkupPct != null ? Number(rawMarkupPct) : null,
+                markupPct: rawMarkupPct != null ? Number(rawMarkupPct) : null,
+              }),
           stock: stockNum,
           minStock: Number(p.minStock),
           maxStock: p.maxStock != null ? Number(p.maxStock) : null,
@@ -1755,16 +1801,17 @@ export class OfflineService {
           promoDiscountPct: (p as any).promoDiscountPct != null ? Number((p as any).promoDiscountPct) : null,
           list_price: p.listPrice != null ? Number(p.listPrice) : null,
           listPrice: p.listPrice != null ? Number(p.listPrice) : null,
-          markup_pct: p.markupPct != null ? Number(p.markupPct) : null,
-          markupPct: p.markupPct != null ? Number(p.markupPct) : null,
           taxable: Boolean(p.taxable),
           unit: p.unit || 'UND',
           baseUnitName: (p as any).baseUnitName?.trim() || 'Unidad',
           presentations: Array.isArray(rawPresentations)
-            ? rawPresentations.map((pr: any) => formatPresentation(pr, undefined, stockNum))
+            ? rawPresentations.map((pr: any) => formatPresentation(pr, userRole, stockNum))
             : [],
           trackInventory: p.trackStock,
           isRecipe,
+          sharedProductId: (p as any).sharedProductId ?? null,
+          priceOverridden: Boolean((p as any).priceOverridden),
+          isShared: Boolean((p as any).sharedProductId),
           soldQty30d: soldMap.get(p.id) ?? 0,
           ...(business?.tracksBatches
             ? {
@@ -1773,6 +1820,9 @@ export class OfflineService {
                 nearestExpiry: batchMap.get(p.id)?.nextExpiryDate ?? null,
                 activeBatchCount: batchMap.get(p.id)?.activeBatchCount ?? 0,
                 active_batch_count: batchMap.get(p.id)?.activeBatchCount ?? 0,
+                ...(p.tracksBatches
+                  ? { validBatchesStock: batchMap.get(p.id)?.validBatchesStock ?? 0 }
+                  : {}),
               }
             : {}),
           ...(exposeReservedStock

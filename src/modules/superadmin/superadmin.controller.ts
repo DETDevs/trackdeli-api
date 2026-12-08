@@ -48,6 +48,7 @@ import { BusinessesQueryDto } from './dto/businesses-query.dto';
 import { CreateOrganizationDto } from './dto/create-organization.dto';
 import { UpdateBusinessOrganizationDto } from './dto/update-business-organization.dto';
 import { GrantBranchAccessDto } from './dto/grant-branch-access.dto';
+import { AddOrganizationOwnerDto } from './dto/add-organization-owner.dto';
 
 @Controller('superadmin')
 @UseGuards(SuperAdminGuard)
@@ -461,6 +462,14 @@ export class SuperAdminController {
     return this.superAdminService.getOrganization(id);
   }
 
+  @Delete('organizations/:id')
+  async deleteOrganization(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.superAdminService.deleteOrganization(id, user);
+  }
+
   @Patch('businesses/:id/organization')
   async updateBusinessOrganization(
     @Param('id') id: string,
@@ -486,6 +495,40 @@ export class SuperAdminController {
     @CurrentUser() user: JwtPayload,
   ) {
     return this.superAdminService.revokeBranchAccess(id, accessId, user);
+  }
+
+  // 341a — Dueños del grupo
+  @Post('organizations/:id/owners')
+  async addOrganizationOwner(
+    @Param('id') id: string,
+    @Body() dto: AddOrganizationOwnerDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.superAdminService.addOrganizationOwner(id, dto, user);
+  }
+
+  @Delete('organizations/:id/owners/:userId')
+  async removeOrganizationOwner(
+    @Param('id') id: string,
+    @Param('userId') userId: string,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.superAdminService.removeOrganizationOwner(id, userId, user);
+  }
+
+  // 342a — Activar o previsualizar catálogo compartido del grupo
+  @Post('organizations/:id/shared-catalog')
+  async activateSharedCatalog(
+    @Param('id') id: string,
+    @Query('dryRun') dryRunQuery?: string,
+    @Body() body?: { dryRun?: boolean },
+    @CurrentUser() user?: JwtPayload,
+  ) {
+    const isDryRun =
+      dryRunQuery === 'true' ||
+      dryRunQuery === '1' ||
+      body?.dryRun === true;
+    return this.superAdminService.activateOrganizationSharedCatalog(id, isDryRun, user);
   }
 }
 

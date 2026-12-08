@@ -19,9 +19,11 @@ import { DeleteBusinessDto } from './dto/delete-business.dto';
 import { CreateOrganizationDto } from './dto/create-organization.dto';
 import { UpdateBusinessOrganizationDto } from './dto/update-business-organization.dto';
 import { GrantBranchAccessDto } from './dto/grant-branch-access.dto';
+import { AddOrganizationOwnerDto } from './dto/add-organization-owner.dto';
 import { BusinessType, CommercialSaleModality, MembershipStatus, MembershipType, OrderStatus, Prisma, UserRole, BusinessProductType, BusinessProductStatus, BusinessProductAction, PosVertical, PaymentMethod, PosDeviceStatus } from '@prisma/client';
 import { CommercialService, normalizeSaleModality } from './commercial/commercial.service';
 import { AuditService } from '../pos/audit/audit.service';
+import { SharedCatalogService } from '../pos/shared-catalog/shared-catalog.service';
 import { UpdateDeviceDto } from '../pos/devices/dto/update-device.dto';
 import { UpdatePosSubscriptionDto } from '../pos/devices/dto/update-pos-subscription.dto';
 import { getSalonLabels } from '../pos/salon/salon-profile.util';
@@ -112,6 +114,7 @@ export class SuperAdminService {
     private readonly clientVersionService: ClientVersionService,
     private readonly pushService: PushService,
     private readonly commercialService: CommercialService,
+    private readonly sharedCatalogService: SharedCatalogService,
   ) { }
 
   private async fetchEnrichedBusinesses(now: Date = new Date()) {
@@ -1833,25 +1836,83 @@ export class SuperAdminService {
   async createBusiness(dto: CreateBusinessSuperAdminDto, createdBy: string = 'system-superadmin') {
     this.logger.log(`[createBusiness] Creando negocio '${dto.name}'`);
 
-    let email = dto.encargado?.email;
-    let plainPassword = dto.encargado?.password;
-    let encargadoName = dto.encargado?.name || `Encargado ${dto.name}`;
+    const cleanOrgId = dto.organizationId?.trim() || null;
+    const cleanSourceBusinessId = dto.sourceBusinessId?.trim() || null;
+    const cleanManagerUserId = dto.managerUserId?.trim() || null;
+    const cleanOwnerUserId = dto.ownerUserId?.trim() || null;
+    const cleanGroupName = dto.groupName?.trim() || null;
 
-    if (!email || !plainPassword) {
-      const generated = generateBusinessCredentials(dto.name);
-      email = email || generated.email;
-      plainPassword = plainPassword || generated.password;
+    const effectiveBranchMode: 'SINGLE' | 'NEW_GROUP' | 'EXISTING_GROUP' =
+      dto.branchMode ||
+      (cleanOrgId || cleanSourceBusinessId ? 'EXISTING_GROUP' : 'SINGLE');
+
+    if (effectiveBranchMode === 'EXISTING_GROUP' && !cleanOrgId && !cleanSourceBusinessId) {
+      throw new BadRequestException(
+        'Para agregar una sucursal a un grupo existente debés indicar organizationId o sourceBusinessId.',
+      );
     }
 
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email },
-    });
-
-    if (existingUser) {
-      throw new ConflictException(`El correo '${email}' ya está registrado`);
+    if (effectiveBranchMode === 'NEW_GROUP' && dto.managerMode === 'EXISTING') {
+      throw new BadRequestException(
+        'Al crear un grupo nuevo el encargado debe ser un usuario nuevo (managerMode: NEW).',
+      );
     }
 
-    const passwordHash = await bcrypt.hash(plainPassword, 10);
+    if (dto.managerMode === 'EXISTING' && !cleanManagerUserId) {
+      throw new BadRequestException(
+        'Debés indicar managerUserId cuando managerMode es EXISTING.',
+      );
+    }
+
+    const hasExplicitEncargado = Boolean(
+      dto.encargado && (dto.encargado.email || dto.encargado.password || dto.encargado.name),
+    );
+
+    const isExistingManagerMode =
+      effectiveBranchMode === 'EXISTING_GROUP' &&
+      (dto.managerMode === 'EXISTING' || (!dto.managerMode && Boolean(cleanManagerUserId)));
+
+    // SINGLE y NEW_GROUP siempre crean encargado; en EXISTING_GROUP depende de managerMode (o compatibilidad 341d)
+    const shouldCreateEncargado =
+      effectiveBranchMode === 'SINGLE' || effectiveBranchMode === 'NEW_GROUP'
+        ? true
+        : isExistingManagerMode
+          ? false
+          : dto.managerMode === 'NEW'
+            ? true
+            : hasExplicitEncargado;
+
+    const effectiveProductsMode: 'SHARED' | 'COPY_ONCE' | 'EMPTY' =
+      effectiveBranchMode === 'EXISTING_GROUP'
+        ? dto.productsMode || (dto.branchMode === 'EXISTING_GROUP' ? 'SHARED' : 'EMPTY')
+        : 'EMPTY';
+
+    let email: string | null = dto.encargado?.email || null;
+    let plainPassword: string | null = dto.encargado?.password || null;
+    let encargadoName: string | null = dto.encargado?.name || `Encargado ${dto.name}`;
+    let passwordHash: string | null = null;
+
+    if (shouldCreateEncargado) {
+      if (!email || !plainPassword) {
+        const generated = generateBusinessCredentials(dto.name);
+        email = email || generated.email;
+        plainPassword = plainPassword || generated.password;
+      }
+
+      const existingUser = await this.prisma.user.findUnique({
+        where: { email },
+      });
+
+      if (existingUser) {
+        throw new ConflictException(`El correo '${email}' ya está registrado`);
+      }
+
+      passwordHash = await bcrypt.hash(plainPassword, 10);
+    } else {
+      email = null;
+      plainPassword = null;
+      encargadoName = null;
+    }
     const now = new Date();
     const isRiders = dto.businessType === BusinessType.EMPRESA_RIDERS;
     const hasDelivery = dto.hasDelivery ?? false;
@@ -1870,7 +1931,7 @@ export class SuperAdminService {
     if (hasPOS) {
       if (webBillingEnabled && !webAdminEnabled) {
         throw new BadRequestException(
-          'La facturación web requiere que el acceso a la web admin esté habilitado',
+          'La emisión de comprobantes web requiere que el acceso a la web admin esté habilitado',
         );
       }
       if (!webAdminEnabled) {
@@ -1878,7 +1939,7 @@ export class SuperAdminService {
       }
       if (webBillingMonthlyUsd !== null && webBillingMonthlyUsd < 0) {
         throw new BadRequestException(
-          'La tarifa mensual de facturación web no puede ser negativa',
+          'La tarifa mensual de comprobantes web no puede ser negativa',
         );
       }
       if (maxWebDevices !== null && maxWebDevices < 0) {
@@ -1886,63 +1947,266 @@ export class SuperAdminService {
       }
     }
 
-    const result = await this.prisma.$transaction(async (tx) => {
-      let targetIndustry: any = null;
-      if (dto.industryId) {
-        targetIndustry = await tx.industry.findUnique({
-          where: { id: dto.industryId },
-          include: { fieldTemplates: { orderBy: { order: 'asc' } } },
-        });
-        if (!targetIndustry) {
-          throw new NotFoundException(`La industria con ID '${dto.industryId}' no existe`);
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        // 341d / 345a: Resolver o crear grupo y validar rubro dentro de la misma transacción
+        let resolvedOrgId: string | null = null;
+        let resolvedOrgName: string | null = null;
+        let resolvedOrgIndustryId: string | null = null;
+        let orgSharedCatalogEnabled = false;
+        let orgWasCreated = false;
+        let orgIndustry: { id: string; name: string } | null = null;
+        let resolvedSourceBusinessId: string | null = cleanSourceBusinessId;
+
+        if (effectiveBranchMode === 'EXISTING_GROUP') {
+          let sourceBiz: {
+            id: string;
+            name: string;
+            organizationId: string | null;
+            industryId: string | null;
+            industry: { id: string; name: string } | null;
+          } | null = null;
+
+          if (cleanSourceBusinessId) {
+            sourceBiz = await tx.business.findUnique({
+              where: { id: cleanSourceBusinessId },
+              select: {
+                id: true,
+                name: true,
+                organizationId: true,
+                industryId: true,
+                industry: { select: { id: true, name: true } },
+              },
+            });
+            if (!sourceBiz) {
+              throw new NotFoundException({
+                statusCode: 404,
+                error: 'Not Found',
+                code: 'SOURCE_BUSINESS_NOT_FOUND',
+                message: 'La sucursal de origen indicada no existe.',
+              });
+            }
+          }
+
+          if (sourceBiz && !sourceBiz.organizationId && !cleanOrgId) {
+            // 345a (#4): Negocio existente sin grupo -> crear grupo y vincular negocio origen + dueño
+            let ownerUser: { id: string; name: string; email: string } | null = null;
+            if (cleanOwnerUserId) {
+              const candidate = await tx.user.findFirst({
+                where: {
+                  id: cleanOwnerUserId,
+                  businessId: sourceBiz.id,
+                  isActive: true,
+                },
+                select: { id: true, name: true, email: true },
+              });
+              if (!candidate) {
+                throw new BadRequestException(
+                  'El ownerUserId indicado debe ser un usuario activo del negocio de origen.',
+                );
+              }
+              ownerUser = candidate;
+            } else {
+              ownerUser = await tx.user.findFirst({
+                where: {
+                  businessId: sourceBiz.id,
+                  role: UserRole.ENCARGADO,
+                  isActive: true,
+                },
+                orderBy: { createdAt: 'asc' },
+                select: { id: true, name: true, email: true },
+              });
+              if (!ownerUser) {
+                throw new BadRequestException(
+                  'Debés indicar ownerUserId (un usuario activo del negocio de origen) para crear el grupo.',
+                );
+              }
+            }
+
+            const createdGroup = await tx.organization.create({
+              data: {
+                name: cleanGroupName || sourceBiz.name,
+                industryId: sourceBiz.industryId || null,
+                sharedCatalogEnabled: false,
+              },
+            });
+
+            await tx.business.update({
+              where: { id: sourceBiz.id },
+              data: { organizationId: createdGroup.id },
+            });
+
+            await tx.organizationOwner.create({
+              data: {
+                organizationId: createdGroup.id,
+                userId: ownerUser.id,
+                createdById: createdBy,
+              },
+            });
+
+            resolvedOrgId = createdGroup.id;
+            resolvedOrgName = createdGroup.name;
+            resolvedOrgIndustryId = createdGroup.industryId;
+            orgSharedCatalogEnabled = false;
+            orgWasCreated = true;
+            orgIndustry = sourceBiz.industry || null;
+            resolvedSourceBusinessId = sourceBiz.id;
+          } else {
+            const targetOrgId = cleanOrgId || sourceBiz?.organizationId || null;
+            if (!targetOrgId) {
+              throw new BadRequestException('Debés indicar un grupo válido.');
+            }
+            if (sourceBiz && sourceBiz.organizationId !== targetOrgId) {
+              throw new BadRequestException(
+                'La sucursal de origen indicada no pertenece al grupo seleccionado.',
+              );
+            }
+
+            const org = await tx.organization.findUnique({
+              where: { id: targetOrgId },
+              include: {
+                industry: { select: { id: true, name: true } },
+                businesses: {
+                  where: { isActive: true },
+                  orderBy: { createdAt: 'asc' },
+                  include: {
+                    industry: { select: { id: true, name: true } },
+                  },
+                },
+              },
+            });
+            if (!org) {
+              throw new NotFoundException({
+                statusCode: 404,
+                error: 'Not Found',
+                code: 'ORGANIZATION_NOT_FOUND',
+                message: 'El grupo indicado no existe.',
+              });
+            }
+
+            resolvedOrgId = org.id;
+            resolvedOrgName = org.name;
+            resolvedOrgIndustryId = org.industryId ?? null;
+            orgSharedCatalogEnabled = Boolean(org.sharedCatalogEnabled);
+            orgIndustry =
+              org.industry || org.businesses.find((b) => b.industry)?.industry || null;
+            if (!resolvedSourceBusinessId && org.businesses.length > 0) {
+              resolvedSourceBusinessId = org.businesses[0].id;
+            }
+          }
         }
-      } else {
-        targetIndustry = await tx.industry.findUnique({
-          where: { code: 'general' },
-          include: { fieldTemplates: { orderBy: { order: 'asc' } } },
+
+        let targetIndustry: any = null;
+        if (dto.industryId) {
+          targetIndustry = await tx.industry.findUnique({
+            where: { id: dto.industryId },
+            include: { fieldTemplates: { orderBy: { order: 'asc' } } },
+          });
+          if (!targetIndustry) {
+            throw new NotFoundException(`La industria con ID '${dto.industryId}' no existe`);
+          }
+        } else if (orgIndustry) {
+          targetIndustry = await tx.industry.findUnique({
+            where: { id: orgIndustry.id },
+            include: { fieldTemplates: { orderBy: { order: 'asc' } } },
+          });
+        } else {
+          targetIndustry = await tx.industry.findUnique({
+            where: { code: 'general' },
+            include: { fieldTemplates: { orderBy: { order: 'asc' } } },
+          });
+        }
+
+        if (effectiveBranchMode === 'EXISTING_GROUP') {
+          if (!targetIndustry) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'ORGANIZATION_INDUSTRY_MISMATCH',
+              message: 'El negocio debe tener un rubro definido para vincularlo a un grupo.',
+              organizationIndustry: orgIndustry,
+              businessIndustry: null,
+            });
+          }
+          if (orgIndustry && orgIndustry.id !== targetIndustry.id) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'ORGANIZATION_INDUSTRY_MISMATCH',
+              message: `Este grupo agrupa negocios de rubro ${orgIndustry.name}; este negocio es de rubro ${targetIndustry.name}.`,
+              organizationIndustry: {
+                id: orgIndustry.id,
+                name: orgIndustry.name,
+              },
+              businessIndustry: {
+                id: targetIndustry.id,
+                name: targetIndustry.name,
+              },
+            });
+          }
+          if (resolvedOrgId && !resolvedOrgIndustryId && targetIndustry) {
+            await tx.organization.update({
+              where: { id: resolvedOrgId },
+              data: { industryId: targetIndustry.id },
+            });
+            resolvedOrgIndustryId = targetIndustry.id;
+          }
+        } else if (effectiveBranchMode === 'NEW_GROUP') {
+          const createdGroup = await tx.organization.create({
+            data: {
+              name: cleanGroupName || dto.name.trim(),
+              industryId: targetIndustry?.id || null,
+              sharedCatalogEnabled: Boolean(dto.enableSharedCatalog),
+            },
+          });
+          resolvedOrgId = createdGroup.id;
+          resolvedOrgName = createdGroup.name;
+          resolvedOrgIndustryId = createdGroup.industryId;
+          orgSharedCatalogEnabled = Boolean(createdGroup.sharedCatalogEnabled);
+          orgWasCreated = true;
+        }
+
+        const resolvedPosVertical = dto.posVertical || targetIndustry?.posVertical || PosVertical.RESTAURANTE;
+
+        const isTallerIndustry =
+          targetIndustry?.code === 'taller' ||
+          targetIndustry?.name?.toLowerCase().includes('taller') ||
+          dto.type?.toLowerCase().includes('taller');
+
+        const resolvedSalonProfile =
+          dto.salonProfile || (isTallerIndustry ? 'TALLER' : 'RESTAURANTE');
+
+        const business = await tx.business.create({
+          data: {
+            name: dto.name,
+            type: dto.type || null,
+            industryId: targetIndustry?.id || null,
+            organizationId: resolvedOrgId,
+            usesVariants: targetIndustry?.usesVariants ?? false,
+            tracksBatches: dto.tracksBatches !== undefined ? dto.tracksBatches : (targetIndustry?.tracksBatches || targetIndustry?.code === 'farmacia' || false),
+            useListPrice: dto.useListPrice !== undefined ? dto.useListPrice : (targetIndustry?.code === 'farmacia' || false),
+            defaultMarkupPct: dto.defaultMarkupPct !== undefined ? dto.defaultMarkupPct : null,
+            autoUpdatePriceOnPurchase: dto.autoUpdatePriceOnPurchase !== undefined ? dto.autoUpdatePriceOnPurchase : false,
+            twoStepSaleEnabled: dto.twoStepSaleEnabled !== undefined ? dto.twoStepSaleEnabled : false,
+            twoStepTicketTtlHours: dto.twoStepTicketTtlHours !== undefined ? dto.twoStepTicketTtlHours : 4,
+            deliveryChannelEnabled: dto.deliveryChannelEnabled !== undefined ? dto.deliveryChannelEnabled : false,
+            pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled !== undefined ? dto.pedidosYaChannelEnabled : false,
+            businessType: dto.businessType || BusinessType.NEGOCIO,
+            commissionRate: dto.commissionRate ?? 0.15,
+            altCommissionRate: dto.altCommissionRate ?? 0.12,
+            altCommissionDistanceKm: dto.altCommissionDistanceKm ?? 40,
+            dispatchTimeoutMin: dto.dispatchTimeoutMin ?? 3,
+            whatsappNumber: dto.whatsappNumber || null,
+            whatsappDisplay: dto.whatsappDisplay || null,
+            isActive: true,
+            hasTrackDeli: hasDelivery,
+            hasPOS: hasPOS,
+            hasCarteraCobro: hasCarteraCobro,
+            hasCitas: hasCitas,
+            posVertical: resolvedPosVertical,
+            salonProfile: resolvedSalonProfile,
+          },
         });
-      }
-
-      const resolvedPosVertical = dto.posVertical || targetIndustry?.posVertical || PosVertical.RESTAURANTE;
-
-      const isTallerIndustry =
-        targetIndustry?.code === 'taller' ||
-        targetIndustry?.name?.toLowerCase().includes('taller') ||
-        dto.type?.toLowerCase().includes('taller');
-
-      const resolvedSalonProfile =
-        dto.salonProfile || (isTallerIndustry ? 'TALLER' : 'RESTAURANTE');
-
-      const business = await tx.business.create({
-        data: {
-          name: dto.name,
-          type: dto.type || null,
-          industryId: targetIndustry?.id || null,
-          usesVariants: targetIndustry?.usesVariants ?? false,
-          tracksBatches: dto.tracksBatches !== undefined ? dto.tracksBatches : (targetIndustry?.tracksBatches || targetIndustry?.code === 'farmacia' || false),
-          useListPrice: dto.useListPrice !== undefined ? dto.useListPrice : (targetIndustry?.code === 'farmacia' || false),
-          defaultMarkupPct: dto.defaultMarkupPct !== undefined ? dto.defaultMarkupPct : null,
-          autoUpdatePriceOnPurchase: dto.autoUpdatePriceOnPurchase !== undefined ? dto.autoUpdatePriceOnPurchase : false,
-          twoStepSaleEnabled: dto.twoStepSaleEnabled !== undefined ? dto.twoStepSaleEnabled : false,
-          twoStepTicketTtlHours: dto.twoStepTicketTtlHours !== undefined ? dto.twoStepTicketTtlHours : 4,
-          deliveryChannelEnabled: dto.deliveryChannelEnabled !== undefined ? dto.deliveryChannelEnabled : false,
-          pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled !== undefined ? dto.pedidosYaChannelEnabled : false,
-          businessType: dto.businessType || BusinessType.NEGOCIO,
-          commissionRate: dto.commissionRate ?? 0.15,
-          altCommissionRate: dto.altCommissionRate ?? 0.12,
-          altCommissionDistanceKm: dto.altCommissionDistanceKm ?? 40,
-          dispatchTimeoutMin: dto.dispatchTimeoutMin ?? 3,
-          whatsappNumber: dto.whatsappNumber || null,
-          whatsappDisplay: dto.whatsappDisplay || null,
-          isActive: true,
-          hasTrackDeli: hasDelivery,
-          hasPOS: hasPOS,
-          hasCarteraCobro: hasCarteraCobro,
-          hasCitas: hasCitas,
-          posVertical: resolvedPosVertical,
-          salonProfile: resolvedSalonProfile,
-        },
-      });
 
       if (targetIndustry?.fieldTemplates && targetIndustry.fieldTemplates.length > 0) {
         for (const tmpl of targetIndustry.fieldTemplates) {
@@ -1982,16 +2246,101 @@ export class SuperAdminService {
         skipDuplicates: true,
       });
 
-      const encargado = await tx.user.create({
-        data: {
-          name: encargadoName,
-          email,
-          passwordHash,
+      const encargado = shouldCreateEncargado
+        ? await tx.user.create({
+            data: {
+              name: encargadoName!,
+              email: email!,
+              passwordHash: passwordHash!,
+              role: UserRole.ENCARGADO,
+              businessId: business.id,
+              isActive: true,
+            },
+          })
+        : null;
+
+      // 345a (#1): Si es NEW_GROUP, el dueño/encargado del negocio queda automáticamente como dueño del grupo
+      if (effectiveBranchMode === 'NEW_GROUP' && resolvedOrgId && encargado) {
+        await tx.organizationOwner.create({
+          data: {
+            organizationId: resolvedOrgId,
+            userId: encargado.id,
+            createdById: createdBy,
+          },
+        });
+      }
+
+      // 345a (#3): Si managerMode = EXISTING, dar acceso ENCARGADO a un usuario existente del grupo
+      let managerAccess: {
+        userId: string;
+        name: string;
+        email: string;
+        role: UserRole;
+        businessId: string;
+      } | null = null;
+      if (isExistingManagerMode && cleanManagerUserId && resolvedOrgId) {
+        const candidate = await tx.user.findUnique({
+          where: { id: cleanManagerUserId },
+          include: {
+            business: { select: { id: true, organizationId: true } },
+            ownedOrganizations: {
+              where: { organizationId: resolvedOrgId },
+              select: { id: true },
+            },
+            businessAccesses: {
+              where: { business: { organizationId: resolvedOrgId } },
+              select: { id: true },
+            },
+          },
+        });
+
+        const belongsToGroup = Boolean(
+          candidate &&
+            candidate.isActive &&
+            (candidate.business?.organizationId === resolvedOrgId ||
+              candidate.ownedOrganizations.length > 0 ||
+              candidate.businessAccesses.length > 0),
+        );
+
+        if (!belongsToGroup || !candidate) {
+          throw new BadRequestException(
+            'El encargado seleccionado debe ser un usuario activo perteneciente al mismo grupo.',
+          );
+        }
+
+        if (candidate.role !== UserRole.ENCARGADO) {
+          throw new BadRequestException(
+            'El usuario seleccionado como encargado existente debe tener rol ENCARGADO.',
+          );
+        }
+
+        await tx.userBusinessAccess.upsert({
+          where: {
+            userId_businessId: {
+              userId: candidate.id,
+              businessId: business.id,
+            },
+          },
+          create: {
+            userId: candidate.id,
+            businessId: business.id,
+            role: UserRole.ENCARGADO,
+            createdById: createdBy,
+          },
+          update: {
+            role: UserRole.ENCARGADO,
+            createdById: createdBy,
+          },
+        });
+
+        managerAccess = {
+          userId: candidate.id,
+          name: candidate.name,
+          email: candidate.email,
           role: UserRole.ENCARGADO,
           businessId: business.id,
-          isActive: true,
-        },
-      });
+        };
+      }
 
       // 1. Activar subscripciones seleccionadas y registrar items para Membresía
       // 331a (B5): Permitir configuración por producto (billingMode, trialDays, tarifa, maxRouteSellers)
@@ -2650,11 +2999,134 @@ export class SuperAdminService {
         }
       }
 
-      return { business, encargado, membership, commercialAgreementCreated };
-    });
+      // 345a (#2): Origen de productos en EXISTING_GROUP (SHARED | COPY_ONCE | EMPTY) dentro de la misma transacción
+      let catalogSync: {
+        mode: 'SHARED' | 'COPY_ONCE' | 'EMPTY';
+        sourceBusinessId: string | null;
+        synced: boolean;
+        categoriesCopied: number;
+        productsCopied: number;
+        presentationsCopied: number;
+      } | null = null;
+      const warnings: string[] = [];
+
+      if (effectiveBranchMode === 'EXISTING_GROUP' && resolvedOrgId) {
+        if (effectiveProductsMode === 'COPY_ONCE') {
+          if (!resolvedSourceBusinessId) {
+            throw new BadRequestException(
+              'Debés indicar sourceBusinessId (sucursal del grupo) para copiar productos.',
+            );
+          }
+          const copyRes = await this.sharedCatalogService.cloneCatalogOnceTx(
+            tx,
+            resolvedSourceBusinessId,
+            business.id,
+          );
+          catalogSync = {
+            mode: 'COPY_ONCE',
+            sourceBusinessId: resolvedSourceBusinessId,
+            synced: true,
+            ...copyRes,
+          };
+        } else if (effectiveProductsMode === 'SHARED') {
+          if (!resolvedSourceBusinessId) {
+            if (!orgSharedCatalogEnabled && dto.enableSharedCatalog) {
+              await tx.organization.update({
+                where: { id: resolvedOrgId },
+                data: { sharedCatalogEnabled: true },
+              });
+              orgSharedCatalogEnabled = true;
+            } else if (!orgSharedCatalogEnabled) {
+              warnings.push(
+                'El grupo no tiene el catálogo compartido activo. Activá el catálogo compartido o enviá enableSharedCatalog: true.',
+              );
+            }
+            catalogSync = {
+              mode: 'SHARED',
+              sourceBusinessId: null,
+              synced: orgSharedCatalogEnabled,
+              categoriesCopied: 0,
+              productsCopied: 0,
+              presentationsCopied: 0,
+            };
+          } else {
+            const syncRes = await this.sharedCatalogService.syncBranchCatalogInTx(
+              tx,
+              resolvedOrgId,
+              resolvedSourceBusinessId,
+              business.id,
+              Boolean(dto.enableSharedCatalog),
+              { userId: createdBy, userRole: UserRole.SUPERADMIN },
+            );
+            orgSharedCatalogEnabled = syncRes.sharedCatalogEnabled;
+            if (syncRes.warning) {
+              warnings.push(syncRes.warning);
+            }
+            catalogSync = {
+              mode: 'SHARED',
+              sourceBusinessId: resolvedSourceBusinessId,
+              synced: syncRes.synced,
+              categoriesCopied: syncRes.categoriesCopied,
+              productsCopied: syncRes.productsCopied,
+              presentationsCopied: syncRes.presentationsCopied,
+            };
+          }
+        } else {
+          catalogSync = {
+            mode: 'EMPTY',
+            sourceBusinessId: null,
+            synced: false,
+            categoriesCopied: 0,
+            productsCopied: 0,
+            presentationsCopied: 0,
+          };
+        }
+      }
+
+      if (resolvedOrgId) {
+        await this.auditService.record(
+          {
+            businessId: business.id,
+            userId: createdBy,
+            userRole: UserRole.SUPERADMIN,
+            action: 'BUSINESS_ORGANIZATION_UPDATED',
+            entityType: 'Business',
+            entityId: business.id,
+            before: { organizationId: null },
+            after: {
+              organizationId: resolvedOrgId,
+              branchMode: effectiveBranchMode,
+              orgWasCreated,
+              productsMode: effectiveProductsMode,
+              managerMode: isExistingManagerMode ? 'EXISTING' : shouldCreateEncargado ? 'NEW' : 'NONE',
+            },
+          },
+          tx as any,
+        );
+      }
+
+      return {
+        business,
+        encargado,
+        managerAccess,
+        membership,
+        commercialAgreementCreated,
+        organization: resolvedOrgId
+          ? {
+              id: resolvedOrgId,
+              name: resolvedOrgName || business.name,
+              industryId: resolvedOrgIndustryId,
+              sharedCatalogEnabled: orgSharedCatalogEnabled,
+              created: orgWasCreated,
+            }
+          : null,
+        catalogSync,
+        warnings,
+      };
+    }, { timeout: 30000 });
 
     this.logger.log(
-      `[createBusiness] OK negocio creado id=${result.business.id}, encargado=${result.encargado.id} (email=${email})`,
+      `[createBusiness] OK negocio creado id=${result.business.id}${result.business.organizationId ? `, org=${result.business.organizationId}` : ''}${result.encargado ? `, encargado=${result.encargado.id}` : ', sin encargado'}`,
     );
 
     const commercialAgreement = result.commercialAgreementCreated
@@ -2669,6 +3141,8 @@ export class SuperAdminService {
         id: result.business.id,
         name: result.business.name,
         type: result.business.type,
+        industryId: result.business.industryId ?? null,
+        organizationId: result.business.organizationId ?? null,
         businessType: result.business.businessType,
         commissionRate: result.business.commissionRate,
         altCommissionRate: result.business.altCommissionRate,
@@ -2684,16 +3158,22 @@ export class SuperAdminService {
         webBillingMonthlyUsd: hasPOS ? webBillingMonthlyUsd : null,
         trialHours: dto.trialHours !== undefined ? dto.trialHours : null,
       },
-      encargado: {
-        id: result.encargado.id,
-        name: result.encargado.name,
-        email: result.encargado.email,
-        temporaryPassword: plainPassword,
-        role: result.encargado.role,
-        isActive: result.encargado.isActive,
-      },
+      encargado: result.encargado
+        ? {
+            id: result.encargado.id,
+            name: result.encargado.name,
+            email: result.encargado.email,
+            temporaryPassword: plainPassword,
+            role: result.encargado.role,
+            isActive: result.encargado.isActive,
+          }
+        : null,
       membership: result.membership ? this.formatMembershipWithProducts(result.membership, result.business.billingAnchorDay ?? undefined) : null,
       ...(commercialAgreement ? { commercialAgreement, accountStatement } : {}),
+      ...(result.organization ? { organization: result.organization } : {}),
+      ...(result.managerAccess ? { managerAccess: result.managerAccess } : {}),
+      ...(result.catalogSync ? { catalogSync: result.catalogSync } : {}),
+      ...(result.warnings.length > 0 ? { warnings: result.warnings } : {}),
     };
   }
 
@@ -6855,6 +7335,9 @@ export class SuperAdminService {
     const orgs = await this.prisma.organization.findMany({
       orderBy: { name: 'asc' },
       include: {
+        industry: {
+          select: { id: true, name: true },
+        },
         _count: {
           select: { businesses: true },
         },
@@ -6866,19 +7349,93 @@ export class SuperAdminService {
           },
           take: 5,
         },
+        owners: {
+          include: {
+            user: {
+              select: { id: true, name: true, email: true },
+            },
+          },
+          orderBy: { createdAt: 'asc' },
+        },
       },
     });
 
     return orgs.map((org) => {
-      const firstIndustry = org.businesses.find((b) => b.industry)?.industry || null;
+      const firstIndustry = org.industry || org.businesses.find((b) => b.industry)?.industry || null;
       return {
         id: org.id,
         name: org.name,
+        industryId: org.industryId ?? firstIndustry?.id ?? null,
+        sharedCatalogEnabled: Boolean(org.sharedCatalogEnabled),
         businessCount: org._count.businesses,
         industry: firstIndustry ? { id: firstIndustry.id, name: firstIndustry.name } : null,
+        owners: org.owners.map((o) => ({
+          userId: o.userId,
+          name: o.user?.name ?? '',
+          email: o.user?.email ?? '',
+        })),
         createdAt: org.createdAt,
       };
     });
+  }
+
+  async deleteOrganization(id: string, actorUser?: JwtPayload) {
+    const org = await this.prisma.organization.findUnique({
+      where: { id },
+      include: {
+        _count: {
+          select: { businesses: true },
+        },
+        owners: {
+          select: { userId: true },
+        },
+      },
+    });
+
+    if (!org) {
+      throw new NotFoundException('Grupo no encontrado.');
+    }
+
+    if (org._count.businesses > 0) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'ORGANIZATION_NOT_EMPTY',
+        message: 'Quitá las sucursales del grupo antes de eliminarlo.',
+      });
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.organizationOwner.deleteMany({
+        where: { organizationId: id },
+      });
+      await tx.organization.delete({
+        where: { id },
+      });
+    });
+
+    await this.auditService.record({
+      businessId: id,
+      userId: actorUser?.sub || 'system-superadmin',
+      userRole: actorUser?.role || 'SUPERADMIN',
+      action: 'ORGANIZATION_DELETED',
+      entityType: 'Organization',
+      entityId: id,
+      before: {
+        name: org.name,
+        ownerUserIds: org.owners.map((o) => o.userId),
+      },
+    });
+
+    this.logger.log(
+      `[deleteOrganization] Grupo eliminado: id=${id}, name="${org.name}" por ${actorUser?.email || 'superadmin'}`,
+    );
+
+    return {
+      success: true,
+      id,
+      message: 'Grupo eliminado exitosamente.',
+    };
   }
 
   async createOrganization(dto: CreateOrganizationDto, actorUser?: JwtPayload) {
@@ -6900,18 +7457,62 @@ export class SuperAdminService {
     const org = await this.prisma.organization.findUnique({
       where: { id },
       include: {
+        industry: {
+          select: { id: true, name: true },
+        },
         businesses: {
+          orderBy: { createdAt: 'asc' },
           select: {
             id: true,
             name: true,
             slug: true,
             isActive: true,
             type: true,
+            accountType: true,
+            billingAnchorDay: true,
+            createdAt: true,
             industryId: true,
             industry: {
               select: {
                 id: true,
                 name: true,
+              },
+            },
+            productSubscriptions: {
+              select: {
+                id: true,
+                productType: true,
+                status: true,
+                posMonthlyFee: true,
+                deliveryMonthlyFee: true,
+                carteraMonthlyFee: true,
+                citasMonthlyFee: true,
+                preventaMonthlyFee: true,
+                maxDevices: true,
+                maxWebDevices: true,
+                maxMobileDevices: true,
+                webAdminEnabled: true,
+                webBillingEnabled: true,
+                webBillingMonthlyUsd: true,
+                billingMode: true,
+                isProductTrial: true,
+                productTrialEndsAt: true,
+              },
+            },
+            memberships: {
+              include: { paymentProducts: true },
+              orderBy: { endDate: 'desc' },
+            },
+            commercialAgreement: {
+              select: {
+                id: true,
+                saleModality: true,
+                paymentType: true,
+                status: true,
+                totalPrice: true,
+                currency: true,
+                maintenanceFeeNio: true,
+                maintenanceFreeEndsAt: true,
               },
             },
           },
@@ -6924,36 +7525,145 @@ export class SuperAdminService {
     }
 
     const businessIds = org.businesses.map((b) => b.id);
-    const accesses = await this.prisma.userBusinessAccess.findMany({
-      where: {
-        businessId: { in: businessIds },
-      },
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-            businessId: true,
+    const [accesses, owners, coverages] = await Promise.all([
+      this.prisma.userBusinessAccess.findMany({
+        where: {
+          businessId: { in: businessIds },
+        },
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+              businessId: true,
+            },
+          },
+          business: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+            },
           },
         },
-        business: {
-          select: {
-            id: true,
-            name: true,
-            slug: true,
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.organizationOwner.findMany({
+        where: { organizationId: id },
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+              businessId: true,
+              isActive: true,
+            },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: 'asc' },
+      }),
+      Promise.all(
+        org.businesses.map(async (b) => ({
+          businessId: b.id,
+          coverage: await resolveBusinessCoverage(this.prisma, b.id),
+        })),
+      ),
+    ]);
+
+    const coverageByBiz = new Map(coverages.map((c) => [c.businessId, c.coverage]));
+
+    const enrichedBusinesses = org.businesses.map((b) => {
+      const billing = computeBusinessMembershipBilling(b as any, b.memberships as any);
+      const coverage = coverageByBiz.get(b.id);
+      const posSub = b.productSubscriptions.find(
+        (s) => s.productType === BusinessProductType.POS,
+      );
+      const activeSubs = b.productSubscriptions.filter(
+        (s) => s.status === BusinessProductStatus.ACTIVE,
+      );
+
+      let monthlyAmountUsd = 0;
+      for (const s of activeSubs) {
+        monthlyAmountUsd += getProductMonthlyFee(s);
+      }
+      monthlyAmountUsd = Math.round(monthlyAmountUsd * 100) / 100;
+
+      const latestMembership = b.memberships[0] || null;
+      const isTrial =
+        !b.commercialAgreement &&
+        latestMembership?.type === MembershipType.TRIAL &&
+        latestMembership?.status === MembershipStatus.ACTIVE;
+
+      let billingStatus: string = billing.membership_status;
+      let dueDate: string | null = billing.due_date;
+      let daysUntilDue: number | null = billing.days_until_due;
+
+      if (coverage?.exemptFromBilling) {
+        billingStatus = 'VIGENTE';
+        dueDate = null;
+        daysUntilDue = null;
+      } else if (coverage?.source === 'MAINTENANCE_FREE') {
+        billingStatus = coverage.status;
+        dueDate = coverage.coveredUntilStr;
+        daysUntilDue = coverage.daysUntilDue;
+      }
+
+      const saleModality =
+        b.commercialAgreement?.saleModality || CommercialSaleModality.MEMBRESIA_MENSUAL;
+
+      return {
+        id: b.id,
+        name: b.name,
+        slug: b.slug,
+        isActive: b.isActive,
+        type: b.type,
+        accountType: b.accountType,
+        industryId: b.industryId,
+        industry: b.industry,
+        plan: {
+          saleModality,
+          paymentType: b.commercialAgreement?.paymentType ?? null,
+          agreementStatus: b.commercialAgreement?.status ?? null,
+          totalAmount:
+            b.commercialAgreement?.totalPrice != null
+              ? Number(b.commercialAgreement.totalPrice)
+              : null,
+          currency: b.commercialAgreement?.currency ?? 'USD',
+          monthlyAmountUsd,
+          activeProducts: activeSubs.map((s) => s.productType),
+          maxDevices: posSub?.maxDevices ?? null,
+          maxWebDevices: posSub?.maxWebDevices ?? null,
+          maxMobileDevices: posSub?.maxMobileDevices ?? null,
+        },
+        billing: {
+          status: billingStatus,
+          dueDate,
+          daysUntilDue,
+          coverageSource: coverage?.source ?? null,
+          isTrial,
+          commercialOverdue: Boolean(coverage?.commercialOverdue),
+          isCommercialBlocked: Boolean(coverage?.isCommercialBlocked),
+        },
+      };
     });
 
-    const firstIndustry = org.businesses.find((b) => b.industry)?.industry || null;
+    const firstIndustry =
+      org.industry || org.businesses.find((b) => b.industry)?.industry || null;
 
     return {
-      ...org,
+      id: org.id,
+      name: org.name,
+      industryId: org.industryId ?? firstIndustry?.id ?? null,
+      sharedCatalogEnabled: Boolean(org.sharedCatalogEnabled),
+      createdAt: org.createdAt,
+      updatedAt: org.updatedAt,
       industry: firstIndustry ? { id: firstIndustry.id, name: firstIndustry.name } : null,
+      businesses: enrichedBusinesses,
+      owners,
       accesses,
     };
   }
@@ -7029,6 +7739,12 @@ export class SuperAdminService {
     if (beforeOrgId && beforeOrgId !== afterOrgId) {
       await this.prisma.userBusinessAccess.deleteMany({
         where: { businessId },
+      });
+      await this.prisma.organizationOwner.deleteMany({
+        where: {
+          organizationId: beforeOrgId,
+          user: { businessId },
+        },
       });
     }
 
@@ -7117,10 +7833,15 @@ export class SuperAdminService {
       throw new ConflictException('El usuario ya tiene acceso a esta sucursal.');
     }
 
+    if (dto.role === UserRole.SUPERADMIN) {
+      throw new BadRequestException('No se puede asignar el rol SUPERADMIN en un acceso de sucursal.');
+    }
+
     const access = await this.prisma.userBusinessAccess.create({
       data: {
         userId: dto.userId,
         businessId: dto.businessId,
+        role: dto.role ?? null,
         createdById: actorUser?.sub || null,
       },
       include: {
@@ -7139,6 +7860,7 @@ export class SuperAdminService {
       after: {
         userId: dto.userId,
         businessId: dto.businessId,
+        role: access.role,
         organizationId,
       },
     });
@@ -7194,5 +7916,161 @@ export class SuperAdminService {
     );
 
     return { success: true, message: 'Acceso retirado exitosamente' };
+  }
+
+  // 341a — Dueños del grupo (OrganizationOwner)
+
+  async addOrganizationOwner(
+    organizationId: string,
+    dto: AddOrganizationOwnerDto,
+    actorUser?: JwtPayload,
+  ) {
+    const org = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      include: {
+        businesses: { select: { id: true }, take: 1 },
+      },
+    });
+    if (!org) {
+      throw new NotFoundException('Grupo no encontrado.');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: dto.userId },
+      include: {
+        business: { select: { id: true, organizationId: true } },
+      },
+    });
+
+    if (!user || !user.isActive) {
+      throw new NotFoundException('Usuario no encontrado o inactivo.');
+    }
+
+    if (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN) {
+      throw new BadRequestException(
+        'Solo un usuario con rol ENCARGADO o SUPERADMIN puede ser asignado como dueño del grupo.',
+      );
+    }
+
+    if (!user.businessId || user.business?.organizationId !== organizationId) {
+      throw new BadRequestException(
+        'El usuario debe pertenecer a una sucursal de este grupo para ser asignado como dueño.',
+      );
+    }
+
+    const existing = await this.prisma.organizationOwner.findUnique({
+      where: {
+        organizationId_userId: {
+          organizationId,
+          userId: dto.userId,
+        },
+      },
+    });
+
+    if (existing) {
+      throw new ConflictException('Este usuario ya es dueño del grupo.');
+    }
+
+    const owner = await this.prisma.organizationOwner.create({
+      data: {
+        organizationId,
+        userId: dto.userId,
+        createdById: actorUser?.sub || null,
+      },
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            businessId: true,
+            isActive: true,
+          },
+        },
+      },
+    });
+
+    await this.auditService.record({
+      businessId: user.businessId || org.businesses[0]?.id || organizationId,
+      userId: actorUser?.sub || 'system-superadmin',
+      userRole: actorUser?.role || 'SUPERADMIN',
+      action: 'ORGANIZATION_OWNER_ASSIGNED',
+      entityType: 'OrganizationOwner',
+      entityId: owner.id,
+      after: {
+        organizationId,
+        userId: dto.userId,
+        userRole: user.role,
+      },
+    });
+
+    this.logger.log(
+      `[addOrganizationOwner] Dueño asignado: user=${dto.userId} en org=${organizationId} por ${actorUser?.email || 'superadmin'}`,
+    );
+
+    return owner;
+  }
+
+  async removeOrganizationOwner(
+    organizationId: string,
+    userId: string,
+    actorUser?: JwtPayload,
+  ) {
+    const owner = await this.prisma.organizationOwner.findUnique({
+      where: {
+        organizationId_userId: {
+          organizationId,
+          userId,
+        },
+      },
+      include: {
+        user: { select: { id: true, email: true, businessId: true } },
+        organization: {
+          include: {
+            businesses: { select: { id: true }, take: 1 },
+          },
+        },
+      },
+    });
+
+    if (!owner) {
+      throw new NotFoundException('Dueño no encontrado en este grupo.');
+    }
+
+    await this.prisma.organizationOwner.delete({
+      where: { id: owner.id },
+    });
+
+    await this.auditService.record({
+      businessId: owner.user.businessId || owner.organization.businesses[0]?.id || organizationId,
+      userId: actorUser?.sub || 'system-superadmin',
+      userRole: actorUser?.role || 'SUPERADMIN',
+      action: 'ORGANIZATION_OWNER_REMOVED',
+      entityType: 'OrganizationOwner',
+      entityId: owner.id,
+      before: {
+        organizationId,
+        userId,
+      },
+    });
+
+    this.logger.log(
+      `[removeOrganizationOwner] Dueño retirado: user=${userId} de org=${organizationId} por ${actorUser?.email || 'superadmin'}`,
+    );
+
+    return { success: true, message: 'Dueño retirado del grupo exitosamente.' };
+  }
+
+  // 342a — Activar o previsualizar catálogo compartido del grupo
+  async activateOrganizationSharedCatalog(
+    organizationId: string,
+    dryRun: boolean,
+    actorUser?: JwtPayload,
+  ) {
+    return this.sharedCatalogService.activateSharedCatalog(organizationId, dryRun, {
+      userId: actorUser?.sub || 'system-superadmin',
+      userRole: actorUser?.role || UserRole.SUPERADMIN,
+    });
   }
 }

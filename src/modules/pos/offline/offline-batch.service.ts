@@ -27,6 +27,8 @@ import { AuditService } from "../audit/audit.service";
 import { BatchesService } from "../batches/batches.service";
 import { ExchangeRateService } from "../exchange-rate/exchange-rate.service";
 import { BusinessProductsService } from "../../business-products/business-products.service";
+import { SharedCatalogService } from "../shared-catalog/shared-catalog.service";
+import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
 import { getSalePaymentBreakdown } from "../cash-register/pos-cash.utils";
 import {
   calculateSaleTotals,
@@ -116,6 +118,7 @@ export class OfflineBatchService {
     private readonly batchesService: BatchesService,
     private readonly exchangeRateService: ExchangeRateService,
     private readonly businessProductsService: BusinessProductsService,
+    private readonly sharedCatalogService: SharedCatalogService,
   ) {}
 
   async syncBatch(
@@ -158,51 +161,15 @@ export class OfflineBatchService {
       });
     }
 
-    const device = await this.prisma.posDevice.findUnique({
-      where: {
-        businessId_deviceId: {
-          businessId,
-          deviceId: rawDeviceId,
-        },
-      },
-    });
-
-    if (!device || device.category !== "DESKTOP") {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: "Forbidden",
-        code: "DEVICE_NOT_REGISTERED",
-        message: "Esta computadora no está registrada en este negocio.",
-      });
-    }
-
-    if (device.status !== PosDeviceStatus.ACTIVE) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: "Forbidden",
-        code: "DEVICE_REVOKED",
-        message: "Este dispositivo ha sido revocado. Contactá al administrador para reactivarlo.",
-      });
-    }
-
-    const cleanSecret = (headerDeviceSecret || "").trim();
-    if (cleanSecret && device.secretHash) {
-      const providedHash = hashDeviceSecret(cleanSecret);
-      if (!timingSafeHexEqual(providedHash, device.secretHash)) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: "Forbidden",
-          code: "INVALID_DEVICE_SECRET",
-          message: "Las credenciales de esta computadora no son válidas.",
-        });
-      }
-    }
-
-    const series = await this.posDevicesService.ensureDesktopSeriesPrefix(
+    const resolvedSyncDevice = await this.posDevicesService.resolveOfflineSyncDevice(
       businessId,
-      device.id,
+      actor,
+      rawDeviceId,
+      headerDeviceSecret,
     );
-    const deviceSeriesPrefix = series.offlineSeriesPrefix;
+    const device = resolvedSyncDevice.device;
+    const deviceSeriesPrefix = resolvedSyncDevice.offlineSeriesPrefix;
+    const visitorBranchSeriesId = resolvedSyncDevice.branchSeriesId;
 
     const capabilities = normalizeOfflineCapabilities(posSub.offlineCapabilities);
     const policies = await this.policiesService.get(businessId);
@@ -251,6 +218,7 @@ export class OfflineBatchService {
           deviceId: device.deviceId,
           name: device.name,
           offlineSeriesPrefix: deviceSeriesPrefix,
+          branchSeriesId: visitorBranchSeriesId,
         },
         capabilities,
         hasCartera,
@@ -262,12 +230,17 @@ export class OfflineBatchService {
       results.push(result);
     }
 
-    const refreshedDevice = await this.prisma.posDevice.findUnique({
-      where: { id: device.id },
-      select: { offlineSeriesPrefix: true, offlineInvoiceCounter: true },
-    });
-    const nextCounter = Math.max(1, Number(refreshedDevice?.offlineInvoiceCounter || 1));
-    const finalPrefix = refreshedDevice?.offlineSeriesPrefix || deviceSeriesPrefix;
+    const refreshedSeries = visitorBranchSeriesId
+      ? await this.prisma.posDeviceBranchSeries.findUnique({
+          where: { id: visitorBranchSeriesId },
+          select: { offlineSeriesPrefix: true, offlineInvoiceCounter: true },
+        })
+      : await this.prisma.posDevice.findUnique({
+          where: { id: device.id },
+          select: { offlineSeriesPrefix: true, offlineInvoiceCounter: true },
+        });
+    const nextCounter = Math.max(1, Number(refreshedSeries?.offlineInvoiceCounter || 1));
+    const finalPrefix = refreshedSeries?.offlineSeriesPrefix || deviceSeriesPrefix;
 
     this.logger.log(
       `[syncBatch] businessId=${businessId} deviceId=${device.deviceId} totalOps=${results.length} applied=${results.filter((r) => r.status === "APPLIED").length} alreadyApplied=${results.filter((r) => r.status === "ALREADY_APPLIED").length} needsReview=${results.filter((r) => r.status === "NEEDS_REVIEW").length} rejected=${results.filter((r) => r.status === "REJECTED").length}`,
@@ -364,23 +337,11 @@ export class OfflineBatchService {
       );
     }
 
-    let belongs =
-      found.businessId === businessId || found.role === UserRole.SUPERADMIN;
+    const access = await resolveBranchAccess(tx, found, businessId, {
+      ignoreInactiveUser: true,
+    });
 
-    if (
-      !belongs &&
-      found.role === UserRole.ENCARGADO &&
-      organizationId &&
-      found.business?.organizationId === organizationId
-    ) {
-      const access = await tx.userBusinessAccess.findUnique({
-        where: { userId_businessId: { userId: found.id, businessId } },
-        select: { id: true },
-      });
-      if (access) belongs = true;
-    }
-
-    if (!belongs) {
+    if (!access.allowed) {
       throw new OpRejectedError(
         "USER_NOT_IN_BUSINESS",
         "El usuario indicado no pertenece a este negocio.",
@@ -391,7 +352,7 @@ export class OfflineBatchService {
       user: {
         id: found.id,
         name: found.name,
-        role: found.role,
+        role: access.effectiveRole,
         isActive: found.isActive,
       },
       inactiveWarning: !found.isActive,
@@ -401,7 +362,7 @@ export class OfflineBatchService {
   private async validateApproverUser(
     tx: Prisma.TransactionClient,
     businessId: string,
-    organizationId: string | null,
+    _organizationId: string | null,
     approverId?: string | null,
   ): Promise<string | null> {
     const cleanId = (approverId || "").trim();
@@ -414,34 +375,18 @@ export class OfflineBatchService {
         role: true,
         businessId: true,
         isActive: true,
-        business: { select: { organizationId: true } },
       },
     });
 
     if (!approver || !approver.isActive) return null;
-    if (
-      approver.role !== UserRole.ENCARGADO &&
-      approver.role !== UserRole.SUPERADMIN
-    ) {
-      return null;
-    }
 
+    const access = await resolveBranchAccess(tx, approver, businessId);
     if (
-      approver.role === UserRole.SUPERADMIN ||
-      approver.businessId === businessId
+      access.allowed &&
+      (access.effectiveRole === UserRole.ENCARGADO ||
+        access.effectiveRole === UserRole.SUPERADMIN)
     ) {
       return approver.id;
-    }
-
-    if (
-      organizationId &&
-      approver.business?.organizationId === organizationId
-    ) {
-      const access = await tx.userBusinessAccess.findUnique({
-        where: { userId_businessId: { userId: approver.id, businessId } },
-        select: { id: true },
-      });
-      if (access) return approver.id;
     }
 
     return null;
@@ -520,6 +465,7 @@ export class OfflineBatchService {
       deviceId: string;
       name: string;
       offlineSeriesPrefix: string;
+      branchSeriesId?: string | null;
     };
     capabilities: OfflineCapabilities;
     hasCartera: boolean;
@@ -844,6 +790,27 @@ export class OfflineBatchService {
         batchLocalIdToServerId.set(cleanLocalId, outcome.serverId);
       }
 
+      // 342a: Replicar creaciones y ediciones offline de productos cuando el grupo tiene catálogo compartido activo
+      if (outcome.serverId && (op.type === "PRODUCT_CREATE" || op.type === "PRODUCT_UPDATE")) {
+        try {
+          if (op.type === "PRODUCT_CREATE") {
+            await this.sharedCatalogService.replicateProductCreate(businessId, outcome.serverId, {
+              userId: actor.sub,
+              userRole: actor.role,
+            });
+          } else {
+            await this.sharedCatalogService.replicateProductUpdate(businessId, outcome.serverId, {
+              userId: actor.sub,
+              userRole: actor.role,
+            });
+          }
+        } catch (repErr: any) {
+          this.logger.warn(
+            `[syncBatch] Advertencia replicando ${op.type} (${outcome.serverId}) a sucursales: ${repErr?.message}`,
+          );
+        }
+      }
+
       return {
         clientRequestId: cleanClientReqId,
         type: op.type,
@@ -1126,6 +1093,7 @@ export class OfflineBatchService {
         deviceId: string;
         name: string;
         offlineSeriesPrefix: string;
+        branchSeriesId?: string | null;
       };
       opUser: ResolvedOpUser;
       inactiveWarning: boolean;
@@ -1372,11 +1340,16 @@ export class OfflineBatchService {
     const prefix = device.offlineSeriesPrefix;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:series:${prefix}`}))`;
 
-    const devRow = await tx.posDevice.findUnique({
-      where: { id: device.id },
-      select: { offlineInvoiceCounter: true },
-    });
-    let currentCounter = Math.max(1, Number(devRow?.offlineInvoiceCounter || 1));
+    const counterRow = device.branchSeriesId
+      ? await tx.posDeviceBranchSeries.findUnique({
+          where: { id: device.branchSeriesId },
+          select: { offlineInvoiceCounter: true },
+        })
+      : await tx.posDevice.findUnique({
+          where: { id: device.id },
+          select: { offlineInvoiceCounter: true },
+        });
+    let currentCounter = Math.max(1, Number(counterRow?.offlineInvoiceCounter || 1));
 
     const requestedInvoiceRaw =
       typeof payload.invoiceNumber === "string"
@@ -1446,10 +1419,17 @@ export class OfflineBatchService {
 
     const finalInvoiceNumber = formatOfflineInvoiceNumber(prefix, chosenSeq);
     const nextCounterToPersist = Math.max(currentCounter, chosenSeq + 1);
-    await tx.posDevice.update({
-      where: { id: device.id },
-      data: { offlineInvoiceCounter: nextCounterToPersist },
-    });
+    if (device.branchSeriesId) {
+      await tx.posDeviceBranchSeries.update({
+        where: { id: device.branchSeriesId },
+        data: { offlineInvoiceCounter: nextCounterToPersist },
+      });
+    } else {
+      await tx.posDevice.update({
+        where: { id: device.id },
+        data: { offlineInvoiceCounter: nextCounterToPersist },
+      });
+    }
 
     // ── Pagos ──
     const rawPayments = Array.isArray(payload.payments) ? payload.payments : [];
@@ -1840,8 +1820,8 @@ export class OfflineBatchService {
             where: { id: compProd.id },
             select: { stock: true, name: true },
           });
-          const stockBefore = freshComp ? Number(freshComp.stock) : 0;
-          const stockAfter = round3(stockBefore - compQty);
+          const stockBefore = freshComp ? round3(Number(freshComp.stock)) : 0;
+          let stockAfter = round3(stockBefore - compQty);
 
           const isCompTracked = this.batchesService.isTracked(business, compProd);
           if (isCompTracked) {
@@ -1850,6 +1830,9 @@ export class OfflineBatchService {
               productId: compProd.id,
               qty: compQty,
             });
+            if (allocRes.productStockAfter !== undefined) {
+              stockAfter = allocRes.productStockAfter;
+            }
             if (allocRes.allocations.length > 0) {
               await tx.saleItemBatch.createMany({
                 data: allocRes.allocations.map((a: any) => ({
@@ -1859,28 +1842,66 @@ export class OfflineBatchService {
                   createdAt: occurredAt,
                 })),
               });
+              for (const a of allocRes.allocations) {
+                const batchRange =
+                  a.batchStockBefore !== undefined && a.batchStockAfter !== undefined
+                    ? `, lote ${a.batchStockBefore} → ${a.batchStockAfter}`
+                    : '';
+                await tx.stockMovement.create({
+                  data: {
+                    businessId,
+                    productId: compProd.id,
+                    userId: opUser.id,
+                    type: "VENTA",
+                    quantity: -a.quantity,
+                    stockBefore,
+                    stockAfter,
+                    concept: `Venta offline ${finalInvoiceNumber} (receta: ${line.product.name}) (Lote: ${a.batchNumber}${batchRange})`,
+                    reference: sale.id,
+                    batchId: a.batchId,
+                    createdAt: occurredAt,
+                  },
+                });
+              }
+            }
+            if (allocRes.unallocatedQty > 0) {
+              await tx.stockMovement.create({
+                data: {
+                  businessId,
+                  productId: compProd.id,
+                  userId: opUser.id,
+                  type: "VENTA",
+                  quantity: -allocRes.unallocatedQty,
+                  stockBefore,
+                  stockAfter,
+                  concept: `Venta offline ${finalInvoiceNumber} (receta: ${line.product.name}) (Sin lote asignado)`,
+                  reference: sale.id,
+                  batchId: null,
+                  createdAt: occurredAt,
+                },
+              });
             }
           } else {
             await tx.product.update({
               where: { id: compProd.id },
               data: { stock: { decrement: compQty } },
             });
-          }
 
-          await tx.stockMovement.create({
-            data: {
-              businessId,
-              productId: compProd.id,
-              userId: opUser.id,
-              type: "VENTA",
-              quantity: -compQty,
-              stockBefore,
-              stockAfter,
-              concept: `Venta offline ${finalInvoiceNumber} (receta: ${line.product.name})`,
-              reference: sale.id,
-              createdAt: occurredAt,
-            },
-          });
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: compProd.id,
+                userId: opUser.id,
+                type: "VENTA",
+                quantity: -compQty,
+                stockBefore,
+                stockAfter,
+                concept: `Venta offline ${finalInvoiceNumber} (receta: ${line.product.name})`,
+                reference: sale.id,
+                createdAt: occurredAt,
+              },
+            });
+          }
 
           if (stockAfter < 0) {
             await tx.inventoryDiscrepancy.create({
@@ -1901,8 +1922,11 @@ export class OfflineBatchService {
           where: { id: line.product.id },
           select: { stock: true },
         });
-        const stockBefore = freshProd ? Number(freshProd.stock) : 0;
-        const stockAfter = round3(stockBefore - baseQty);
+        const stockBefore = freshProd ? round3(Number(freshProd.stock)) : 0;
+        let stockAfter = round3(stockBefore - baseQty);
+        const baseConcept = line.presentation
+          ? `Venta offline ${finalInvoiceNumber} (${line.quantity} × ${line.presentation.name})`
+          : `Venta offline ${finalInvoiceNumber}`;
 
         const isTracked = this.batchesService.isTracked(business, line.product);
         if (isTracked) {
@@ -1911,6 +1935,9 @@ export class OfflineBatchService {
             productId: line.product.id,
             qty: baseQty,
           });
+          if (allocRes.productStockAfter !== undefined) {
+            stockAfter = allocRes.productStockAfter;
+          }
           if (allocRes.allocations.length > 0) {
             await tx.saleItemBatch.createMany({
               data: allocRes.allocations.map((a: any) => ({
@@ -1920,30 +1947,66 @@ export class OfflineBatchService {
                 createdAt: occurredAt,
               })),
             });
+            for (const a of allocRes.allocations) {
+              const batchRange =
+                a.batchStockBefore !== undefined && a.batchStockAfter !== undefined
+                  ? `, lote ${a.batchStockBefore} → ${a.batchStockAfter}`
+                  : '';
+              await tx.stockMovement.create({
+                data: {
+                  businessId,
+                  productId: line.product.id,
+                  userId: opUser.id,
+                  type: "VENTA",
+                  quantity: -a.quantity,
+                  stockBefore,
+                  stockAfter,
+                  concept: `${baseConcept} (Lote: ${a.batchNumber}${batchRange})`,
+                  reference: sale.id,
+                  batchId: a.batchId,
+                  createdAt: occurredAt,
+                },
+              });
+            }
+          }
+          if (allocRes.unallocatedQty > 0) {
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: line.product.id,
+                userId: opUser.id,
+                type: "VENTA",
+                quantity: -allocRes.unallocatedQty,
+                stockBefore,
+                stockAfter,
+                concept: `${baseConcept} (Sin lote asignado)`,
+                reference: sale.id,
+                batchId: null,
+                createdAt: occurredAt,
+              },
+            });
           }
         } else {
           await tx.product.update({
             where: { id: line.product.id },
             data: { stock: { decrement: baseQty } },
           });
-        }
 
-        await tx.stockMovement.create({
-          data: {
-            businessId,
-            productId: line.product.id,
-            userId: opUser.id,
-            type: "VENTA",
-            quantity: -baseQty,
-            stockBefore,
-            stockAfter,
-            concept: line.presentation
-              ? `Venta offline ${finalInvoiceNumber} (${line.quantity} × ${line.presentation.name})`
-              : `Venta offline ${finalInvoiceNumber}`,
-            reference: sale.id,
-            createdAt: occurredAt,
-          },
-        });
+          await tx.stockMovement.create({
+            data: {
+              businessId,
+              productId: line.product.id,
+              userId: opUser.id,
+              type: "VENTA",
+              quantity: -baseQty,
+              stockBefore,
+              stockAfter,
+              concept: baseConcept,
+              reference: sale.id,
+              createdAt: occurredAt,
+            },
+          });
+        }
 
         if (stockAfter < 0) {
           await tx.inventoryDiscrepancy.create({
@@ -2252,66 +2315,133 @@ export class OfflineBatchService {
           const returnQty = round3(baseQty * Number(comp.quantity));
           const currentComp = await tx.product.findUnique({
             where: { id: compProd.id },
-            select: { stock: true },
+            select: { stock: true, cost: true },
           });
-          const stockBefore = currentComp ? Number(currentComp.stock) : 0;
-          const stockAfter = round3(stockBefore + returnQty);
+          const stockBefore = currentComp ? round3(Number(currentComp.stock)) : 0;
+          let stockAfter = round3(stockBefore + returnQty);
           const isCompTracked = this.batchesService.isTracked(business, compProd);
           if (isCompTracked) {
-            await this.batchesService.returnToBatches(tx, item.id, returnQty);
+            const returnedBatches = await this.batchesService.returnToBatches(
+              tx,
+              item.id,
+              returnQty,
+              {
+                businessId,
+                productId: compProd.id,
+                cost: currentComp?.cost != null ? Number(currentComp.cost) : null,
+                occurredAt,
+              },
+            );
+            const postComp = await tx.product.findUnique({
+              where: { id: compProd.id },
+              select: { stock: true },
+            });
+            if (postComp) stockAfter = round3(Number(postComp.stock));
+
+            for (const r of returnedBatches) {
+              await tx.stockMovement.create({
+                data: {
+                  businessId,
+                  productId: compProd.id,
+                  userId: opUser.id,
+                  type: "DEVOLUCION",
+                  quantity: r.quantity,
+                  stockBefore,
+                  stockAfter,
+                  concept: `Anulación offline venta ${sale.invoiceNumber} (receta: ${item.productName}) (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                  reference: sale.id,
+                  batchId: r.batchId,
+                  createdAt: occurredAt,
+                },
+              });
+            }
           } else {
             await tx.product.update({
               where: { id: compProd.id },
               data: { stock: { increment: returnQty } },
             });
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: compProd.id,
+                userId: opUser.id,
+                type: "DEVOLUCION",
+                quantity: returnQty,
+                stockBefore,
+                stockAfter,
+                concept: `Anulación offline venta ${sale.invoiceNumber} (receta: ${item.productName})`,
+                reference: sale.id,
+                createdAt: occurredAt,
+              },
+            });
           }
-          await tx.stockMovement.create({
-            data: {
-              businessId,
-              productId: compProd.id,
-              userId: opUser.id,
-              type: "DEVOLUCION",
-              quantity: returnQty,
-              stockBefore,
-              stockAfter,
-              concept: `Anulación offline venta ${sale.invoiceNumber} (receta: ${item.productName})`,
-              reference: sale.id,
-              createdAt: occurredAt,
-            },
-          });
         }
       } else if (item.productId && item.product?.trackStock) {
         const currentProd = await tx.product.findUnique({
           where: { id: item.productId },
-          select: { stock: true },
+          select: { stock: true, cost: true },
         });
-        const stockBefore = currentProd ? Number(currentProd.stock) : 0;
-        const stockAfter = round3(stockBefore + baseQty);
+        const stockBefore = currentProd ? round3(Number(currentProd.stock)) : 0;
+        let stockAfter = round3(stockBefore + baseQty);
+        const baseConcept = item.presentationName
+          ? `Anulación offline venta ${sale.invoiceNumber} (${item.quantity} × ${item.presentationName})`
+          : `Anulación offline venta ${sale.invoiceNumber}`;
         const isTracked = this.batchesService.isTracked(business, item.product);
         if (isTracked) {
-          await this.batchesService.returnToBatches(tx, item.id, baseQty);
+          const returnedBatches = await this.batchesService.returnToBatches(
+            tx,
+            item.id,
+            baseQty,
+            {
+              businessId,
+              productId: item.productId,
+              cost: currentProd?.cost != null ? Number(currentProd.cost) : null,
+              occurredAt,
+            },
+          );
+          const postProd = await tx.product.findUnique({
+            where: { id: item.productId },
+            select: { stock: true },
+          });
+          if (postProd) stockAfter = round3(Number(postProd.stock));
+
+          for (const r of returnedBatches) {
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: item.productId,
+                userId: opUser.id,
+                type: "DEVOLUCION",
+                quantity: r.quantity,
+                stockBefore,
+                stockAfter,
+                concept: `${baseConcept} (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                reference: sale.id,
+                batchId: r.batchId,
+                createdAt: occurredAt,
+              },
+            });
+          }
         } else {
           await tx.product.update({
             where: { id: item.productId },
             data: { stock: { increment: baseQty } },
           });
+          await tx.stockMovement.create({
+            data: {
+              businessId,
+              productId: item.productId,
+              userId: opUser.id,
+              type: "DEVOLUCION",
+              quantity: baseQty,
+              stockBefore,
+              stockAfter,
+              concept: baseConcept,
+              reference: sale.id,
+              createdAt: occurredAt,
+            },
+          });
         }
-        await tx.stockMovement.create({
-          data: {
-            businessId,
-            productId: item.productId,
-            userId: opUser.id,
-            type: "DEVOLUCION",
-            quantity: baseQty,
-            stockBefore,
-            stockAfter,
-            concept: item.presentationName
-              ? `Anulación offline venta ${sale.invoiceNumber} (${item.quantity} × ${item.presentationName})`
-              : `Anulación offline venta ${sale.invoiceNumber}`,
-            reference: sale.id,
-            createdAt: occurredAt,
-          },
-        });
       }
     }
 
@@ -2897,83 +3027,142 @@ export class OfflineBatchService {
           const compQty = round3(baseRestockQty * Number(comp.quantity));
           const currentProd = await tx.product.findUnique({
             where: { id: compProd.id },
-            select: { stock: true },
+            select: { stock: true, cost: true },
           });
-          const stockBefore = currentProd ? Number(currentProd.stock) : 0;
+          const stockBefore = currentProd ? round3(Number(currentProd.stock)) : 0;
           if (line.restock) {
-            const stockAfter = round3(stockBefore + compQty);
+            let stockAfter = round3(stockBefore + compQty);
             const isCompTracked = this.batchesService.isTracked(
               business,
               compProd,
             );
             if (isCompTracked) {
-              await this.batchesService.returnToBatches(
+              const returnedBatches = await this.batchesService.returnToBatches(
                 tx,
                 saleItem.id,
                 compQty,
+                {
+                  businessId,
+                  productId: compProd.id,
+                  cost: currentProd?.cost != null ? Number(currentProd.cost) : null,
+                  occurredAt,
+                },
               );
+              const postComp = await tx.product.findUnique({
+                where: { id: compProd.id },
+                select: { stock: true },
+              });
+              if (postComp) stockAfter = round3(Number(postComp.stock));
+
+              for (const r of returnedBatches) {
+                await tx.stockMovement.create({
+                  data: {
+                    businessId,
+                    productId: compProd.id,
+                    userId: opUser.id,
+                    type: "DEVOLUCION",
+                    quantity: r.quantity,
+                    stockBefore,
+                    stockAfter,
+                    concept: `Devolución offline receta: ${saleItem.productName} (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                    reference: sale.id,
+                    batchId: r.batchId,
+                    createdAt: occurredAt,
+                  },
+                });
+              }
             } else {
               await tx.product.update({
                 where: { id: compProd.id },
                 data: { stock: { increment: compQty } },
               });
+              await tx.stockMovement.create({
+                data: {
+                  businessId,
+                  productId: compProd.id,
+                  userId: opUser.id,
+                  type: "DEVOLUCION",
+                  quantity: compQty,
+                  stockBefore,
+                  stockAfter,
+                  concept: `Devolución offline receta: ${saleItem.productName}`,
+                  reference: sale.id,
+                  createdAt: occurredAt,
+                },
+              });
             }
-            await tx.stockMovement.create({
-              data: {
-                businessId,
-                productId: compProd.id,
-                userId: opUser.id,
-                type: "DEVOLUCION",
-                quantity: compQty,
-                stockBefore,
-                stockAfter,
-                concept: `Devolución offline receta: ${saleItem.productName}`,
-                reference: sale.id,
-                createdAt: occurredAt,
-              },
-            });
           }
         }
       } else if (saleItem.productId && saleItem.product?.trackStock) {
         const currentProd = await tx.product.findUnique({
           where: { id: saleItem.productId },
-          select: { stock: true },
+          select: { stock: true, cost: true },
         });
-        const stockBefore = currentProd ? Number(currentProd.stock) : 0;
+        const stockBefore = currentProd ? round3(Number(currentProd.stock)) : 0;
         if (line.restock) {
-          const stockAfter = round3(stockBefore + baseRestockQty);
+          let stockAfter = round3(stockBefore + baseRestockQty);
+          const baseConcept = saleItem.presentationName
+            ? `Devolución offline venta ${sale.invoiceNumber} (${line.qty} × ${saleItem.presentationName})`
+            : `Devolución offline venta ${sale.invoiceNumber}`;
           const isTracked = this.batchesService.isTracked(
             business,
             saleItem.product,
           );
           if (isTracked) {
-            await this.batchesService.returnToBatches(
+            const returnedBatches = await this.batchesService.returnToBatches(
               tx,
               saleItem.id,
               baseRestockQty,
+              {
+                businessId,
+                productId: saleItem.productId,
+                cost: currentProd?.cost != null ? Number(currentProd.cost) : null,
+                occurredAt,
+              },
             );
+            const postProd = await tx.product.findUnique({
+              where: { id: saleItem.productId },
+              select: { stock: true },
+            });
+            if (postProd) stockAfter = round3(Number(postProd.stock));
+
+            for (const r of returnedBatches) {
+              await tx.stockMovement.create({
+                data: {
+                  businessId,
+                  productId: saleItem.productId,
+                  userId: opUser.id,
+                  type: "DEVOLUCION",
+                  quantity: r.quantity,
+                  stockBefore,
+                  stockAfter,
+                  concept: `${baseConcept} (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                  reference: sale.id,
+                  batchId: r.batchId,
+                  createdAt: occurredAt,
+                },
+              });
+            }
           } else {
             await tx.product.update({
               where: { id: saleItem.productId },
               data: { stock: { increment: baseRestockQty } },
             });
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: saleItem.productId,
+                userId: opUser.id,
+                type: "DEVOLUCION",
+                quantity: baseRestockQty,
+                stockBefore,
+                stockAfter,
+                concept: baseConcept,
+                reference: sale.id,
+                createdAt: occurredAt,
+              },
+            });
           }
-          await tx.stockMovement.create({
-            data: {
-              businessId,
-              productId: saleItem.productId,
-              userId: opUser.id,
-              type: "DEVOLUCION",
-              quantity: baseRestockQty,
-              stockBefore,
-              stockAfter,
-              concept: saleItem.presentationName
-                ? `Devolución offline venta ${sale.invoiceNumber} (${line.qty} × ${saleItem.presentationName})`
-                : `Devolución offline venta ${sale.invoiceNumber}`,
-              reference: sale.id,
-              createdAt: occurredAt,
-            },
-          });
         } else {
           await tx.stockMovement.create({
             data: {

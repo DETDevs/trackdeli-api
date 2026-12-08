@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, ProductFieldDataType } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { GenerateVariantsDto } from './dto/generate-variants.dto';
 import { UpdateVariantDto } from './dto/update-variant.dto';
 import {
@@ -31,7 +32,10 @@ interface ResolvedAxis {
 
 @Injectable()
 export class ProductVariantsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly sharedCatalogService: SharedCatalogService,
+  ) { }
 
   async generate(
     businessId: string,
@@ -201,7 +205,7 @@ export class ProductVariantsService {
       });
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const genResultPromise = this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${productId} FOR UPDATE`;
 
       const freshParent = await tx.product.findFirst({
@@ -352,8 +356,8 @@ export class ProductVariantsService {
 
       const parentBaseAttrs =
         freshParent.attributes &&
-        typeof freshParent.attributes === 'object' &&
-        !Array.isArray(freshParent.attributes)
+          typeof freshParent.attributes === 'object' &&
+          !Array.isArray(freshParent.attributes)
           ? { ...(freshParent.attributes as Record<string, any>) }
           : {};
 
@@ -417,9 +421,20 @@ export class ProductVariantsService {
         createdCount: missingCombos.length,
         skippedCount: combos.length - missingCombos.length,
         totalVariants: allChildren.length,
+        childIds: allChildren.map((v) => v.id),
         variants: allChildren.map((v) => formatVariantDetail(v, userRole)),
       };
     });
+
+    // 342a: Replicar primero el padre y luego las variantes a las demás sucursales
+    const { childIds, ...genResponse } = await genResultPromise;
+    await this.sharedCatalogService.replicateProductCreate(businessId, genResponse.parentId);
+    await this.sharedCatalogService.replicateProductUpdate(businessId, genResponse.parentId);
+    for (const cid of childIds) {
+      await this.sharedCatalogService.replicateProductCreate(businessId, cid);
+    }
+
+    return genResponse;
   }
 
   async listByParent(businessId: string, parentId: string, userRole?: string) {
@@ -521,6 +536,10 @@ export class ProductVariantsService {
       where: { id: variantId },
       data,
     });
+
+    if (dto.isActive !== false) {
+      await this.sharedCatalogService.replicateProductUpdate(businessId, updated.id);
+    }
 
     return formatVariantDetail(updated, userRole);
   }

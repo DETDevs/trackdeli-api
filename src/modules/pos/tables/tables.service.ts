@@ -13,6 +13,7 @@ import * as bcrypt from 'bcrypt';
 import { PosPaymentMethod, Prisma, TableOrderStatus, TableShape, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
+import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
 import { SalesService } from '../sales/sales.service';
 import { AuditService } from '../audit/audit.service';
 import { CreateSaleDto } from '../sales/dto/create-sale.dto';
@@ -3056,42 +3057,11 @@ export class TablesService {
 
         const cleanPin = dto.authorizerPin.trim();
 
-        // 170d: Solo CAJERO/ENCARGADO/SUPERADMIN con pinHash asignado (no contraseñas)
-        const directStaff = await this.prisma.user.findMany({
-          where: {
-            businessId,
-            isActive: true,
-            role: { in: [UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN] },
-            pinHash: { not: null },
-          },
-          select: { id: true, name: true, role: true, pinHash: true },
+        // 170d / 346c: CAJERO/ENCARGADO/SUPERADMIN locales, dueños del grupo y multi-sucursal con pinHash asignado
+        const staffUsers = await getBranchAuthorizedUsers(this.prisma, businessId, {
+          allowedEffectiveRoles: [UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN],
+          requirePin: true,
         });
-
-        const tableBiz = await this.prisma.business.findUnique({
-          where: { id: businessId },
-          select: { organizationId: true },
-        });
-
-        let multiBranchStaff: any[] = [];
-        if (tableBiz?.organizationId) {
-          const accesses = await this.prisma.userBusinessAccess.findMany({
-            where: {
-              businessId,
-              user: {
-                isActive: true,
-                role: UserRole.ENCARGADO,
-                pinHash: { not: null },
-                business: { organizationId: tableBiz.organizationId },
-              },
-            },
-            include: {
-              user: { select: { id: true, name: true, role: true, pinHash: true } },
-            },
-          });
-          multiBranchStaff = accesses.map((a) => a.user);
-        }
-
-        const staffUsers = [...directStaff, ...multiBranchStaff];
 
         let matchedStaff: { id: string; name: string } | null = null;
         for (const staff of staffUsers) {

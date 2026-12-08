@@ -5,6 +5,7 @@ import { AuditService } from '../audit/audit.service';
 import { randomBytes, createHash } from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { CreateApprovalDto } from './dto/create-approval.dto';
+import { resolveBranchAccess } from '../../../common/utils/branch-access.util';
 
 @Injectable()
 export class ApprovalsService {
@@ -47,39 +48,28 @@ export class ApprovalsService {
       this.throwError('APPROVAL_LOCKED', 'Demasiados intentos fallidos. Intente más tarde.');
     }
 
-    let approver = await this.prisma.user.findFirst({
-      where: {
-        email: dto.approverEmail,
-        businessId,
-        isActive: true,
-        role: { in: ['ENCARGADO', 'SUPERADMIN'] }
-      }
-    });
+    // 346c: Resolver aprobador usando resolveBranchAccess (soporta sucursal local, dueño del grupo y acceso multi-sucursal)
+    const cleanApproverEmail = (dto.approverEmail || '').trim();
+    const candidate = cleanApproverEmail
+      ? await this.prisma.user.findFirst({
+          where: {
+            email: { equals: cleanApproverEmail, mode: 'insensitive' },
+            isActive: true,
+          },
+        })
+      : null;
 
-    if (!approver) {
-      // 240a: Verificar si es un ENCARGADO con acceso multi-sucursal a este negocio
-      const candidate = await this.prisma.user.findUnique({
-        where: { email: dto.approverEmail },
-        include: { business: { select: { organizationId: true } } },
-      });
-      if (candidate && candidate.isActive && candidate.role === UserRole.ENCARGADO && candidate.business?.organizationId) {
-        const targetBiz = await this.prisma.business.findUnique({
-          where: { id: businessId },
-          select: { organizationId: true },
-        });
-        if (targetBiz?.organizationId && targetBiz.organizationId === candidate.business.organizationId) {
-          const access = await this.prisma.userBusinessAccess.findUnique({
-            where: {
-              userId_businessId: {
-                userId: candidate.id,
-                businessId,
-              },
-            },
-          });
-          if (access) {
-            approver = candidate;
-          }
-        }
+    let approver: typeof candidate = null;
+    let approverEffectiveRole: UserRole = UserRole.ENCARGADO;
+    if (candidate) {
+      const access = await resolveBranchAccess(this.prisma, candidate, businessId);
+      if (
+        access.allowed &&
+        (access.effectiveRole === UserRole.ENCARGADO ||
+          access.effectiveRole === UserRole.SUPERADMIN)
+      ) {
+        approver = candidate;
+        approverEffectiveRole = access.effectiveRole;
       }
     }
 
@@ -117,7 +107,7 @@ export class ApprovalsService {
     await this.auditService.record({
       businessId,
       userId: approver.id,
-      userRole: approver.role,
+      userRole: approverEffectiveRole,
       action: 'APPROVAL_ATTEMPT_SUCCESS',
       entityType: 'CashRegister',
       entityId: dto.cashRegisterId,

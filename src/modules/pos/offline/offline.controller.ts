@@ -121,7 +121,7 @@ export class OfflineController {
     @Query("businessId") qBid?: string,
     @Query("since") since?: string,
   ) {
-    return this.service.getCatalogSnapshot(resolveBusinessId(user, qBid), since);
+    return this.service.getCatalogSnapshot(resolveBusinessId(user, qBid), since, user.role);
   }
 
   @Post("terminals")

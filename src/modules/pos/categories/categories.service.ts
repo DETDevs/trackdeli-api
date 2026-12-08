@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 
@@ -14,7 +15,10 @@ import { UpdateCategoryDto } from './dto/update-category.dto';
 export class CategoriesService {
   private readonly logger = new Logger(CategoriesService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly sharedCatalogService: SharedCatalogService,
+  ) {}
 
   async findAll(businessId: string) {
     this.logger.log('[findAll] businessId=' + businessId);
@@ -123,7 +127,7 @@ export class CategoriesService {
     if (existing) {
       throw new ConflictException('La categoría "' + dto.name + '" ya existe');
     }
-    return this.prisma.category.create({
+    const created = await this.prisma.category.create({
       data: {
         name: dto.name,
         color: dto.color ?? null,
@@ -133,6 +137,8 @@ export class CategoriesService {
         businessId,
       },
     });
+    await this.sharedCatalogService.replicateCategoryUpsert(businessId, created.id);
+    return this.prisma.category.findUnique({ where: { id: created.id } });
   }
 
   async update(id: string, dto: UpdateCategoryDto, businessId: string) {
@@ -149,7 +155,7 @@ export class CategoriesService {
     }
 
     this.logger.log('[update] id=' + id + ' businessId=' + businessId);
-    return this.prisma.category.update({
+    const updated = await this.prisma.category.update({
       where: { id },
       data: {
         name: dto.name !== undefined ? dto.name : undefined,
@@ -160,6 +166,10 @@ export class CategoriesService {
         isActive: dto.isActive !== undefined ? dto.isActive : undefined,
       },
     });
+    if (dto.isActive !== false) {
+      await this.sharedCatalogService.replicateCategoryUpsert(businessId, updated.id);
+    }
+    return updated;
   }
 
   /**

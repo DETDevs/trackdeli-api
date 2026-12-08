@@ -33,6 +33,7 @@ import {
   PromotionRule,
 } from '../promotions/promotions-engine.util';
 import { PushService } from '../push/push.service';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { PushCategory } from '../push/push.constants';
 
 @Injectable()
@@ -96,14 +97,17 @@ export class SalesService {
         })),
       };
       if (itemCopy.product) {
-        if (userRole === UserRole.CAJERO || userRole === UserRole.WAITER) {
+        if (isCostHiddenRole(userRole)) {
           delete itemCopy.product.cost;
           delete itemCopy.product.costAtTime;
+          delete itemCopy.product.markupPct;
         }
       }
-      if (userRole === UserRole.CAJERO || userRole === UserRole.WAITER) {
+      if (isCostHiddenRole(userRole)) {
         delete itemCopy.cost;
         delete itemCopy.costAtTime;
+        delete itemCopy.unitCost;
+        delete itemCopy.costSource;
       }
       return itemCopy;
     });
@@ -1323,7 +1327,10 @@ export class SalesService {
         baseQty: number;
         requestedQty: number;
       }> = [];
-      const batchAllocationsByIndex = new Map<number, { allocations: any[]; stockBefore: number }>();
+      const batchAllocationsByIndex = new Map<
+        number,
+        { allocations: any[]; stockBefore: number; stockAfter: number }
+      >();
 
       const {
         resolvedLines,
@@ -1524,17 +1531,28 @@ export class SalesService {
           } else {
             const isTracked = this.batchesService.isTracked(business, product);
             if (isTracked) {
-              const freshProd = await tx.product.findUnique({
-                where: { id: product.id },
-                select: { stock: true },
-              });
-              const stockBefore = freshProd ? Number(freshProd.stock) : Number(product.stock);
+              const lockedProdRows = await tx.$queryRaw<Array<{ stock: Prisma.Decimal }>>`
+                SELECT "stock"
+                FROM "pos_products"
+                WHERE "id" = ${product.id} AND "businessId" = ${businessId}
+                FOR UPDATE
+              `;
+              const stockBefore = lockedProdRows.length
+                ? round3(Number(lockedProdRows[0].stock))
+                : round3(Number(product.stock));
               const allocations = await this.batchesService.allocateFefo(tx, {
                 businessId,
                 productId: item.productId!,
                 qty: baseQty,
               });
-              batchAllocationsByIndex.set(itemIdx, { allocations, stockBefore });
+              const postAllocProd = await tx.product.findUnique({
+                where: { id: product.id },
+                select: { stock: true },
+              });
+              const stockAfter = postAllocProd
+                ? round3(Number(postAllocProd.stock))
+                : round3(stockBefore - baseQty);
+              batchAllocationsByIndex.set(itemIdx, { allocations, stockBefore, stockAfter });
 
               let allocQtySum = 0;
               let allocCostSum = 0;
@@ -2744,9 +2762,16 @@ export class SalesService {
               const compProd = comp.componentProduct;
               if (compProd?.trackStock) {
                 const deductQty = round3(baseQty * Number(comp.quantity));
-                const currentComp = await tx.product.findUnique({ where: { id: compProd.id } });
-                const stockBefore = currentComp ? Number(currentComp.stock) : 0;
-                const stockAfter = round3(stockBefore - deductQty);
+                const lockedCompRows = await tx.$queryRaw<Array<{ stock: Prisma.Decimal }>>`
+                  SELECT "stock"
+                  FROM "pos_products"
+                  WHERE "id" = ${compProd.id} AND "businessId" = ${businessId}
+                  FOR UPDATE
+                `;
+                const stockBefore = lockedCompRows.length
+                  ? round3(Number(lockedCompRows[0].stock))
+                  : 0;
+                let stockAfter = round3(stockBefore - deductQty);
                 const isCompTracked = this.batchesService.isTracked(business, compProd);
 
                 if (isCompTracked) {
@@ -2755,6 +2780,13 @@ export class SalesService {
                     productId: compProd.id,
                     qty: deductQty,
                   });
+                  const postComp = await tx.product.findUnique({
+                    where: { id: compProd.id },
+                    select: { stock: true },
+                  });
+                  if (postComp) {
+                    stockAfter = round3(Number(postComp.stock));
+                  }
 
                   if (lineSaleItem && allocations.length > 0) {
                     await tx.saleItemBatch.createMany({
@@ -2767,6 +2799,10 @@ export class SalesService {
                   }
 
                   for (const a of allocations) {
+                    const batchRange =
+                      a.batchStockBefore !== undefined && a.batchStockAfter !== undefined
+                        ? `, lote ${a.batchStockBefore} → ${a.batchStockAfter}`
+                        : '';
                     await tx.stockMovement.create({
                       data: {
                         businessId,
@@ -2776,17 +2812,19 @@ export class SalesService {
                         quantity: -a.quantity,
                         stockBefore,
                         stockAfter,
-                        concept: `Consumo receta: ${product.name}${presSuffix} (Lote: ${a.batchNumber})`,
+                        concept: `Consumo receta: ${product.name}${presSuffix} (Lote: ${a.batchNumber}${batchRange})`,
                         reference: sale.id,
                         batchId: a.batchId,
                       },
                     });
                   }
                 } else {
-                  await tx.product.update({
+                  const updatedComp = await tx.product.update({
                     where: { id: compProd.id },
                     data: { stock: { decrement: deductQty } },
+                    select: { stock: true },
                   });
+                  stockAfter = round3(Number(updatedComp.stock));
 
                   await tx.stockMovement.create({
                     data: {
@@ -2811,15 +2849,14 @@ export class SalesService {
               }
             }
           } else if (product?.trackStock) {
-            const stockBefore = Number(product.stock);
-            const stockAfter = round3(stockBefore - baseQty);
             const isTracked = this.batchesService.isTracked(business, product);
 
             if (isTracked) {
               const batchEntry = batchAllocationsByIndex.get(itemIdx);
               const allocations = batchEntry?.allocations || [];
-              const effectiveStockBefore = batchEntry?.stockBefore ?? stockBefore;
-              const trackedStockAfter = round3(effectiveStockBefore - baseQty);
+              const effectiveStockBefore = batchEntry?.stockBefore ?? round3(Number(product.stock));
+              const trackedStockAfter =
+                batchEntry?.stockAfter ?? round3(effectiveStockBefore - baseQty);
 
               if (lineSaleItem && allocations.length > 0) {
                 await tx.saleItemBatch.createMany({
@@ -2832,6 +2869,10 @@ export class SalesService {
               }
 
               for (const a of allocations) {
+                const batchRange =
+                  a.batchStockBefore !== undefined && a.batchStockAfter !== undefined
+                    ? `, lote ${a.batchStockBefore} → ${a.batchStockAfter}`
+                    : '';
                 await tx.stockMovement.create({
                   data: {
                     businessId,
@@ -2841,7 +2882,7 @@ export class SalesService {
                     quantity: -a.quantity,
                     stockBefore: effectiveStockBefore,
                     stockAfter: trackedStockAfter,
-                    concept: `Venta ${invoiceNumber}${presSuffix} (Lote: ${a.batchNumber})`,
+                    concept: `Venta ${invoiceNumber}${presSuffix} (Lote: ${a.batchNumber}${batchRange})`,
                     reference: sale.id,
                     batchId: a.batchId,
                   },
@@ -2854,10 +2895,21 @@ export class SalesService {
                 Number((product as any).minStock || 0),
               );
             } else {
-              await tx.product.update({
+              const lockedProdRows = await tx.$queryRaw<Array<{ stock: Prisma.Decimal }>>`
+                SELECT "stock"
+                FROM "pos_products"
+                WHERE "id" = ${item.productId} AND "businessId" = ${businessId}
+                FOR UPDATE
+              `;
+              const stockBefore = lockedProdRows.length
+                ? round3(Number(lockedProdRows[0].stock))
+                : round3(Number(product.stock));
+              const updatedProd = await tx.product.update({
                 where: { id: item.productId },
                 data: { stock: { decrement: baseQty } },
+                select: { stock: true },
               });
+              const stockAfter = round3(Number(updatedProd.stock));
 
               await tx.stockMovement.create({
                 data: {
@@ -3570,59 +3622,120 @@ export class SalesService {
               const isCompTracked = this.batchesService.isTracked(business, compProd);
 
               if (isCompTracked) {
-                await this.batchesService.returnToBatches(tx, item.id, returnQty);
+                const returnedBatches = await this.batchesService.returnToBatches(
+                  tx,
+                  item.id,
+                  returnQty,
+                  {
+                    businessId,
+                    productId: compProd.id,
+                    cost: currentComp?.cost != null ? Number(currentComp.cost) : null,
+                  },
+                );
+                const postComp = await tx.product.findUnique({
+                  where: { id: compProd.id },
+                  select: { stock: true },
+                });
+                const realStockAfter = postComp ? round3(Number(postComp.stock)) : stockAfter;
+                for (const r of returnedBatches) {
+                  await tx.stockMovement.create({
+                    data: {
+                      businessId,
+                      productId: compProd.id,
+                      userId,
+                      type: 'DEVOLUCION',
+                      quantity: r.quantity,
+                      stockBefore,
+                      stockAfter: realStockAfter,
+                      concept: `Reposición receta: ${item.productName || item.product.name} (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                      reference: sale.id,
+                      batchId: r.batchId,
+                    },
+                  });
+                }
               } else {
                 await tx.product.update({
                   where: { id: compProd.id },
                   data: { stock: { increment: returnQty } },
                 });
-              }
 
-              await tx.stockMovement.create({
-                data: {
-                  businessId,
-                  productId: compProd.id,
-                  userId,
-                  type: 'DEVOLUCION',
-                  quantity: returnQty,
-                  stockBefore,
-                  stockAfter,
-                  concept: `Reposición receta: ${item.productName || item.product.name}`,
-                  reference: sale.id,
-                },
-              });
+                await tx.stockMovement.create({
+                  data: {
+                    businessId,
+                    productId: compProd.id,
+                    userId,
+                    type: 'DEVOLUCION',
+                    quantity: returnQty,
+                    stockBefore,
+                    stockAfter,
+                    concept: `Reposición receta: ${item.productName || item.product.name}`,
+                    reference: sale.id,
+                  },
+                });
+              }
             }
           }
         } else if (item.productId && item.product?.trackStock) {
           const currentProd = await tx.product.findUnique({ where: { id: item.productId } });
-          const stockBefore = currentProd ? Number(currentProd.stock) : 0;
+          const stockBefore = currentProd ? round3(Number(currentProd.stock)) : 0;
           const stockAfter = round3(stockBefore + baseQty);
+          const baseConcept = item.presentationName
+            ? `Anulación venta ${sale.invoiceNumber} (${item.quantity} × ${item.presentationName})`
+            : `Anulación venta ${sale.invoiceNumber}`;
           const isTracked = this.batchesService.isTracked(business, item.product);
 
           if (isTracked) {
-            await this.batchesService.returnToBatches(tx, item.id, baseQty);
+            const returnedBatches = await this.batchesService.returnToBatches(
+              tx,
+              item.id,
+              baseQty,
+              {
+                businessId,
+                productId: item.productId,
+                cost: currentProd?.cost != null ? Number(currentProd.cost) : null,
+              },
+            );
+            const postProd = await tx.product.findUnique({
+              where: { id: item.productId },
+              select: { stock: true },
+            });
+            const realStockAfter = postProd ? round3(Number(postProd.stock)) : stockAfter;
+            for (const r of returnedBatches) {
+              await tx.stockMovement.create({
+                data: {
+                  businessId,
+                  productId: item.productId,
+                  userId,
+                  type: 'DEVOLUCION',
+                  quantity: r.quantity,
+                  stockBefore,
+                  stockAfter: realStockAfter,
+                  concept: `${baseConcept} (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                  reference: sale.id,
+                  batchId: r.batchId,
+                },
+              });
+            }
           } else {
             await tx.product.update({
               where: { id: item.productId },
               data: { stock: { increment: baseQty } },
             });
-          }
 
-          await tx.stockMovement.create({
-            data: {
-              businessId,
-              productId: item.productId,
-              userId,
-              type: 'DEVOLUCION',
-              quantity: baseQty,
-              stockBefore,
-              stockAfter,
-              concept: item.presentationName
-                ? `Anulación venta ${sale.invoiceNumber} (${item.quantity} × ${item.presentationName})`
-                : `Anulación venta ${sale.invoiceNumber}`,
-              reference: sale.id,
-            },
-          });
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: item.productId,
+                userId,
+                type: 'DEVOLUCION',
+                quantity: baseQty,
+                stockBefore,
+                stockAfter,
+                concept: baseConcept,
+                reference: sale.id,
+              },
+            });
+          }
         }
       }
 
@@ -4433,27 +4546,57 @@ export class SalesService {
                 const isCompTracked = this.batchesService.isTracked(business, compProd);
 
                 if (isCompTracked) {
-                  await this.batchesService.returnToBatches(tx, saleItem.id, compQty);
+                  const returnedBatches = await this.batchesService.returnToBatches(
+                    tx,
+                    saleItem.id,
+                    compQty,
+                    {
+                      businessId,
+                      productId: compProd.id,
+                      cost: currentProd?.cost != null ? Number(currentProd.cost) : null,
+                    },
+                  );
+                  const postComp = await tx.product.findUnique({
+                    where: { id: compProd.id },
+                    select: { stock: true },
+                  });
+                  const realStockAfter = postComp ? round3(Number(postComp.stock)) : stockAfter;
+                  for (const r of returnedBatches) {
+                    await tx.stockMovement.create({
+                      data: {
+                        businessId,
+                        productId: compProd.id,
+                        userId,
+                        type: 'DEVOLUCION',
+                        quantity: r.quantity,
+                        stockBefore,
+                        stockAfter: realStockAfter,
+                        concept: `Devolución receta: ${saleItem.productName || saleItem.product.name} (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                        reference: sale.id,
+                        batchId: r.batchId,
+                      },
+                    });
+                  }
                 } else {
                   await tx.product.update({
                     where: { id: compProd.id },
                     data: { stock: { increment: compQty } },
                   });
-                }
 
-                await tx.stockMovement.create({
-                  data: {
-                    businessId,
-                    productId: compProd.id,
-                    userId,
-                    type: 'DEVOLUCION',
-                    quantity: compQty,
-                    stockBefore,
-                    stockAfter,
-                    concept: `Devolución receta: ${saleItem.productName || saleItem.product.name}`,
-                    reference: sale.id,
-                  },
-                });
+                  await tx.stockMovement.create({
+                    data: {
+                      businessId,
+                      productId: compProd.id,
+                      userId,
+                      type: 'DEVOLUCION',
+                      quantity: compQty,
+                      stockBefore,
+                      stockAfter,
+                      concept: `Devolución receta: ${saleItem.productName || saleItem.product.name}`,
+                      reference: sale.id,
+                    },
+                  });
+                }
               } else {
                 await tx.stockMovement.create({
                   data: {
@@ -4473,36 +4616,67 @@ export class SalesService {
           }
         } else if (saleItem.productId && saleItem.product?.trackStock) {
           const currentProd = await tx.product.findUnique({ where: { id: saleItem.productId } });
-          const stockBefore = currentProd ? Number(currentProd.stock) : 0;
+          const stockBefore = currentProd ? round3(Number(currentProd.stock)) : 0;
 
           if (line.restock) {
             const stockAfter = round3(stockBefore + baseRestockQty);
+            const baseConcept = saleItem.presentationName
+              ? `Devolución venta ${sale.invoiceNumber} (${line.qty} × ${saleItem.presentationName})`
+              : `Devolución venta ${sale.invoiceNumber}`;
             const isTracked = this.batchesService.isTracked(business, saleItem.product);
 
             if (isTracked) {
-              await this.batchesService.returnToBatches(tx, saleItem.id, baseRestockQty);
+              const returnedBatches = await this.batchesService.returnToBatches(
+                tx,
+                saleItem.id,
+                baseRestockQty,
+                {
+                  businessId,
+                  productId: saleItem.productId,
+                  cost: currentProd?.cost != null ? Number(currentProd.cost) : null,
+                },
+              );
+              const postProd = await tx.product.findUnique({
+                where: { id: saleItem.productId },
+                select: { stock: true },
+              });
+              const realStockAfter = postProd ? round3(Number(postProd.stock)) : stockAfter;
+              for (const r of returnedBatches) {
+                await tx.stockMovement.create({
+                  data: {
+                    businessId,
+                    productId: saleItem.productId,
+                    userId,
+                    type: 'DEVOLUCION',
+                    quantity: r.quantity,
+                    stockBefore,
+                    stockAfter: realStockAfter,
+                    concept: `${baseConcept} (Lote: ${r.batchNumber}, lote ${r.batchStockBefore} → ${r.batchStockAfter})`,
+                    reference: sale.id,
+                    batchId: r.batchId,
+                  },
+                });
+              }
             } else {
               await tx.product.update({
                 where: { id: saleItem.productId },
                 data: { stock: { increment: baseRestockQty } },
               });
-            }
 
-            await tx.stockMovement.create({
-              data: {
-                businessId,
-                productId: saleItem.productId,
-                userId,
-                type: 'DEVOLUCION',
-                quantity: baseRestockQty,
-                stockBefore,
-                stockAfter,
-                concept: saleItem.presentationName
-                  ? `Devolución venta ${sale.invoiceNumber} (${line.qty} × ${saleItem.presentationName})`
-                  : `Devolución venta ${sale.invoiceNumber}`,
-                reference: sale.id,
-              },
-            });
+              await tx.stockMovement.create({
+                data: {
+                  businessId,
+                  productId: saleItem.productId,
+                  userId,
+                  type: 'DEVOLUCION',
+                  quantity: baseRestockQty,
+                  stockBefore,
+                  stockAfter,
+                  concept: baseConcept,
+                  reference: sale.id,
+                },
+              });
+            }
           } else {
             await tx.stockMovement.create({
               data: {

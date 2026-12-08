@@ -178,6 +178,7 @@ enum StockMovementType {
   TRASLADO
   INITIAL
   PURCHASE
+  REGULARIZACION
 }
 
 enum PurchaseStatus {
@@ -416,10 +417,12 @@ model Business {
   pedidosYaRequireOrderNumber  Boolean                 @default(true)
   pedidosYaSettlements         PedidosYaSettlement[]
 
-  // 240a - Empresa y sucursales
+  // 240a / 341g - Empresa, sucursales y series de equipos visitantes
   organizationId               String?                 @map("organization_id")
   organization                 Organization?           @relation(fields: [organizationId], references: [id])
   userBusinessAccesses         UserBusinessAccess[]
+  visitorDeviceSeries          PosDeviceBranchSeries[] @relation("BranchSeriesTarget")
+  homeDeviceBranchSeries       PosDeviceBranchSeries[] @relation("BranchSeriesHome")
 
   // 244a - Acuerdo comercial por negocio
   commercialAgreement          BusinessCommercialAgreement?
@@ -458,6 +461,10 @@ model Business {
 
   // 335a - Bloques de códigos de barras internos por computadora offline
   deviceBarcodeBlocks          PosDeviceBarcodeBlock[]
+
+  // 343a - Traslados entre sucursales
+  outgoingTransfers            StockTransfer[]         @relation("TransferFromBusiness")
+  incomingTransfers            StockTransfer[]         @relation("TransferToBusiness")
 
   // 307a - Tipo de cuenta (CLIENTE | DEMO | INTERNO) y datos de contacto del cliente para NEXOL
   accountType                  String                  @default("CLIENTE") @map("account_type") @db.VarChar(20)
@@ -602,8 +609,9 @@ model User {
   removedPresaleItems     PresaleTicketItem[] @relation("RemovedPresaleItems")
   presaleEvents           PresaleTicketEvent[]
 
-  // 240a - Acceso a múltiples sucursales
+  // 240a / 341a - Acceso a múltiples sucursales y dueño de grupo
   businessAccesses             UserBusinessAccess[]
+  ownedOrganizations           OrganizationOwner[]
 
   // 266a - Proformas (cotizaciones)
   createdQuotes                PosQuote[]          @relation("CreatedPosQuotes")
@@ -615,6 +623,11 @@ model User {
   posRoutes                    PosRoute[]          @relation("RouteSeller")
   posRouteVisits               PosRouteVisit[]     @relation("VisitSeller")
   posPreorders                 PosPreorder[]       @relation("PreorderSeller")
+
+  // 343a - Traslados entre sucursales
+  sentTransfers                StockTransfer[]     @relation("TransferSentBy")
+  receivedTransfers            StockTransfer[]     @relation("TransferReceivedBy")
+  cancelledTransfers           StockTransfer[]     @relation("TransferCancelledBy")
 
   @@map("users")
 }
@@ -1081,9 +1094,10 @@ model Category {
   description String?
   color       String?   @db.VarChar(10)
   icon        String?   @db.VarChar(50)
-  sortOrder   Int       @default(0)
-  isActive    Boolean   @default(true)
-  products    Product[]
+  sortOrder        Int       @default(0)
+  isActive         Boolean   @default(true)
+  sharedCategoryId String?   @map("shared_category_id")
+  products         Product[]
   createdAt   DateTime  @default(now())
 
   @@unique([businessId, name])
@@ -1149,8 +1163,10 @@ model Product {
   maxStock    Decimal? @db.Decimal(12, 3)
   tracksBatches Boolean @default(false)
 
-  isActive    Boolean   @default(true)
-  attributes  Json      @default("{}")
+  isActive        Boolean   @default(true)
+  attributes      Json      @default("{}")
+  sharedProductId String?   @map("shared_product_id")
+  priceOverridden Boolean   @default(false) @map("price_overridden")
 
   parentProductId String?
   parentProduct   Product?  @relation("ProductVariants", fields: [parentProductId], references: [id], onDelete: Cascade)
@@ -1174,6 +1190,8 @@ model Product {
   quoteItems             PosQuoteItem[]
   presentations          ProductPresentation[]
   preorderItems          PosPreorderItem[]
+  outgoingTransferItems  StockTransferItem[]   @relation("TransferItemFromProduct")
+  incomingTransferItems  StockTransferItem[]   @relation("TransferItemToProduct")
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -1393,9 +1411,11 @@ model ProductPresentation {
   barcode           String?  @db.VarChar(50)
   sku               String?  @db.VarChar(50)
   cost              Decimal? @db.Decimal(12, 4)
-  isDefaultPurchase Boolean  @default(false)
-  sortOrder         Int      @default(0)
-  isActive          Boolean  @default(true)
+  isDefaultPurchase    Boolean  @default(false)
+  sortOrder            Int      @default(0)
+  isActive             Boolean  @default(true)
+  sharedPresentationId String?  @map("shared_presentation_id")
+  priceOverridden      Boolean  @default(false) @map("price_overridden")
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -2885,6 +2905,7 @@ model Industry {
 
   fieldTemplates IndustryFieldTemplate[]
   businesses     Business[]
+  organizations  Organization[]
 
   @@map("industries")
 }
@@ -3337,32 +3358,76 @@ model PresaleTicketEvent {
   @@map("pos_presale_ticket_events")
 }
 
-// 240a - Empresa y sucursales (Fase 1)
+// 240a / 341a - Empresa y sucursales (Fase 1)
 model Organization {
-  id         String     @id @default(uuid())
-  name       String     @db.VarChar(150)
-  createdAt  DateTime   @default(now()) @map("created_at")
-  updatedAt  DateTime   @updatedAt @map("updated_at")
+  id                   String              @id @default(uuid())
+  name                 String              @db.VarChar(150)
+  industryId           String?             @map("industry_id")
+  industry             Industry?           @relation(fields: [industryId], references: [id], onDelete: SetNull)
+  sharedCatalogEnabled Boolean             @default(false) @map("shared_catalog_enabled")
+  transferCounter      Int                 @default(0) @map("transfer_counter")
+  createdAt            DateTime            @default(now()) @map("created_at")
+  updatedAt            DateTime            @updatedAt @map("updated_at")
 
-  businesses Business[]
+  businesses     Business[]
+  owners         OrganizationOwner[]
+  stockTransfers StockTransfer[]
 
+  @@index([industryId])
   @@map("organizations")
 }
 
-model UserBusinessAccess {
-  id          String   @id @default(uuid())
-  userId      String   @map("user_id")
-  businessId  String   @map("business_id")
-  createdById String?  @map("created_by_id")
-  createdAt   DateTime @default(now()) @map("created_at")
+model OrganizationOwner {
+  id             String       @id @default(uuid())
+  organizationId String       @map("organization_id")
+  userId         String       @map("user_id")
+  createdById    String?      @map("created_by_id")
+  createdAt      DateTime     @default(now()) @map("created_at")
 
-  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  business    Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([organizationId])
+  @@index([userId])
+  @@map("organization_owners")
+}
+
+model UserBusinessAccess {
+  id          String    @id @default(uuid())
+  userId      String    @map("user_id")
+  businessId  String    @map("business_id")
+  role        UserRole?
+  createdById String?   @map("created_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  business    Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
 
   @@unique([userId, businessId])
   @@index([userId])
   @@index([businessId])
   @@map("user_business_access")
+}
+
+// 341g - Serie y correlativo offline propios para equipos registrados en otra sucursal del grupo
+model PosDeviceBranchSeries {
+  id                    String   @id @default(uuid())
+  businessId            String
+  business              Business @relation("BranchSeriesTarget", fields: [businessId], references: [id], onDelete: Cascade)
+  deviceId              String   @db.VarChar(100)
+  homeBusinessId        String
+  homeBusiness          Business @relation("BranchSeriesHome", fields: [homeBusinessId], references: [id], onDelete: Cascade)
+  offlineSeriesPrefix   String   @db.VarChar(16)
+  offlineInvoiceCounter Int      @default(1)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([businessId, deviceId])
+  @@unique([businessId, offlineSeriesPrefix])
+  @@index([businessId])
+  @@index([homeBusinessId])
+  @@map("pos_device_branch_series")
 }
 
 // 244a - Acuerdo comercial por negocio
@@ -3702,4 +3767,73 @@ model PosDeviceBarcodeBlock {
   @@index([businessId, deviceId, status])
   @@index([businessId, deviceId, rangeStart, rangeEnd])
   @@map("pos_device_barcode_blocks")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 343a — SUCURSALES FASE 3: TRASLADOS DE INVENTARIO ENTRE SUCURSALES (2 PASOS)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+enum StockTransferStatus {
+  IN_TRANSIT
+  RECEIVED
+  RECEIVED_WITH_DIFF
+  CANCELLED
+}
+
+model StockTransfer {
+  id             String              @id @default(uuid())
+  organizationId String              @map("organization_id")
+  organization   Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  transferNumber String              @map("transfer_number") @db.VarChar(30)
+  fromBusinessId String              @map("from_business_id")
+  fromBusiness   Business            @relation("TransferFromBusiness", fields: [fromBusinessId], references: [id], onDelete: Restrict)
+  toBusinessId   String              @map("to_business_id")
+  toBusiness     Business            @relation("TransferToBusiness", fields: [toBusinessId], references: [id], onDelete: Restrict)
+  status         StockTransferStatus @default(IN_TRANSIT)
+  notes          String?
+  receiveNotes   String?             @map("receive_notes")
+  sentById       String              @map("sent_by_id")
+  sentBy         User                @relation("TransferSentBy", fields: [sentById], references: [id], onDelete: Restrict)
+  sentAt         DateTime            @default(now()) @map("sent_at")
+  receivedById   String?             @map("received_by_id")
+  receivedBy     User?               @relation("TransferReceivedBy", fields: [receivedById], references: [id], onDelete: Restrict)
+  receivedAt     DateTime?           @map("received_at")
+  cancelledById  String?             @map("cancelled_by_id")
+  cancelledBy    User?               @relation("TransferCancelledBy", fields: [cancelledById], references: [id], onDelete: Restrict)
+  cancelledAt    DateTime?           @map("cancelled_at")
+  cancelReason   String?             @map("cancel_reason")
+  createdAt      DateTime            @default(now()) @map("created_at")
+  updatedAt      DateTime            @default(now()) @updatedAt @map("updated_at")
+
+  items StockTransferItem[]
+
+  @@unique([organizationId, transferNumber])
+  @@index([fromBusinessId, status, createdAt])
+  @@index([toBusinessId, status, createdAt])
+  @@index([organizationId, createdAt])
+  @@map("pos_stock_transfers")
+}
+
+model StockTransferItem {
+  id                  String        @id @default(uuid())
+  transferId          String        @map("transfer_id")
+  transfer            StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  sharedProductId     String?       @map("shared_product_id")
+  fromProductId       String        @map("from_product_id")
+  fromProduct         Product       @relation("TransferItemFromProduct", fields: [fromProductId], references: [id], onDelete: Restrict)
+  toProductId         String?       @map("to_product_id")
+  toProduct           Product?      @relation("TransferItemToProduct", fields: [toProductId], references: [id], onDelete: SetNull)
+  productNameSnapshot String        @map("product_name_snapshot") @db.VarChar(200)
+  unitSnapshot        String        @map("unit_snapshot") @db.VarChar(20)
+  presentationId      String?       @map("presentation_id")
+  presentationFactor  Decimal       @default(1) @map("presentation_factor") @db.Decimal(12, 3)
+  qtySent             Decimal       @map("qty_sent") @db.Decimal(12, 3)
+  qtyReceived         Decimal?      @map("qty_received") @db.Decimal(12, 3)
+  qtyDiff             Decimal?      @map("qty_diff") @db.Decimal(12, 3)
+  diffReason          String?       @map("diff_reason")
+  unitCost            Decimal?      @map("unit_cost") @db.Decimal(12, 4)
+
+  @@unique([transferId, fromProductId])
+  @@index([transferId])
+  @@map("pos_stock_transfer_items")
 }

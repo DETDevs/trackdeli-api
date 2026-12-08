@@ -27,7 +27,10 @@ export class PosPermissionsGuard implements CanActivate {
     const user = request.user;
     if (!user) return false;
 
-    const businessId = request.query.businessId || user.businessId || user.id;
+    const businessId =
+      user.role === UserRole.SUPERADMIN
+        ? request.query.businessId || user.businessId || user.id
+        : user.businessId;
     if (!businessId) {
       throw new ForbiddenException({
         statusCode: 403,

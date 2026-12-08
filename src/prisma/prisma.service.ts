@@ -2319,6 +2319,12 @@ WHERE a."customerId" = c."id"
       await this.ensureCashCloseAuthSchema();
       await this.ensureDeviceCashRegisterSchema();
       await this.ensureMultiBranchSchema();
+      await this.ensureMultiBranchPhase1Schema();
+      await this.ensureDeviceBranchSeriesSchema();
+      await this.ensureSharedCatalogSchema();
+      await this.ensureInventoryTrackingBatchSchema();
+      await this.ensureStockTransfersSchema();
+      await this.ensureOrganizationIndustrySchema();
       await this.ensureCommercialAgreementsSchema();
       await this.ensureCommercial302aSchema();
       await this.ensureBarcodeSequenceSchema();
@@ -4236,6 +4242,328 @@ WHERE a."customerId" = c."id"
       }
     } catch (err: any) {
       this.logger.warn(`[PrismaService] ⚠️ 240a - Advertencia sincronizando esquema multi-sucursal: ${err.message}`);
+    }
+  }
+
+  /**
+   * 341a - Sucursales Fase 1 (dueño del grupo y rol por sucursal):
+   * - user_business_access: columna role ("UserRole" nullable; nulo = hereda user.role)
+   * - organization_owners: id, organization_id, user_id, created_by_id, created_at, unique(organization_id, user_id)
+   * DDL idempotente con advisory lock 340001.
+   */
+  private async ensureMultiBranchPhase1Schema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340001)`);
+      try {
+        // 1. Columna role opcional en user_business_access
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "user_business_access" ADD COLUMN IF NOT EXISTS "role" "UserRole";
+        `);
+
+        // 2. Tabla organization_owners
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "organization_owners" (
+            "id" TEXT NOT NULL,
+            "organization_id" TEXT NOT NULL,
+            "user_id" TEXT NOT NULL,
+            "created_by_id" TEXT,
+            "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "organization_owners_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "organization_owners_organization_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "organizations"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "organization_owners_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "organization_owners_organization_id_user_id_key" UNIQUE ("organization_id", "user_id")
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "organization_owners_organization_id_idx" ON "organization_owners"("organization_id");
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "organization_owners_user_id_idx" ON "organization_owners"("user_id");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340001)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 341a - Advertencia sincronizando esquema sucursales fase 1: ${err.message}`);
+    }
+  }
+
+  /**
+   * 341g - Serie offline propia (V1, V2, ...) para equipos registrados en otra sucursal del grupo:
+   * - Tabla pos_device_branch_series con UNIQUE(businessId, deviceId) y UNIQUE(businessId, offlineSeriesPrefix)
+   * DDL idempotente con advisory lock 340007.
+   */
+  private async ensureDeviceBranchSeriesSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340007)`);
+      try {
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_device_branch_series" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "deviceId" VARCHAR(100) NOT NULL,
+            "homeBusinessId" TEXT NOT NULL,
+            "offlineSeriesPrefix" VARCHAR(16) NOT NULL,
+            "offlineInvoiceCounter" INTEGER NOT NULL DEFAULT 1,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_device_branch_series_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_device_branch_series_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_device_branch_series_homeBusinessId_fkey" FOREIGN KEY ("homeBusinessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_device_branch_series_businessId_deviceId_key" UNIQUE ("businessId", "deviceId"),
+            CONSTRAINT "pos_device_branch_series_businessId_offlineSeriesPrefix_key" UNIQUE ("businessId", "offlineSeriesPrefix")
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_device_branch_series_businessId_idx" ON "pos_device_branch_series"("businessId");
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_device_branch_series_homeBusinessId_idx" ON "pos_device_branch_series"("homeBusinessId");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340007)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 341g - Advertencia sincronizando esquema pos_device_branch_series: ${err.message}`);
+    }
+  }
+
+  /**
+   * 342a - Sucursales Fase 2 (Catálogo compartido — Opción A réplica):
+   * - organizations.shared_catalog_enabled (BOOLEAN DEFAULT false)
+   * - pos_products.shared_product_id (TEXT), price_overridden (BOOLEAN DEFAULT false)
+   * - pos_categories.shared_category_id (TEXT)
+   * - pos_product_presentations.shared_presentation_id (TEXT), price_overridden (BOOLEAN DEFAULT false)
+   * - Índices únicos parciales por (businessId, shared_product_id), (businessId, shared_category_id), (productId, shared_presentation_id)
+   * DDL idempotente con advisory lock 340002.
+   */
+  private async ensureSharedCatalogSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340002)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "organizations"
+          ADD COLUMN IF NOT EXISTS "shared_catalog_enabled" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_products"
+          ADD COLUMN IF NOT EXISTS "shared_product_id" TEXT,
+          ADD COLUMN IF NOT EXISTS "price_overridden" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_categories"
+          ADD COLUMN IF NOT EXISTS "shared_category_id" TEXT;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_product_presentations"
+          ADD COLUMN IF NOT EXISTS "shared_presentation_id" TEXT,
+          ADD COLUMN IF NOT EXISTS "price_overridden" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_products_business_shared_product_uq"
+          ON "pos_products"("businessId", "shared_product_id")
+          WHERE "shared_product_id" IS NOT NULL;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_categories_business_shared_category_uq"
+          ON "pos_categories"("businessId", "shared_category_id")
+          WHERE "shared_category_id" IS NOT NULL;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_product_presentations_product_shared_pres_uq"
+          ON "pos_product_presentations"("productId", "shared_presentation_id")
+          WHERE "shared_presentation_id" IS NOT NULL;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_products_shared_product_id_idx"
+          ON "pos_products"("shared_product_id")
+          WHERE "shared_product_id" IS NOT NULL;
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340002)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 342a - Advertencia sincronizando esquema catálogo compartido: ${err.message}`);
+    }
+  }
+
+  /**
+   * 344b - Rastreo de inventario y cuadre de lotes:
+   * - Agrega valor REGULARIZACION al enum StockMovementType.
+   * DDL idempotente con advisory lock 340008.
+   */
+  private async ensureInventoryTrackingBatchSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340008)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'REGULARIZACION';
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340008)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 344b - Advertencia sincronizando enum StockMovementType.REGULARIZACION: ${err.message}`);
+    }
+  }
+
+  /**
+   * 343a - Sucursales Fase 3 (Traslados entre sucursales en dos pasos):
+   * - Enum StockTransferStatus ('IN_TRANSIT', 'RECEIVED', 'RECEIVED_WITH_DIFF', 'CANCELLED')
+   * - organizations.transfer_counter (INTEGER NOT NULL DEFAULT 0)
+   * - pos_stock_transfers
+   * - pos_stock_transfer_items
+   * DDL aditivo e idempotente con advisory lock 340003.
+   */
+  private async ensureStockTransfersSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340003)`);
+      try {
+        await this.$executeRawUnsafe(`
+          DO $$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'StockTransferStatus') THEN
+              CREATE TYPE "StockTransferStatus" AS ENUM ('IN_TRANSIT', 'RECEIVED', 'RECEIVED_WITH_DIFF', 'CANCELLED');
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "organizations"
+          ADD COLUMN IF NOT EXISTS "transfer_counter" INTEGER NOT NULL DEFAULT 0;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_stock_transfers" (
+            "id" TEXT NOT NULL,
+            "organization_id" TEXT NOT NULL,
+            "transfer_number" VARCHAR(30) NOT NULL,
+            "from_business_id" TEXT NOT NULL,
+            "to_business_id" TEXT NOT NULL,
+            "status" "StockTransferStatus" NOT NULL DEFAULT 'IN_TRANSIT',
+            "notes" TEXT,
+            "receive_notes" TEXT,
+            "sent_by_id" TEXT NOT NULL,
+            "sent_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "received_by_id" TEXT,
+            "received_at" TIMESTAMP(3),
+            "cancelled_by_id" TEXT,
+            "cancelled_at" TIMESTAMP(3),
+            "cancel_reason" TEXT,
+            "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_stock_transfers_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_stock_transfers_organization_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "organizations"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_from_business_id_fkey" FOREIGN KEY ("from_business_id") REFERENCES "businesses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_to_business_id_fkey" FOREIGN KEY ("to_business_id") REFERENCES "businesses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_sent_by_id_fkey" FOREIGN KEY ("sent_by_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_received_by_id_fkey" FOREIGN KEY ("received_by_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfers_cancelled_by_id_fkey" FOREIGN KEY ("cancelled_by_id") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_stock_transfers_organization_id_transfer_number_key"
+          ON "pos_stock_transfers"("organization_id", "transfer_number");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfers_from_business_id_status_created_at_idx"
+          ON "pos_stock_transfers"("from_business_id", "status", "created_at");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfers_to_business_id_status_created_at_idx"
+          ON "pos_stock_transfers"("to_business_id", "status", "created_at");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfers_organization_id_created_at_idx"
+          ON "pos_stock_transfers"("organization_id", "created_at");
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_stock_transfer_items" (
+            "id" TEXT NOT NULL,
+            "transfer_id" TEXT NOT NULL,
+            "shared_product_id" TEXT,
+            "from_product_id" TEXT NOT NULL,
+            "to_product_id" TEXT,
+            "product_name_snapshot" VARCHAR(200) NOT NULL,
+            "unit_snapshot" VARCHAR(20) NOT NULL,
+            "presentation_id" TEXT,
+            "presentation_factor" DECIMAL(12,3) NOT NULL DEFAULT 1,
+            "qty_sent" DECIMAL(12,3) NOT NULL,
+            "qty_received" DECIMAL(12,3),
+            "qty_diff" DECIMAL(12,3),
+            "diff_reason" TEXT,
+            "unit_cost" DECIMAL(12,4),
+            CONSTRAINT "pos_stock_transfer_items_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_stock_transfer_items_transfer_id_fkey" FOREIGN KEY ("transfer_id") REFERENCES "pos_stock_transfers"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfer_items_from_product_id_fkey" FOREIGN KEY ("from_product_id") REFERENCES "pos_products"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_stock_transfer_items_to_product_id_fkey" FOREIGN KEY ("to_product_id") REFERENCES "pos_products"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_stock_transfer_items_transfer_id_from_product_id_key"
+          ON "pos_stock_transfer_items"("transfer_id", "from_product_id");
+        `);
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_transfer_items_transfer_id_idx"
+          ON "pos_stock_transfer_items"("transfer_id");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340003)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 343a - Advertencia sincronizando esquema de traslados: ${err.message}`);
+    }
+  }
+
+  /**
+   * 345a - Alta de sucursales desde el asistente de negocio:
+   * - organizations.industry_id (TEXT, FK opcional a industries.id)
+   * DDL aditivo e idempotente con advisory lock 340009.
+   */
+  private async ensureOrganizationIndustrySchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340009)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "organizations"
+          ADD COLUMN IF NOT EXISTS "industry_id" TEXT;
+        `);
+
+        await this.$executeRawUnsafe(`
+          DO $$ BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint WHERE conname = 'organizations_industry_id_fkey'
+            ) THEN
+              ALTER TABLE "organizations"
+              ADD CONSTRAINT "organizations_industry_id_fkey"
+              FOREIGN KEY ("industry_id") REFERENCES "industries"("id")
+              ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await this.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "organizations_industry_id_idx"
+          ON "organizations"("industry_id");
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340009)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PrismaService] ⚠️ 345a - Advertencia sincronizando organizations.industry_id: ${err.message}`);
     }
   }
 

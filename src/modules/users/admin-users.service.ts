@@ -18,6 +18,10 @@ import * as bcrypt from 'bcrypt';
 
 import { UserQuotaService } from './user-quota.service';
 import { PushService } from '../pos/push/push.service';
+import {
+  assertCanAssignRole,
+  assertCanManageUser,
+} from '../../common/utils/user-hierarchy.util';
 
 const USER_SELECT_FIELDS = {
   id: true,
@@ -40,41 +44,48 @@ export class AdminUsersService {
     private readonly prisma: PrismaService,
     private readonly userQuotaService: UserQuotaService,
     private readonly pushService: PushService,
-  ) {}
+  ) { }
 
   async createUser(currentUser: JwtPayload, dto: AdminCreateUserDto) {
+    if (dto.role === UserRole.WAITER) {
+      throw new UnprocessableEntityException('Los meseros se gestionan en su propia sección (pos_waiters). No se permite crear rol WAITER en User.');
+    }
+
     let targetBusinessId: string | null = null;
-    let targetRole: UserRole = dto.role;
+    const targetRole: UserRole = dto.role;
 
     if (currentUser.role === UserRole.ENCARGADO) {
-      if (dto.role === UserRole.VENDEDOR) {
-        if (!currentUser.businessId) {
-          throw new ForbiddenException('El usuario encargado no tiene un negocio asignado');
-        }
-        targetBusinessId = currentUser.businessId;
-        targetRole = UserRole.VENDEDOR;
-      } else if (dto.role === UserRole.CAJERO) {
-        if (!currentUser.businessId) {
-          throw new ForbiddenException('El usuario encargado no tiene un negocio asignado');
-        }
-        targetBusinessId = currentUser.businessId;
-        targetRole = UserRole.CAJERO;
-      } else {
-        throw new ForbiddenException('El encargado solo puede crear usuarios con rol CAJERO o VENDEDOR');
+      if (!currentUser.businessId) {
+        throw new ForbiddenException('El usuario encargado no tiene un negocio asignado');
       }
+      if (dto.businessId && dto.businessId !== currentUser.businessId) {
+        throw new ForbiddenException('No tenés permiso para crear usuarios en esta sucursal.');
+      }
+      targetBusinessId = currentUser.businessId;
+
+      await assertCanAssignRole(
+        this.prisma,
+        currentUser,
+        targetRole,
+        targetBusinessId,
+        [UserRole.CAJERO, UserRole.VENDEDOR],
+        [
+          UserRole.ENCARGADO,
+          UserRole.CAJERO,
+          UserRole.VENDEDOR,
+          UserRole.REPARTIDOR,
+          UserRole.PREVENTISTA,
+        ],
+        { message: 'No tenés permiso para crear un usuario con este rol.' },
+      );
     } else if (currentUser.role === UserRole.SUPERADMIN) {
       targetBusinessId = dto.businessId || null;
-      targetRole = dto.role;
     } else {
       throw new ForbiddenException('No tienes permisos para crear usuarios');
     }
 
     if (targetBusinessId && (targetRole === UserRole.ENCARGADO || targetRole === UserRole.CAJERO || targetRole === UserRole.VENDEDOR)) {
       await this.userQuotaService.checkQuota(targetBusinessId);
-    }
-
-    if (targetRole === UserRole.WAITER) {
-      throw new UnprocessableEntityException('Los meseros se gestionan en su propia sección (pos_waiters). No se permite crear rol WAITER en User.');
     }
 
     const normalizedEmail = dto.email.trim().toLowerCase();
@@ -141,9 +152,10 @@ export class AdminUsersService {
     }
 
     if (currentUser.role === UserRole.ENCARGADO) {
-      if ((targetUser.role !== UserRole.CAJERO && targetUser.role !== UserRole.VENDEDOR) || targetUser.businessId !== currentUser.businessId) {
-        throw new ForbiddenException('Solo puedes cambiar la contraseña de cajeros y vendedores pertenecientes a tu negocio');
+      if (!currentUser.businessId) {
+        throw new ForbiddenException('No tenés permiso para modificar a este usuario.');
       }
+      await assertCanManageUser(this.prisma, currentUser, targetUser, currentUser.businessId);
     } else if (currentUser.role !== UserRole.SUPERADMIN) {
       throw new ForbiddenException('No tienes permisos para cambiar contraseñas');
     }
@@ -172,7 +184,7 @@ export class AdminUsersService {
 
   async updateStatus(currentUser: JwtPayload, targetUserId: string, dto: AdminUpdateStatusDto) {
     if (targetUserId === currentUser.sub) {
-      throw new ForbiddenException('No puedes modificar tu propio estado de actividad');
+      throw new BadRequestException('No podés desactivar tu propio usuario.');
     }
 
     const targetUser = await this.prisma.user.findUnique({
@@ -184,9 +196,10 @@ export class AdminUsersService {
     }
 
     if (currentUser.role === UserRole.ENCARGADO) {
-      if ((targetUser.role !== UserRole.CAJERO && targetUser.role !== UserRole.VENDEDOR) || targetUser.businessId !== currentUser.businessId) {
-        throw new ForbiddenException('Solo puedes modificar el estado de cajeros y vendedores pertenecientes a tu negocio');
+      if (!currentUser.businessId) {
+        throw new ForbiddenException('No tenés permiso para modificar a este usuario.');
       }
+      await assertCanManageUser(this.prisma, currentUser, targetUser, currentUser.businessId);
     } else if (currentUser.role !== UserRole.SUPERADMIN) {
       throw new ForbiddenException('No tienes permisos para modificar usuarios');
     }

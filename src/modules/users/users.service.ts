@@ -9,6 +9,8 @@ import * as bcrypt from 'bcrypt';
 import { User, UserRole } from '@prisma/client';
 import { UploadService } from '../upload/upload.service';
 import { PushService } from '../pos/push/push.service';
+import { JwtPayload } from '../../common/types/jwt-payload.interface';
+import { assertCanManageUser } from '../../common/utils/user-hierarchy.util';
 
 @Injectable()
 export class UsersService {
@@ -77,7 +79,7 @@ export class UsersService {
     return this.toResponseDto(user);
   }
 
-  async update(id: string, dto: UpdateUserDto, businessId: string): Promise<UserResponseDto> {
+  async update(id: string, dto: UpdateUserDto, businessId: string, actor: JwtPayload): Promise<UserResponseDto> {
     const user = await this.prisma.user.findUnique({
       where: { id },
     });
@@ -85,9 +87,13 @@ export class UsersService {
     if (!user) {
       throw new NotFoundException('Usuario no encontrado');
     }
-    if (user.businessId !== businessId) {
+    if (id === actor.sub && dto.isActive === false) {
+      throw new BadRequestException('No podés desactivar tu propio usuario.');
+    }
+    if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
       throw new ForbiddenException('No puedes modificar usuarios de otra sucursal');
     }
+    await assertCanManageUser(this.prisma, actor, user, businessId);
 
     const updatedUser = await this.prisma.user.update({
       where: { id },
@@ -112,9 +118,9 @@ export class UsersService {
     return this.toResponseDto(updatedUser);
   }
 
-  async deactivate(id: string, businessId: string, requesterId: string): Promise<UserResponseDto> {
-    if (id === requesterId) {
-      throw new BadRequestException('No puedes desactivarte a ti mismo');
+  async deactivate(id: string, businessId: string, actor: JwtPayload): Promise<UserResponseDto> {
+    if (id === actor.sub) {
+      throw new BadRequestException('No podés desactivar tu propio usuario.');
     }
 
     const user = await this.prisma.user.findUnique({
@@ -124,9 +130,10 @@ export class UsersService {
     if (!user) {
       throw new NotFoundException('Usuario no encontrado');
     }
-    if (user.businessId !== businessId) {
+    if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
       throw new ForbiddenException('No puedes desactivar usuarios de otra sucursal');
     }
+    await assertCanManageUser(this.prisma, actor, user, businessId);
 
     const updatedUser = await this.prisma.user.update({
       where: { id },
@@ -141,7 +148,7 @@ export class UsersService {
       );
     }
 
-    this.logger.log(`[deactivate] OK userId=${id} desactivado por requesterId=${requesterId}`);
+    this.logger.log(`[deactivate] OK userId=${id} desactivado por requesterId=${actor.sub}`);
     return this.toResponseDto(updatedUser);
   }
 

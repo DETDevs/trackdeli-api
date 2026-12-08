@@ -32,7 +32,7 @@ export class PosUsersController {
   @Post()
   async createBusinessUser(@CurrentUser() user: JwtPayload, @Body() dto: any, @Query('businessId') qBid?: string) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.posUsersService.createUser(businessId, dto, user.sub);
+    return this.posUsersService.createUser(businessId, dto, user);
   }
 
   @Patch(':id/pin')
@@ -43,7 +43,7 @@ export class PosUsersController {
     @Query('businessId') qBid?: string,
   ) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.posUsersService.setUserPin(businessId, id, dto.pin, user.sub);
+    return this.posUsersService.setUserPin(businessId, id, dto.pin, user);
   }
 
   @Patch(':id')
@@ -54,24 +54,24 @@ export class PosUsersController {
     @Query('businessId') qBid?: string,
   ) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.posUsersService.updateUser(businessId, id, dto, user.sub);
+    return this.posUsersService.updateUser(businessId, id, dto, user);
   }
 
   @Patch(':id/deactivate')
   async deactivateUser(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Query('businessId') qBid?: string) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.posUsersService.deactivateUser(businessId, id, user.sub);
+    return this.posUsersService.deactivateUser(businessId, id, user);
   }
 
   @Patch(':id/activate')
   async activateUser(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Query('businessId') qBid?: string) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.posUsersService.activateUser(businessId, id, user.sub);
+    return this.posUsersService.activateUser(businessId, id, user);
   }
 
   @Post(':id/reset-password')
   async resetPassword(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Query('businessId') qBid?: string) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.posUsersService.resetPassword(businessId, id, user.sub);
+    return this.posUsersService.resetPassword(businessId, id, user);
   }
 }

@@ -10,9 +10,10 @@ import { BusinessesModule } from '../businesses/businesses.module';
 import { LatencyDiagnosticsService } from './latency-diagnostics.service';
 import { ClientVersionModule } from '../client-version/client-version.module';
 import { AuditModule } from '../pos/audit/audit.module';
+import { SharedCatalogModule } from '../pos/shared-catalog/shared-catalog.module';
 
 @Module({
-  imports: [PrismaModule, UploadModule, CommissionsModule, BusinessesModule, ClientVersionModule, AuditModule],
+  imports: [PrismaModule, UploadModule, CommissionsModule, BusinessesModule, ClientVersionModule, AuditModule, SharedCatalogModule],
   controllers: [SuperAdminController, CommercialController],
   providers: [SuperAdminService, LatencyDiagnosticsService, CommercialService],
   exports: [SuperAdminService, CommercialService],

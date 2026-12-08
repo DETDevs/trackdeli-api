@@ -13,9 +13,10 @@ import { ProductsImportController, SuperAdminProductsImportController } from './
 import { BatchesModule } from '../batches/batches.module';
 import { UnitsModule } from '../units/units.module';
 import { UploadModule } from '../../upload/upload.module';
+import { SharedCatalogModule } from '../shared-catalog/shared-catalog.module';
 
 @Module({
-  imports: [PrismaModule, AuditModule, BatchesModule, UnitsModule, UploadModule],
+  imports: [PrismaModule, AuditModule, BatchesModule, UnitsModule, UploadModule, SharedCatalogModule],
   controllers: [
     ProductsImportController,
     SuperAdminProductsImportController,

@@ -3,6 +3,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { ProductsService } from './products.service';
 import { BatchesService } from '../batches/batches.service';
 import { UnitsService } from '../units/units.service';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { validateProductQuantity, DEFAULT_SYSTEM_UNITS } from './product-unit.util';
 import { ProductFieldDataType, StockMovementType, Prisma, UserRole } from '@prisma/client';
 import * as exceljs from 'exceljs';
@@ -115,6 +116,7 @@ export class ProductsImportService {
     private readonly productsService: ProductsService,
     private readonly batchesService: BatchesService,
     @Optional() private readonly unitsService?: UnitsService,
+    @Optional() private readonly sharedCatalogService?: SharedCatalogService,
   ) { }
 
   private normalizeStr(str: any): string {
@@ -1049,10 +1051,13 @@ export class ProductsImportService {
     }
 
     if (!dryRun) {
+      const createdProductIds: string[] = [];
+      const updatedProductIds: string[] = [];
       try {
         await this.prisma.$transaction(async (tx) => {
           for (const item of toCreate) {
             const p = await tx.product.create({ data: item.data });
+            createdProductIds.push(p.id);
             const stockNum = Number(p.stock);
             if (p.trackStock && stockNum > 0) {
               let batchId: string | null = null;
@@ -1140,27 +1145,76 @@ export class ProductsImportService {
                   batchId,
                 },
               });
-            } else if (business?.tracksBatches && p.tracksBatches && item.lotNumber) {
+            } else if (business?.tracksBatches && p.tracksBatches) {
               const currentStock = Number(p.stock);
               if (currentStock > 0) {
-                const existingBatch = await tx.productBatch.findFirst({
-                  where: { businessId, productId: p.id, batchNumber: item.lotNumber },
-                });
-                if (!existingBatch) {
-                  await this.batchesService.receive(tx, {
-                    businessId,
-                    productId: p.id,
-                    batchNumber: item.lotNumber,
-                    expiryDate: item.expiryDate,
-                    qty: currentStock,
-                    cost: p.cost ? Number(p.cost) : null,
-                  });
+                const batchesSum = await this.batchesService.getBatchesSum(
+                  tx,
+                  businessId,
+                  p.id,
+                );
+                const diff = Math.round((currentStock - batchesSum) * 1000) / 1000;
+                if (diff > 0) {
+                  if (item.lotNumber) {
+                    const batch = await this.batchesService.receive(tx, {
+                      businessId,
+                      productId: p.id,
+                      batchNumber: item.lotNumber,
+                      expiryDate: item.expiryDate,
+                      qty: diff,
+                      cost: p.cost ? Number(p.cost) : null,
+                    });
+                    await tx.stockMovement.create({
+                      data: {
+                        businessId,
+                        productId: p.id,
+                        userId,
+                        type: StockMovementType.INITIAL,
+                        quantity: diff,
+                        stockBefore: currentStock,
+                        stockAfter: currentStock,
+                        concept: `Importación de catálogo (lote inicial ${batch.batchNumber})`,
+                        batchId: batch.id,
+                      },
+                    });
+                  } else {
+                    await this.batchesService.ensureInitialBatch(
+                      tx,
+                      businessId,
+                      p.id,
+                      currentStock,
+                      p.cost ? Number(p.cost) : null,
+                      undefined,
+                      {
+                        userId,
+                        recordMovement: true,
+                        concept: 'Importación de catálogo (activación de lotes)',
+                      },
+                    );
+                  }
                 }
               }
             }
             result.updated++;
+            updatedProductIds.push(p.id);
           }
         });
+
+        // 342a: Replicar productos importados a las demás sucursales del grupo si el catálogo compartido está activo
+        if (this.sharedCatalogService && (createdProductIds.length > 0 || updatedProductIds.length > 0)) {
+          for (const pid of createdProductIds) {
+            const rep = await this.sharedCatalogService.replicateProductCreate(businessId, pid, { userId });
+            for (const w of rep.warnings) {
+              result.warnings.push({ row: 0, column: 'sharedCatalog', message: w.message });
+            }
+          }
+          for (const pid of updatedProductIds) {
+            const rep = await this.sharedCatalogService.replicateProductUpdate(businessId, pid, { userId });
+            for (const w of rep.warnings) {
+              result.warnings.push({ row: 0, column: 'sharedCatalog', message: w.message });
+            }
+          }
+        }
       } catch (err: any) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
           const target = Array.isArray(err.meta?.target) ? err.meta.target.join(',') : String(err.meta?.target || '');

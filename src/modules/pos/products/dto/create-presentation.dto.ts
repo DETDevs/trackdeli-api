@@ -70,4 +70,12 @@ export class CreatePresentationDto {
   @Type(() => Number)
   @IsInt()
   sortOrder?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  priceOverridden?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  price_overridden?: boolean;
 }

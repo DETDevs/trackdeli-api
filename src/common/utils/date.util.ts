@@ -399,3 +399,33 @@ export function buildBusinessDateRange(
   return { gte: range.startDate, lte: range.endDate };
 }
 
+/**
+ * Variante explícita para el kárdex de producto:
+ * si se especifica solo `from` (sin `to`), cubre desde el inicio del día local de `from` hasta el fin del día de hoy.
+ * Con ambos `from` y `to`, o solo `to`, mantiene el comportamiento de `buildBusinessDateRange`.
+ */
+export function buildBusinessDateRangeFromToNow(
+  from?: string | null,
+  to?: string | null,
+  timezone: string = DEFAULT_BUSINESS_TIMEZONE,
+): { gte?: Date; lte?: Date } {
+  const cleanFrom = from?.trim();
+  const cleanTo = to?.trim();
+  if (!cleanFrom && !cleanTo) return {};
+
+  if (cleanFrom && !cleanTo) {
+    const startDate = getStartOfDayInTimezone(cleanFrom, timezone);
+    if (isNaN(startDate.getTime())) {
+      throw new BadRequestException('Formato de fecha inválido');
+    }
+    const todayStr = formatDateInTimezone(new Date(), timezone);
+    const endDate = getEndOfDayInTimezone(todayStr, timezone);
+    if (startDate > endDate) {
+      return { gte: startDate };
+    }
+    return { gte: startDate, lte: endDate };
+  }
+
+  return buildBusinessDateRange(cleanFrom, cleanTo, timezone);
+}
+

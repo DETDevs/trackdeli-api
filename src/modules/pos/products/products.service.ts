@@ -6,7 +6,7 @@ import {
   UnprocessableEntityException,
   Logger,
 } from "@nestjs/common";
-import { BusinessProductType, PosVertical, Prisma, ProductFieldDataType, StockMovementType, UserRole } from "@prisma/client";
+import { BusinessProductType, InventoryAdjustmentType, PosVertical, Prisma, ProductFieldDataType, StockMovementType, UserRole } from "@prisma/client";
 import { PrismaService } from "../../../prisma/prisma.service";
 import { AuditService } from "../audit/audit.service";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
@@ -25,8 +25,10 @@ import {
 
 import { BatchesService } from '../batches/batches.service';
 import { UnitsService } from '../units/units.service';
-import { buildBusinessDateRange, formatDateInTimezone } from '../../../common/utils/date.util';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
+import { buildBusinessDateRangeFromToNow, formatDateInTimezone } from '../../../common/utils/date.util';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
   validateProductCreationForIndustry,
@@ -43,6 +45,7 @@ export class ProductsService {
     private readonly auditService: AuditService,
     private readonly batchesService: BatchesService,
     private readonly unitsService: UnitsService,
+    private readonly sharedCatalogService: SharedCatalogService,
   ) { }
 
   public async ensurePharmacyFieldDefinitions(businessId: string): Promise<void> {
@@ -114,6 +117,9 @@ export class ProductsService {
       isVariantParent: Boolean(product.isVariantParent),
       variantAxes: product.variantAxes ?? null,
       variantValues: product.variantValues ?? null,
+      sharedProductId: product.sharedProductId ?? null,
+      priceOverridden: Boolean(product.priceOverridden),
+      isShared: Boolean(product.sharedProductId),
       ...(isRecipe && components ? { components } : {}),
     };
 
@@ -198,12 +204,13 @@ export class ProductsService {
       mapped.channelPrice = null;
     }
 
-    if (userRole === UserRole.CAJERO || userRole === UserRole.WAITER || userRole === UserRole.VENDEDOR) {
+    if (isCostHiddenRole(userRole)) {
       delete mapped.cost;
+      delete mapped.markupPct;
+      delete mapped.markup_pct;
     }
 
     if (userRole === UserRole.VENDEDOR) {
-      delete mapped.markupPct;
       delete mapped.supplierId;
       delete mapped.supplier;
       delete mapped.purchasePrice;
@@ -1103,8 +1110,17 @@ export class ProductsService {
       list_price,
       min_stock,
       supplier_id,
+      priceOverridden: rawPriceOverriddenCamel,
+      price_overridden: rawPriceOverriddenSnake,
       ...productData
     } = dto as any;
+
+    const requestedPriceOverridden =
+      rawPriceOverriddenCamel !== undefined
+        ? Boolean(rawPriceOverriddenCamel)
+        : rawPriceOverriddenSnake !== undefined
+          ? Boolean(rawPriceOverriddenSnake)
+          : false;
 
     if (dto.listPrice !== undefined) productData.listPrice = dto.listPrice;
     if (dto.minStock !== undefined) productData.minStock = dto.minStock;
@@ -1113,6 +1129,7 @@ export class ProductsService {
     const product = await this.prisma.product.create({
       data: {
         ...productData,
+        priceOverridden: requestedPriceOverridden,
         wholesalePrice: rawWholesalePrice != null ? new Prisma.Decimal(rawWholesalePrice) : null,
         wholesaleMinQty: rawWholesaleMinQty != null ? new Prisma.Decimal(rawWholesaleMinQty) : null,
         allowDiscount: rawAllowDiscount !== undefined ? Boolean(rawAllowDiscount) : true,
@@ -1199,17 +1216,36 @@ export class ProductsService {
       ? { activeBatchCount: 0, nextExpiryDate: null }
       : undefined;
 
+    const repCreate = await this.sharedCatalogService.replicateProductCreate(
+      businessId,
+      product.id,
+      { userId },
+    );
+    const productForResponse = repCreate.sharedProductId
+      ? { ...product, sharedProductId: repCreate.sharedProductId }
+      : product;
+
     const formatted = this.filterActiveAttributes(
-      product,
+      productForResponse,
       activeKeys,
       undefined,
       business?.wholesaleEnabled,
     );
 
-    return batchInfo ? { ...formatted, ...batchInfo } : formatted;
+    return {
+      ...formatted,
+      ...(batchInfo || {}),
+      ...(repCreate.warnings.length > 0 ? { sharedCatalogWarnings: repCreate.warnings } : {}),
+    };
   }
 
-  async update(id: string, dto: UpdateProductDto, businessId: string, userId?: string) {
+  async update(
+    id: string,
+    dto: UpdateProductDto,
+    businessId: string,
+    userId?: string,
+    userRole?: string,
+  ) {
     const product = await this.prisma.product.findFirst({ where: { id, businessId } });
     if (!product) throw new NotFoundException("Producto no encontrado");
 
@@ -1218,6 +1254,7 @@ export class ProductsService {
       select: {
         wholesaleEnabled: true,
         useListPrice: true,
+        tracksBatches: true,
         industry: { select: { code: true } },
       },
     });
@@ -1322,18 +1359,7 @@ export class ProductsService {
     }
 
     if (dto.tracksBatches !== undefined) {
-      if (dto.tracksBatches === true && !product.tracksBatches) {
-        const currentStock = Number(product.stock);
-        if (currentStock > 0) {
-          await this.batchesService.ensureInitialBatch(
-            this.prisma,
-            businessId,
-            product.id,
-            currentStock,
-            product.cost != null ? Number(product.cost) : null,
-          );
-        }
-      } else if (dto.tracksBatches === false && product.tracksBatches) {
+      if (dto.tracksBatches === false && product.tracksBatches) {
         const activeBatchesCount = await this.prisma.productBatch.count({
           where: { businessId, productId: product.id, quantity: { gt: 0 } },
         });
@@ -1371,8 +1397,21 @@ export class ProductsService {
       min_stock,
       supplier_id,
       stock: _rawStock,
+      stockAdjustmentReason: rawStockAdjustmentReason,
+      priceOverridden: rawPriceOverriddenCamel,
+      price_overridden: rawPriceOverriddenSnake,
       ...updateData
     } = dto as any;
+
+    const requestedPriceOverridden =
+      rawPriceOverriddenCamel !== undefined
+        ? Boolean(rawPriceOverriddenCamel)
+        : rawPriceOverriddenSnake !== undefined
+          ? Boolean(rawPriceOverriddenSnake)
+          : undefined;
+    if (requestedPriceOverridden !== undefined) {
+      (updateData as any).priceOverridden = requestedPriceOverridden;
+    }
 
     if (rawAllowDiscount !== undefined) {
       (updateData as any).allowDiscount = Boolean(rawAllowDiscount);
@@ -1487,6 +1526,14 @@ export class ProductsService {
     }
 
     this.logger.log(`[update] id=${id} businessId=${businessId}`);
+    const effectiveTracksBatches =
+      dto.tracksBatches !== undefined ? dto.tracksBatches : product.tracksBatches;
+    const isCurrentlyTracked = this.batchesService.isTracked(business, product);
+    const willBeTracked = this.batchesService.isTracked(business, {
+      tracksBatches: effectiveTracksBatches,
+    });
+    const isActivatingBatches = dto.tracksBatches === true && !product.tracksBatches;
+
     const updated = await this.prisma.$transaction(async (tx) => {
       let lockedStockBefore: number | null = null;
       let lockedStockDiff = 0;
@@ -1495,7 +1542,10 @@ export class ProductsService {
         product.cost != null ? new Prisma.Decimal(product.cost.toString()) : null;
       const txUpdateData: any = { ...updateData };
 
-      if (!product.isVariantParent && requestedStock !== undefined) {
+      const needsStockLock =
+        (!product.isVariantParent && requestedStock !== undefined) || isActivatingBatches;
+
+      if (needsStockLock) {
         const lockedRows = await tx.$queryRaw<
           Array<{ stock: Prisma.Decimal; trackStock: boolean; cost: Prisma.Decimal | null }>
         >`
@@ -1511,12 +1561,33 @@ export class ProductsService {
         lockedTrackStock = trackStock ?? lockedRows[0].trackStock;
         lockedCost =
           lockedRows[0].cost != null ? new Prisma.Decimal(lockedRows[0].cost.toString()) : null;
-        lockedStockDiff = round3(requestedStock - lockedStockBefore);
 
-        if (lockedStockDiff > 0) {
-          txUpdateData.stock = { increment: lockedStockDiff };
-        } else if (lockedStockDiff < 0) {
-          txUpdateData.stock = { decrement: round3(Math.abs(lockedStockDiff)) };
+        if (!product.isVariantParent && requestedStock !== undefined) {
+          lockedStockDiff = round3(requestedStock - lockedStockBefore);
+
+          if (lockedStockDiff !== 0) {
+            if (isCurrentlyTracked || willBeTracked) {
+              throw new UnprocessableEntityException({
+                statusCode: 422,
+                error: 'Unprocessable Entity',
+                code: 'BATCH_PRODUCT_DIRECT_STOCK_EDIT_FORBIDDEN',
+                message:
+                  'Este producto controla lotes. Para cambiar el stock usá Compras, Ajuste de inventario o Regularizar lotes.',
+              });
+            }
+
+            if (!userId || !userId.trim() || userId === 'system') {
+              throw new BadRequestException(
+                'Se requiere un usuario autenticado para registrar el cambio de stock.',
+              );
+            }
+
+            if (lockedStockDiff > 0) {
+              txUpdateData.stock = { increment: lockedStockDiff };
+            } else {
+              txUpdateData.stock = { decrement: round3(Math.abs(lockedStockDiff)) };
+            }
+          }
         }
       }
 
@@ -1533,23 +1604,74 @@ export class ProductsService {
         },
       });
 
+      if (isActivatingBatches && lockedStockBefore !== null && lockedStockBefore > 0 && saved.trackStock) {
+        await this.batchesService.ensureInitialBatch(
+          tx,
+          businessId,
+          product.id,
+          lockedStockBefore,
+          saved.cost != null ? Number(saved.cost) : null,
+          undefined,
+          {
+            userId: userId && userId !== 'system' ? userId : undefined,
+            recordMovement: true,
+            concept: 'Activación de control de lotes (lote inicial)',
+          },
+        );
+      }
+
       if (
         !product.isVariantParent &&
         lockedStockBefore !== null &&
         lockedStockDiff !== 0 &&
         lockedTrackStock
       ) {
+        const stockAfter = round3(lockedStockBefore + lockedStockDiff);
+        const adjustmentReason =
+          typeof rawStockAdjustmentReason === 'string' && rawStockAdjustmentReason.trim()
+            ? rawStockAdjustmentReason.trim()
+            : 'Edición manual desde ficha de producto';
+
+        const adjustment = await tx.inventoryAdjustment.create({
+          data: {
+            businessId,
+            productId: product.id,
+            type: InventoryAdjustmentType.CORRECTION,
+            qtyDelta: lockedStockDiff,
+            reason: adjustmentReason,
+            notes: null,
+            userId: userId!,
+            approvedById: null,
+            costAtTime: lockedCost,
+          },
+        });
+
         await tx.stockMovement.create({
           data: {
             businessId,
             productId: product.id,
-            userId: userId || 'system',
+            userId: userId!,
             type: StockMovementType.AJUSTE,
             quantity: lockedStockDiff,
             stockBefore: lockedStockBefore,
-            stockAfter: round3(lockedStockBefore + lockedStockDiff),
+            stockAfter,
             cost: lockedCost,
-            concept: 'Edición manual de producto',
+            concept: adjustmentReason,
+            reference: adjustment.id,
+          },
+        });
+
+        await tx.posAuditLog.create({
+          data: {
+            businessId,
+            userId: userId!,
+            userRole: userRole || 'ENCARGADO',
+            action: 'PRODUCT_STOCK_MANUAL_EDIT',
+            entityType: 'Product',
+            entityId: product.id,
+            before: { stock: lockedStockBefore },
+            after: { stock: stockAfter, qtyDelta: lockedStockDiff },
+            reason: adjustmentReason,
           },
         });
       }
@@ -1621,7 +1743,79 @@ export class ProductsService {
     });
     const activeKeys = new Set(activeFields.map((f) => f.key));
 
-    return this.filterActiveAttributes(updated, activeKeys, undefined, business?.wholesaleEnabled);
+    let finalProduct: any = updated;
+    let repWarnings: any[] = [];
+
+    if (
+      requestedPriceOverridden === false &&
+      product.priceOverridden === true &&
+      dto.price === undefined
+    ) {
+      const synced = await this.sharedCatalogService.syncProductPriceFromShared(
+        businessId,
+        updated.id,
+      );
+      if (synced) {
+        finalProduct = await this.prisma.product.findUnique({
+          where: { id: updated.id },
+          include: {
+            category: true,
+            supplier: { select: { id: true, name: true } },
+            presentations: {
+              where: { isActive: true },
+              orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+            },
+          },
+        });
+      }
+    }
+
+    if (dto.isActive !== false) {
+      const rep = await this.sharedCatalogService.replicateProductUpdate(
+        businessId,
+        updated.id,
+        { userId },
+      );
+      repWarnings = rep.warnings;
+    }
+
+    const formatted = this.filterActiveAttributes(
+      finalProduct,
+      activeKeys,
+      undefined,
+      business?.wholesaleEnabled,
+    );
+    return repWarnings.length > 0
+      ? { ...formatted, sharedCatalogWarnings: repWarnings }
+      : formatted;
+  }
+
+  /**
+   * 342a punto 4: Marcar o quitar precio propio (priceOverridden) en un producto compartido.
+   * Al quitarlo (priceOverridden: false), vuelve a tomar el precio de la última edición compartida.
+   */
+  async setPriceOverride(
+    id: string,
+    businessId: string,
+    body: {
+      priceOverridden: boolean;
+      price?: number;
+      wholesalePrice?: number | null;
+      wholesaleMinQty?: number | null;
+    },
+    userId?: string,
+  ) {
+    const dto: UpdateProductDto = {
+      priceOverridden: Boolean(body.priceOverridden),
+      ...(body.priceOverridden && body.price !== undefined ? { price: body.price } : {}),
+      ...(body.priceOverridden && body.wholesalePrice !== undefined
+        ? { wholesalePrice: body.wholesalePrice }
+        : {}),
+      ...(body.priceOverridden && body.wholesaleMinQty !== undefined
+        ? { wholesaleMinQty: body.wholesaleMinQty }
+        : {}),
+    };
+    return this.update(id, dto, businessId, userId);
   }
 
   async remove(id: string, businessId: string) {
@@ -1886,7 +2080,7 @@ export class ProductsService {
     const where: any = { productId, businessId };
     if (filters?.type) where.type = filters.type;
     if (filters?.from || filters?.to) {
-      where.createdAt = buildBusinessDateRange(filters.from, filters.to);
+      where.createdAt = buildBusinessDateRangeFromToNow(filters.from, filters.to);
     }
 
     const page = Math.max(1, Number(filters?.page) || 1);
@@ -2163,7 +2357,7 @@ export class ProductsService {
       ? Math.round(computedRecipeCostSum * 10000) / 10000
       : undefined;
 
-    return await this.prisma.$transaction(async (tx) => {
+    const recipeRes = await this.prisma.$transaction(async (tx) => {
       // Reemplaza el conjunto completo
       await tx.productComponent.deleteMany({
         where: { parentProductId: productId, businessId },
@@ -2207,6 +2401,15 @@ export class ProductsService {
 
       return this.getRecipeComponents(productId, businessId, tx);
     });
+
+    const repRecipe = await this.sharedCatalogService.replicateRecipeComponents(
+      businessId,
+      productId,
+    );
+    if (repRecipe.warnings.length > 0 && recipeRes && typeof recipeRes === 'object' && !Array.isArray(recipeRes)) {
+      return { ...(recipeRes as any), sharedCatalogWarnings: repRecipe.warnings };
+    }
+    return recipeRes;
   }
 }
 

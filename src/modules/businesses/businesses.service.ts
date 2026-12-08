@@ -54,6 +54,7 @@ export class BusinessesService {
       posPhone: business.posPhone ?? null,
       posFooter: business.posFooter ?? null,
       tracksBatches: (business as any).tracksBatches ?? false,
+      sharedCatalogEnabled: Boolean((business as any).organization?.sharedCatalogEnabled),
       useListPrice: (business as any).useListPrice ?? false,
       twoStepSaleEnabled: (business as any).twoStepSaleEnabled ?? false,
       twoStepTicketTtlHours: (business as any).twoStepTicketTtlHours ?? 4,
@@ -70,6 +71,7 @@ export class BusinessesService {
   async findOne(id: string): Promise<BusinessResponseDto> {
     const business = await this.prisma.business.findUnique({
       where: { id },
+      include: { organization: { select: { sharedCatalogEnabled: true } } },
     });
 
     if (!business) {
@@ -131,6 +133,7 @@ export class BusinessesService {
         ...(dto.autoUpdatePriceOnPurchase !== undefined && { autoUpdatePriceOnPurchase: dto.autoUpdatePriceOnPurchase }),
         ...(dto.taxId !== undefined && { taxId: dto.taxId }),
       },
+      include: { organization: { select: { sharedCatalogEnabled: true } } },
     });
 
     if (dto.latitude !== undefined || dto.longitude !== undefined) {
@@ -148,6 +151,7 @@ export class BusinessesService {
 
     const business = await this.prisma.business.findUnique({
       where: { id: businessId },
+      include: { organization: { select: { sharedCatalogEnabled: true } } },
     });
 
     if (!business) {
@@ -171,6 +175,7 @@ export class BusinessesService {
     const updated = await this.prisma.business.update({
       where: { id: businessId },
       data: { slug },
+      include: { organization: { select: { sharedCatalogEnabled: true } } },
     });
 
     this.logger.log(`[updateSlug] OK businessId=${businessId} slug=${slug}`);

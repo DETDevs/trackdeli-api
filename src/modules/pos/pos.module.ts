@@ -42,6 +42,7 @@ import { UnitsModule } from './units/units.module';
 import { PromotionsModule } from './promotions/promotions.module';
 import { PushModule } from './push/push.module';
 import { PreventaModule } from './preventa/preventa.module';
+import { TransfersModule } from './transfers/transfers.module';
 
 @Module({
   imports: [
@@ -84,10 +85,11 @@ import { PreventaModule } from './preventa/preventa.module';
     PromotionsModule,
     PushModule,
     PreventaModule,
+    TransfersModule,
   ],
   controllers: [PosUsersController],
   providers: [PosUsersService],
-  exports: [ProductFieldsModule, UnitsModule, PosPermissionsModule, AuditModule, PoliciesModule, ApprovalsModule, IdempotencyModule, ExchangeRateModule, PosDevicesModule, WorkshopModule, KitchenModule, PayablesModule, ExpensesModule, PrintAuditModule, BatchesModule, ReceiptLinksModule, PresaleTicketsModule, BanksModule, ChannelsModule, PosQuotesModule, PromotionsModule, PushModule, PreventaModule],
+  exports: [ProductFieldsModule, UnitsModule, PosPermissionsModule, AuditModule, PoliciesModule, ApprovalsModule, IdempotencyModule, ExchangeRateModule, PosDevicesModule, WorkshopModule, KitchenModule, PayablesModule, ExpensesModule, PrintAuditModule, BatchesModule, ReceiptLinksModule, PresaleTicketsModule, BanksModule, ChannelsModule, PosQuotesModule, PromotionsModule, PushModule, PreventaModule, TransfersModule],
 })
 export class PosModule {}
 

@@ -5,10 +5,12 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { InventoryAdjustmentType, Prisma } from '@prisma/client';
+import { InventoryAdjustmentType, Prisma, StockMovementType } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { UpdateBatchDto } from './dto/update-batch.dto';
+import { RegularizeBatchDto, RegularizeBatchMode } from './dto/regularize-batch.dto';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
@@ -24,6 +26,8 @@ export interface BatchAllocation {
   expiryDate: Date | null;
   quantity: number;
   cost: number | null;
+  batchStockBefore?: number;
+  batchStockAfter?: number;
 }
 
 export interface OfflineBatchAllocationResult {
@@ -34,10 +38,22 @@ export interface OfflineBatchAllocationResult {
     quantity: number;
     cost: number | null;
     isExpired: boolean;
+    batchStockBefore?: number;
+    batchStockAfter?: number;
   }>;
   unallocatedQty: number;
   hasExpiredAllocations: boolean;
   totalAllocated: number;
+  productStockAfter?: number;
+}
+
+export interface BatchReturnResult {
+  batchId: string;
+  batchNumber: string;
+  quantity: number;
+  batchStockBefore: number;
+  batchStockAfter: number;
+  isFallback: boolean;
 }
 
 @Injectable()
@@ -64,6 +80,56 @@ export class BatchesService {
     return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Managua' }).format(
       new Date(),
     );
+  }
+
+  private getManaguaDateCompact(date?: Date): string {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Managua' })
+      .format(date || new Date())
+      .replace(/-/g, '');
+  }
+
+  private parseYmdToUtcDate(raw: Date | string): Date {
+    if (raw instanceof Date) {
+      if (isNaN(raw.getTime())) {
+        throw new BadRequestException('Fecha de vencimiento de lote inválida');
+      }
+      return raw;
+    }
+    const str = String(raw).trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(str);
+    if (match) {
+      const y = Number(match[1]);
+      const m = Number(match[2]);
+      const d = Number(match[3]);
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      if (
+        !isNaN(dt.getTime()) &&
+        dt.getUTCFullYear() === y &&
+        dt.getUTCMonth() === m - 1 &&
+        dt.getUTCDate() === d
+      ) {
+        return dt;
+      }
+      throw new BadRequestException('Fecha de vencimiento de lote inválida');
+    }
+    const parsed = new Date(str);
+    if (isNaN(parsed.getTime())) {
+      throw new BadRequestException('Fecha de vencimiento de lote inválida');
+    }
+    return parsed;
+  }
+
+  async getBatchesSum(
+    tx: Prisma.TransactionClient | PrismaService,
+    businessId: string,
+    productId: string,
+  ): Promise<number> {
+    const result: any[] = await (tx as any).$queryRawUnsafe(
+      `SELECT COALESCE(SUM("quantity"), 0)::numeric AS total FROM "pos_product_batches" WHERE "businessId" = $1 AND "productId" = $2;`,
+      businessId,
+      productId,
+    );
+    return round3(result.length > 0 ? Number(result[0].total) : 0);
   }
 
   private extractDateYmd(val: Date | string | null | undefined): string | null {
@@ -128,11 +194,7 @@ export class BatchesService {
 
     let normalizedExpiry: Date | null = null;
     if (params.expiryDate) {
-      const parsed = new Date(params.expiryDate);
-      if (isNaN(parsed.getTime())) {
-        throw new BadRequestException('Fecha de vencimiento de lote inválida');
-      }
-      normalizedExpiry = parsed;
+      normalizedExpiry = this.parseYmdToUtcDate(params.expiryDate);
     }
 
     const existing = await tx.productBatch.findUnique({
@@ -280,6 +342,8 @@ export class BatchesService {
         expiryDate: batch.expiryDate,
         quantity: take,
         cost: batch.cost != null ? Number(batch.cost) : null,
+        batchStockBefore: round3(batchQty),
+        batchStockAfter: newBatchQty,
       });
 
       remaining = round3(remaining - take);
@@ -344,14 +408,7 @@ export class BatchesService {
     );
 
     let remaining = requestedQty;
-    const allocations: Array<{
-      batchId: string;
-      batchNumber: string;
-      expiryDate: Date | null;
-      quantity: number;
-      cost: number | null;
-      isExpired: boolean;
-    }> = [];
+    const allocations: OfflineBatchAllocationResult['allocations'] = [];
     let hasExpiredAllocations = false;
     let totalAllocated = 0;
 
@@ -384,6 +441,8 @@ export class BatchesService {
         quantity: take,
         cost: batch.cost != null ? Number(batch.cost) : null,
         isExpired,
+        batchStockBefore: round3(batchQty),
+        batchStockAfter: newBatchQty,
       });
 
       totalAllocated = round3(totalAllocated + take);
@@ -392,55 +451,198 @@ export class BatchesService {
 
     const unallocatedQty = round3(Math.max(0, remaining));
 
-    await this.syncProductStock(tx, params.productId);
+    const productStockAfter = await this.syncProductStock(tx, params.productId);
 
     return {
       allocations,
       unallocatedQty,
       hasExpiredAllocations,
       totalAllocated,
+      productStockAfter,
     };
   }
 
   /**
    * Reingresa cantidades a los lotes originales de donde salió una venta.
-   * Utilizado en devoluciones de venta con restock y en anulación de venta.
+   * Si no existen asignaciones previas (SaleItemBatch) o queda remanente sin asignar,
+   * devuelve el stock al lote vigente más próximo a vencer o crea DEV-AAAAMMDD.
+   * Nunca pierde stock en silencio.
    */
   async returnToBatches(
     tx: Prisma.TransactionClient,
     saleItemId: string,
     returnQty: number,
-  ) {
+    fallbackContext?: {
+      businessId: string;
+      productId: string;
+      cost?: number | null;
+      occurredAt?: Date;
+    },
+  ): Promise<BatchReturnResult[]> {
     const allocations = await tx.saleItemBatch.findMany({
       where: { saleItemId },
       include: { batch: true },
       orderBy: { createdAt: 'desc' },
     });
 
-    if (allocations.length === 0) {
-      return;
-    }
-
+    const results: BatchReturnResult[] = [];
     let toReturn = round3(returnQty);
+    let resolvedProductId: string | null =
+      fallbackContext?.productId || allocations[0]?.batch?.productId || null;
+    let resolvedBusinessId: string | null =
+      fallbackContext?.businessId || allocations[0]?.batch?.businessId || null;
+    let resolvedCost: number | null =
+      fallbackContext?.cost !== undefined ? fallbackContext.cost : null;
+
     for (const alloc of allocations) {
       if (toReturn <= 0) break;
       const allocQty = Number(alloc.quantity);
       const restoreQty = Math.min(allocQty, toReturn);
+      if (restoreQty <= 0) continue;
+
+      const currentBatch = await tx.productBatch.findUnique({
+        where: { id: alloc.batchId },
+        select: { id: true, batchNumber: true, quantity: true, productId: true, businessId: true },
+      });
+      if (!currentBatch) continue;
+
+      const batchBefore = round3(Number(currentBatch.quantity));
+      const batchAfter = round3(batchBefore + restoreQty);
 
       await tx.productBatch.update({
-        where: { id: alloc.batchId },
+        where: { id: currentBatch.id },
         data: {
           quantity: { increment: restoreQty },
         },
       });
 
+      results.push({
+        batchId: currentBatch.id,
+        batchNumber: currentBatch.batchNumber,
+        quantity: restoreQty,
+        batchStockBefore: batchBefore,
+        batchStockAfter: batchAfter,
+        isFallback: false,
+      });
+
+      resolvedProductId = currentBatch.productId;
+      resolvedBusinessId = currentBatch.businessId;
       toReturn = round3(toReturn - restoreQty);
     }
 
-    const firstBatch = allocations[0]?.batch;
-    if (firstBatch) {
-      await this.syncProductStock(tx, firstBatch.productId);
+    // Fallback: si no había SaleItemBatch o quedó remanente por devolver
+    if (toReturn > 0) {
+      if (!resolvedProductId || !resolvedBusinessId) {
+        const saleItem = await tx.saleItem.findUnique({
+          where: { id: saleItemId },
+          include: {
+            sale: { select: { businessId: true } },
+            product: { select: { id: true, cost: true } },
+          },
+        });
+        if (saleItem?.productId && saleItem.sale?.businessId) {
+          resolvedProductId = resolvedProductId || saleItem.productId;
+          resolvedBusinessId = resolvedBusinessId || saleItem.sale.businessId;
+          if (resolvedCost === null && saleItem.product?.cost != null) {
+            resolvedCost = Number(saleItem.product.cost);
+          }
+        }
+      }
+
+      if (resolvedProductId && resolvedBusinessId) {
+        const todayYmd = this.getManaguaTodayYmd();
+        const candidateBatches: Array<{
+          id: string;
+          batchNumber: string;
+          quantity: any;
+        }> = await tx.$queryRawUnsafe(
+          `SELECT "id", "batchNumber", "quantity"
+           FROM "pos_product_batches"
+           WHERE "businessId" = $1
+             AND "productId" = $2
+             AND ("expiryDate" IS NULL OR "expiryDate" >= $3::date)
+           ORDER BY "expiryDate" ASC NULLS LAST, "createdAt" ASC
+           LIMIT 1
+           FOR UPDATE;`,
+          resolvedBusinessId,
+          resolvedProductId,
+          todayYmd,
+        );
+
+        if (candidateBatches.length > 0) {
+          const target = candidateBatches[0];
+          const batchBefore = round3(Number(target.quantity));
+          const batchAfter = round3(batchBefore + toReturn);
+
+          await tx.productBatch.update({
+            where: { id: target.id },
+            data: { quantity: { increment: toReturn } },
+          });
+
+          results.push({
+            batchId: target.id,
+            batchNumber: target.batchNumber,
+            quantity: toReturn,
+            batchStockBefore: batchBefore,
+            batchStockAfter: batchAfter,
+            isFallback: true,
+          });
+        } else {
+          const devBatchNumber = `DEV-${this.getManaguaDateCompact(fallbackContext?.occurredAt)}`;
+          const existingDev = await tx.productBatch.findUnique({
+            where: {
+              businessId_productId_batchNumber: {
+                businessId: resolvedBusinessId,
+                productId: resolvedProductId,
+                batchNumber: devBatchNumber,
+              },
+            },
+          });
+
+          if (existingDev) {
+            const batchBefore = round3(Number(existingDev.quantity));
+            const batchAfter = round3(batchBefore + toReturn);
+            await tx.productBatch.update({
+              where: { id: existingDev.id },
+              data: { quantity: { increment: toReturn } },
+            });
+            results.push({
+              batchId: existingDev.id,
+              batchNumber: existingDev.batchNumber,
+              quantity: toReturn,
+              batchStockBefore: batchBefore,
+              batchStockAfter: batchAfter,
+              isFallback: true,
+            });
+          } else {
+            const createdDev = await tx.productBatch.create({
+              data: {
+                businessId: resolvedBusinessId,
+                productId: resolvedProductId,
+                batchNumber: devBatchNumber,
+                expiryDate: null,
+                quantity: toReturn,
+                cost: resolvedCost != null ? new Prisma.Decimal(resolvedCost.toString()) : null,
+              },
+            });
+            results.push({
+              batchId: createdDev.id,
+              batchNumber: createdDev.batchNumber,
+              quantity: toReturn,
+              batchStockBefore: 0,
+              batchStockAfter: toReturn,
+              isFallback: true,
+            });
+          }
+        }
+      }
     }
+
+    if (resolvedProductId) {
+      await this.syncProductStock(tx, resolvedProductId);
+    }
+
+    return results;
   }
 
   /**
@@ -563,8 +765,9 @@ export class BatchesService {
   }
 
   /**
-   * Crea o asegura el lote 'INICIAL' (o personalizado) cuando un producto activa tracksBatches
-   * o se crea con stock inicial.
+   * Crea un lote inicial por la diferencia (currentStock - SUM(lotes)) cuando un producto
+   * activa tracksBatches o se crea con stock inicial. Si el nombre 'INICIAL' ya existe,
+   * usa 'INICIAL-2', 'INICIAL-3', etc.
    */
   async ensureInitialBatch(
     tx: Prisma.TransactionClient | PrismaService,
@@ -573,53 +776,506 @@ export class BatchesService {
     currentStock: number,
     cost?: number | null,
     customBatch?: { batchNumber?: string; expiryDate?: Date | null },
+    options?: {
+      userId?: string;
+      recordMovement?: boolean;
+      concept?: string;
+    },
   ) {
-    if (currentStock <= 0) return null;
+    const normalizedStock = round3(Number(currentStock));
+    if (normalizedStock <= 0) return null;
 
-    const batchNumber = customBatch?.batchNumber?.trim() || 'INICIAL';
-    const expiryDate = customBatch?.expiryDate !== undefined ? customBatch.expiryDate : null;
+    const batchesSum = await this.getBatchesSum(tx, businessId, productId);
+    const diff = round3(normalizedStock - batchesSum);
+    if (diff <= 0) return null;
 
-    const existingCount = await (tx as any).productBatch.count({
+    const baseBatchNumber = customBatch?.batchNumber?.trim() || 'INICIAL';
+    const expiryDate =
+      customBatch?.expiryDate !== undefined && customBatch?.expiryDate !== null
+        ? this.parseYmdToUtcDate(customBatch.expiryDate)
+        : null;
+
+    const existingBatches: Array<{ batchNumber: string }> = await (tx as any).productBatch.findMany({
       where: { businessId, productId },
+      select: { batchNumber: true },
     });
+    const usedNames = new Set(existingBatches.map((b) => b.batchNumber));
 
-    if (existingCount === 0) {
-      const batch = await (tx as any).productBatch.create({
-        data: {
-          businessId,
-          productId,
-          batchNumber,
-          expiryDate,
-          quantity: currentStock,
-          cost: cost != null ? new Prisma.Decimal(cost.toString()) : null,
-        },
-      });
-      await this.syncProductStock(tx as any, productId);
-      return batch;
+    let batchNumber = baseBatchNumber;
+    let suffix = 2;
+    while (usedNames.has(batchNumber)) {
+      batchNumber = `${baseBatchNumber}-${suffix}`;
+      suffix++;
     }
 
-    return null;
+    const batch = await (tx as any).productBatch.create({
+      data: {
+        businessId,
+        productId,
+        batchNumber,
+        expiryDate,
+        quantity: diff,
+        cost: cost != null ? new Prisma.Decimal(cost.toString()) : null,
+      },
+    });
+
+    await this.syncProductStock(tx as any, productId);
+
+    if (options?.recordMovement) {
+      let resolvedUserId =
+        options.userId && options.userId !== 'system' ? options.userId : undefined;
+      if (!resolvedUserId) {
+        const fallbackUser = await (tx as any).user.findFirst({
+          where: { businessId },
+          select: { id: true },
+        });
+        resolvedUserId = fallbackUser?.id;
+      }
+
+      if (resolvedUserId) {
+        await (tx as any).stockMovement.create({
+          data: {
+            businessId,
+            productId,
+            userId: resolvedUserId,
+            type: StockMovementType.INITIAL,
+            quantity: diff,
+            stockBefore: normalizedStock,
+            stockAfter: normalizedStock,
+            cost: cost != null ? new Prisma.Decimal(cost.toString()) : null,
+            concept:
+              options.concept ||
+              `Activación de control de lotes (Lote: ${batchNumber}, lote 0 → ${diff})`,
+            batchId: batch.id,
+          },
+        });
+      }
+    }
+
+    return batch;
   }
 
   /**
    * Invariante estricto: Product.stock = SUM(ProductBatch.quantity)
    */
-  async syncProductStock(tx: Prisma.TransactionClient, productId: string) {
+  async syncProductStock(tx: Prisma.TransactionClient, productId: string): Promise<number> {
     const result: any[] = await tx.$queryRawUnsafe(
       `SELECT COALESCE(SUM("quantity"), 0)::numeric AS total FROM "pos_product_batches" WHERE "productId" = $1;`,
       productId,
     );
-    const total = result.length > 0 ? Number(result[0].total) : 0;
+    const total = round3(result.length > 0 ? Number(result[0].total) : 0);
     await tx.product.update({
       where: { id: productId },
       data: { stock: total },
+    });
+    return total;
+  }
+
+  /**
+   * Lista productos del negocio con control de lotes donde Product.stock != SUM(ProductBatch.quantity).
+   */
+  async getMismatches(businessId: string) {
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: { tracksBatches: true },
+    });
+    if (!business?.tracksBatches) {
+      return { data: [], total: 0 };
+    }
+
+    const rows: Array<{
+      productId: string;
+      name: string;
+      sku: string | null;
+      productStock: any;
+      batchesSum: any;
+      difference: any;
+    }> = await this.prisma.$queryRawUnsafe(
+      `SELECT
+        p."id" AS "productId",
+        p."name" AS "name",
+        p."sku" AS "sku",
+        ROUND(p."stock"::numeric, 3) AS "productStock",
+        ROUND(COALESCE(lotes."suma_lotes", 0)::numeric, 3) AS "batchesSum",
+        ROUND((p."stock" - COALESCE(lotes."suma_lotes", 0))::numeric, 3) AS "difference"
+      FROM "pos_products" p
+      LEFT JOIN (
+        SELECT "productId", SUM("quantity") AS "suma_lotes"
+        FROM "pos_product_batches"
+        WHERE "businessId" = $1
+        GROUP BY "productId"
+      ) lotes ON lotes."productId" = p."id"
+      WHERE p."businessId" = $1
+        AND p."tracksBatches" = true
+        AND p."trackStock" = true
+        AND ROUND(p."stock"::numeric, 3) <> ROUND(COALESCE(lotes."suma_lotes", 0)::numeric, 3)
+      ORDER BY ABS(p."stock" - COALESCE(lotes."suma_lotes", 0)) DESC, p."name" ASC;`,
+      businessId,
+    );
+
+    const data = rows.map((r) => ({
+      productId: r.productId,
+      name: r.name,
+      sku: r.sku || null,
+      productStock: round3(Number(r.productStock ?? 0)),
+      batchesSum: round3(Number(r.batchesSum ?? 0)),
+      difference: round3(Number(r.difference ?? 0)),
+    }));
+
+    return {
+      data,
+      total: data.length,
+    };
+  }
+
+  /**
+   * Regulariza el desfase entre Product.stock y SUM(ProductBatch.quantity) para un producto.
+   * Modos: CREATE_BATCH, ASSIGN_TO_BATCH, MATCH_BATCHES, REDUCE_BATCH.
+   * Todo en una sola transacción con SELECT ... FOR UPDATE sobre el producto.
+   */
+  async regularizeProductBatches(
+    businessId: string,
+    productId: string,
+    dto: RegularizeBatchDto,
+    userId: string,
+    userRole: string,
+  ) {
+    if (!userId || !userId.trim() || userId === 'system') {
+      throw new BadRequestException(
+        'Se requiere un usuario autenticado para regularizar lotes.',
+      );
+    }
+
+    const reason = dto.reason?.trim();
+    if (!reason) {
+      throw new BadRequestException('El motivo es obligatorio');
+    }
+
+    const parsedExpiry =
+      dto.expiryDate !== undefined && dto.expiryDate !== null && dto.expiryDate.trim() !== ''
+        ? this.parseYmdToUtcDate(dto.expiryDate)
+        : null;
+
+    return this.prisma.$transaction(async (tx) => {
+      const business = await tx.business.findUnique({
+        where: { id: businessId },
+        select: { id: true, tracksBatches: true },
+      });
+      if (!business?.tracksBatches) {
+        throw new BadRequestException(
+          'El negocio no tiene habilitado el control de lotes.',
+        );
+      }
+
+      const lockedRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          name: string;
+          sku: string | null;
+          stock: Prisma.Decimal;
+          cost: Prisma.Decimal | null;
+          trackStock: boolean;
+          tracksBatches: boolean;
+        }>
+      >`
+        SELECT "id", "name", "sku", "stock", "cost", "trackStock", "tracksBatches"
+        FROM "pos_products"
+        WHERE "id" = ${productId} AND "businessId" = ${businessId}
+        FOR UPDATE
+      `;
+
+      if (!lockedRows.length) {
+        throw new NotFoundException('Producto no encontrado');
+      }
+
+      const lockedProduct = lockedRows[0];
+      if (!lockedProduct.tracksBatches || !lockedProduct.trackStock) {
+        throw new BadRequestException(
+          'Este producto no tiene habilitado el control de lotes.',
+        );
+      }
+
+      const productStockBefore = round3(Number(lockedProduct.stock));
+      const batchesSumBefore = await this.getBatchesSum(tx, businessId, productId);
+      const diff = round3(productStockBefore - batchesSumBefore);
+
+      if (diff === 0) {
+        throw new BadRequestException(
+          'El stock del producto ya coincide con sus lotes.',
+        );
+      }
+
+      const costDec =
+        lockedProduct.cost != null
+          ? new Prisma.Decimal(lockedProduct.cost.toString())
+          : null;
+
+      let affectedBatch: {
+        id: string;
+        batchNumber: string;
+        expiryDate: Date | null;
+        quantity: number;
+      } | null = null;
+      let batchQtyBefore: number | null = null;
+      let batchQtyAfter: number | null = null;
+      let productStockAfter = productStockBefore;
+      let movementQty = 0;
+      let adjustmentQtyDelta = 0;
+      let concept = '';
+      let adjustmentNotes = '';
+
+      if (dto.mode === RegularizeBatchMode.CREATE_BATCH) {
+        if (diff < 0) {
+          throw new BadRequestException(
+            `El modo CREATE_BATCH solo aplica cuando el stock del producto supera la suma de lotes (diferencia actual: ${diff}). Usá REDUCE_BATCH o MATCH_BATCHES.`,
+          );
+        }
+
+        const explicitBatchNumber = dto.batchNumber?.trim();
+        let targetBatchNumber: string;
+        if (explicitBatchNumber) {
+          const existing = await tx.productBatch.findUnique({
+            where: {
+              businessId_productId_batchNumber: {
+                businessId,
+                productId,
+                batchNumber: explicitBatchNumber,
+              },
+            },
+          });
+          if (existing) {
+            throw new ConflictException(
+              `Ya existe un lote con el número '${explicitBatchNumber}' para este producto`,
+            );
+          }
+          targetBatchNumber = explicitBatchNumber;
+        } else {
+          const baseName = `REG-${this.getManaguaDateCompact()}`;
+          const existingBatches = await tx.productBatch.findMany({
+            where: { businessId, productId },
+            select: { batchNumber: true },
+          });
+          const usedNames = new Set(existingBatches.map((b) => b.batchNumber));
+          targetBatchNumber = baseName;
+          let suffix = 2;
+          while (usedNames.has(targetBatchNumber)) {
+            targetBatchNumber = `${baseName}-${suffix}`;
+            suffix++;
+          }
+        }
+
+        const created = await tx.productBatch.create({
+          data: {
+            businessId,
+            productId,
+            batchNumber: targetBatchNumber,
+            expiryDate: parsedExpiry,
+            quantity: diff,
+            cost: costDec,
+          },
+        });
+
+        productStockAfter = await this.syncProductStock(tx, productId);
+        batchQtyBefore = 0;
+        batchQtyAfter = diff;
+        movementQty = diff;
+        adjustmentQtyDelta = 0;
+        affectedBatch = {
+          id: created.id,
+          batchNumber: created.batchNumber,
+          expiryDate: created.expiryDate,
+          quantity: diff,
+        };
+        concept = `Regularización de lote (nuevo lote ${created.batchNumber}, lote 0 → ${diff}): ${reason}`;
+        adjustmentNotes = `Regularización CREATE_BATCH: lote ${created.batchNumber} (+${diff}); stock producto ${productStockBefore} → ${productStockAfter}; suma lotes ${batchesSumBefore} → ${productStockAfter}`;
+      } else if (dto.mode === RegularizeBatchMode.ASSIGN_TO_BATCH) {
+        if (diff < 0) {
+          throw new BadRequestException(
+            `El modo ASSIGN_TO_BATCH solo aplica cuando el stock del producto supera la suma de lotes (diferencia actual: ${diff}). Usá REDUCE_BATCH o MATCH_BATCHES.`,
+          );
+        }
+        if (!dto.batchId?.trim()) {
+          throw new BadRequestException(
+            'El campo batchId es obligatorio para el modo ASSIGN_TO_BATCH.',
+          );
+        }
+
+        const targetBatch = await tx.productBatch.findFirst({
+          where: { id: dto.batchId.trim(), businessId, productId },
+        });
+        if (!targetBatch) {
+          throw new NotFoundException('Lote no encontrado para este producto');
+        }
+
+        batchQtyBefore = round3(Number(targetBatch.quantity));
+        batchQtyAfter = round3(batchQtyBefore + diff);
+
+        const updatedBatch = await tx.productBatch.update({
+          where: { id: targetBatch.id },
+          data: { quantity: batchQtyAfter },
+        });
+
+        productStockAfter = await this.syncProductStock(tx, productId);
+        movementQty = diff;
+        adjustmentQtyDelta = 0;
+        affectedBatch = {
+          id: updatedBatch.id,
+          batchNumber: updatedBatch.batchNumber,
+          expiryDate: updatedBatch.expiryDate,
+          quantity: batchQtyAfter,
+        };
+        concept = `Regularización de lote (asignado a ${updatedBatch.batchNumber}, lote ${batchQtyBefore} → ${batchQtyAfter}): ${reason}`;
+        adjustmentNotes = `Regularización ASSIGN_TO_BATCH: lote ${updatedBatch.batchNumber} (${batchQtyBefore} → ${batchQtyAfter}); stock producto ${productStockBefore} → ${productStockAfter}`;
+      } else if (dto.mode === RegularizeBatchMode.MATCH_BATCHES) {
+        productStockAfter = await this.syncProductStock(tx, productId);
+        const stockDelta = round3(productStockAfter - productStockBefore);
+        movementQty = stockDelta;
+        adjustmentQtyDelta = stockDelta;
+        concept = `Regularización de stock a suma de lotes (${productStockBefore} → ${productStockAfter}): ${reason}`;
+        adjustmentNotes = `Regularización MATCH_BATCHES: stock producto ajustado de ${productStockBefore} a ${productStockAfter} según suma de lotes (${batchesSumBefore})`;
+      } else if (dto.mode === RegularizeBatchMode.REDUCE_BATCH) {
+        if (diff > 0) {
+          throw new BadRequestException(
+            `El modo REDUCE_BATCH solo aplica cuando la suma de lotes supera el stock del producto (diferencia actual: +${diff}). Usá CREATE_BATCH, ASSIGN_TO_BATCH o MATCH_BATCHES.`,
+          );
+        }
+        if (!dto.batchId?.trim()) {
+          throw new BadRequestException(
+            'El campo batchId es obligatorio para el modo REDUCE_BATCH.',
+          );
+        }
+
+        const reduceBy = round3(Math.abs(diff));
+        const targetBatch = await tx.productBatch.findFirst({
+          where: { id: dto.batchId.trim(), businessId, productId },
+        });
+        if (!targetBatch) {
+          throw new NotFoundException('Lote no encontrado para este producto');
+        }
+
+        batchQtyBefore = round3(Number(targetBatch.quantity));
+        if (batchQtyBefore < reduceBy) {
+          throw new BadRequestException(
+            `El lote '${targetBatch.batchNumber}' solo tiene ${batchQtyBefore} unidades y se necesita descontar ${reduceBy}.`,
+          );
+        }
+
+        batchQtyAfter = round3(batchQtyBefore - reduceBy);
+        const updatedBatch = await tx.productBatch.update({
+          where: { id: targetBatch.id },
+          data: { quantity: batchQtyAfter },
+        });
+
+        productStockAfter = await this.syncProductStock(tx, productId);
+        movementQty = -reduceBy;
+        adjustmentQtyDelta = 0;
+        affectedBatch = {
+          id: updatedBatch.id,
+          batchNumber: updatedBatch.batchNumber,
+          expiryDate: updatedBatch.expiryDate,
+          quantity: batchQtyAfter,
+        };
+        concept = `Regularización de lote (reducción en ${updatedBatch.batchNumber}, lote ${batchQtyBefore} → ${batchQtyAfter}): ${reason}`;
+        adjustmentNotes = `Regularización REDUCE_BATCH: lote ${updatedBatch.batchNumber} (${batchQtyBefore} → ${batchQtyAfter}); stock producto ${productStockBefore} → ${productStockAfter}`;
+      }
+
+      const batchesSumAfter = await this.getBatchesSum(tx, businessId, productId);
+
+      const adjustment = await tx.inventoryAdjustment.create({
+        data: {
+          businessId,
+          productId,
+          type: InventoryAdjustmentType.CORRECTION,
+          qtyDelta: adjustmentQtyDelta,
+          reason: `Regularización de lotes (${dto.mode}): ${reason}`,
+          notes: adjustmentNotes,
+          userId,
+          approvedById: null,
+          costAtTime: costDec,
+        },
+      });
+
+      const movement = await tx.stockMovement.create({
+        data: {
+          businessId,
+          productId,
+          userId,
+          type: StockMovementType.REGULARIZACION,
+          quantity: movementQty,
+          stockBefore: productStockBefore,
+          stockAfter: productStockAfter,
+          cost: costDec,
+          concept: concept.slice(0, 300),
+          reference: adjustment.id,
+          batchId: affectedBatch?.id ?? null,
+        },
+      });
+
+      await tx.posAuditLog.create({
+        data: {
+          businessId,
+          userId,
+          userRole: userRole || 'ENCARGADO',
+          action: 'BATCH_REGULARIZE',
+          entityType: 'Product',
+          entityId: productId,
+          before: {
+            productStock: productStockBefore,
+            batchesSum: batchesSumBefore,
+            difference: diff,
+            ...(batchQtyBefore !== null ? { batchQuantity: batchQtyBefore } : {}),
+          },
+          after: {
+            mode: dto.mode,
+            productStock: productStockAfter,
+            batchesSum: batchesSumAfter,
+            difference: round3(productStockAfter - batchesSumAfter),
+            ...(affectedBatch
+              ? {
+                  batchId: affectedBatch.id,
+                  batchNumber: affectedBatch.batchNumber,
+                  expiryDateYmd: this.extractDateYmd(affectedBatch.expiryDate),
+                  batchQuantity: batchQtyAfter,
+                }
+              : {}),
+          },
+          reason,
+        },
+      });
+
+      return {
+        product: {
+          id: lockedProduct.id,
+          name: lockedProduct.name,
+          sku: lockedProduct.sku || null,
+          stock: productStockAfter,
+        },
+        mode: dto.mode,
+        stockBalance: {
+          productStock: productStockAfter,
+          batchesSum: batchesSumAfter,
+          difference: round3(productStockAfter - batchesSumAfter),
+        },
+        batch: affectedBatch
+          ? {
+              id: affectedBatch.id,
+              batchNumber: affectedBatch.batchNumber,
+              expiryDate: affectedBatch.expiryDate,
+              expiryDateYmd: this.extractDateYmd(affectedBatch.expiryDate),
+              quantity: affectedBatch.quantity,
+            }
+          : null,
+        movementId: movement.id,
+        adjustmentId: adjustment.id,
+      };
     });
   }
 
   /**
    * Lista los lotes de un producto.
    */
-  async getBatchesByProduct(businessId: string, productId: string) {
+  async getBatchesByProduct(businessId: string, productId: string, userRole?: string) {
+    const hideCost = isCostHiddenRole(userRole);
     const product = await this.prisma.product.findFirst({
       where: { id: productId, businessId },
       select: { id: true, name: true, tracksBatches: true, stock: true },
@@ -633,28 +1289,36 @@ export class BatchesService {
       orderBy: [{ expiryDate: 'asc' }, { createdAt: 'asc' }],
     });
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const todayYmd = this.getManaguaTodayYmd();
+    const productStock = round3(Number(product.stock));
+    const batchesSum = round3(
+      batches.reduce((sum, b) => sum + Number(b.quantity), 0),
+    );
+    const difference = round3(productStock - batchesSum);
 
     return {
       product,
+      stockBalance: {
+        productStock,
+        batchesSum,
+        difference,
+      },
       batches: batches.map((b) => {
+        const daysRemaining = this.computeDaysToExpiry(b.expiryDate, todayYmd);
         let status = 'NORMAL';
-        if (b.expiryDate) {
-          const exp = new Date(b.expiryDate);
-          exp.setHours(0, 0, 0, 0);
-          const diffMs = exp.getTime() - today.getTime();
-          const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-          if (diffDays < 0) status = 'VENCIDO';
-          else if (diffDays <= 30) status = 'CRITICO';
-          else if (diffDays <= 60) status = 'PROXIMO';
+        if (daysRemaining !== null) {
+          if (daysRemaining < 0) status = 'VENCIDO';
+          else if (daysRemaining <= 30) status = 'CRITICO';
+          else if (daysRemaining <= 60) status = 'PROXIMO';
         }
         return {
           id: b.id,
           batchNumber: b.batchNumber,
           expiryDate: b.expiryDate,
+          expiryDateYmd: this.extractDateYmd(b.expiryDate),
+          daysRemaining,
           quantity: Number(b.quantity),
-          cost: b.cost != null ? Number(b.cost) : null,
+          ...(hideCost ? {} : { cost: b.cost != null ? Number(b.cost) : null }),
           status,
           createdAt: b.createdAt,
           updatedAt: b.updatedAt,
@@ -688,8 +1352,7 @@ export class BatchesService {
       orderBy: [{ expiryDate: 'asc' }, { createdAt: 'asc' }],
     });
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const todayYmd = this.getManaguaTodayYmd();
 
     const items: any[] = [];
     let totalValueAtRisk = 0;
@@ -708,14 +1371,9 @@ export class BatchesService {
       const val = round2(qty * unitCost);
 
       let status: 'VENCIDO' | 'CRITICO' | 'PROXIMO' | 'NORMAL' = 'NORMAL';
-      let daysRemaining: number | null = null;
+      const daysRemaining = this.computeDaysToExpiry(b.expiryDate, todayYmd);
 
-      if (b.expiryDate) {
-        const exp = new Date(b.expiryDate);
-        exp.setHours(0, 0, 0, 0);
-        const diffMs = exp.getTime() - today.getTime();
-        daysRemaining = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-
+      if (daysRemaining !== null) {
         if (daysRemaining < 0) {
           status = 'VENCIDO';
           summary.vencidos.count++;
@@ -751,6 +1409,7 @@ export class BatchesService {
         id: b.id,
         batchNumber: b.batchNumber,
         expiryDate: b.expiryDate,
+        expiryDateYmd: this.extractDateYmd(b.expiryDate),
         quantity: qty,
         unitCost,
         valueAtRisk: val,
@@ -813,7 +1472,7 @@ export class BatchesService {
     }
 
     if (dto.expiryDate !== undefined) {
-      dataToUpdate.expiryDate = dto.expiryDate ? new Date(dto.expiryDate) : null;
+      dataToUpdate.expiryDate = dto.expiryDate ? this.parseYmdToUtcDate(dto.expiryDate) : null;
     }
 
     const updated = await this.prisma.productBatch.update({
@@ -833,7 +1492,10 @@ export class BatchesService {
       reason: 'Edición de número de lote o fecha de vencimiento',
     });
 
-    return updated;
+    return {
+      ...updated,
+      expiryDateYmd: this.extractDateYmd(updated.expiryDate),
+    };
   }
 
   /**
@@ -947,11 +1609,18 @@ export class BatchesService {
     let totalReturned = 0;
     let totalExpired = 0;
     let totalAdjusted = 0;
+    let totalRegularized = 0;
 
     for (const m of movements) {
       const mq = Number(m.quantity);
       if (m.type === 'DEVOLUCION') {
         totalReturned += mq;
+      } else if (m.type === StockMovementType.REGULARIZACION) {
+        totalRegularized += mq;
+        // Excluir REGULARIZACION de totalAdjusted cuando el stock del producto no cambió
+        if (round3(Number(m.stockBefore)) !== round3(Number(m.stockAfter))) {
+          totalAdjusted += mq;
+        }
       } else if (
         m.type === 'AJUSTE' &&
         (m.concept.toLowerCase().includes('expired') || m.concept.toLowerCase().includes('vencid'))
@@ -964,6 +1633,7 @@ export class BatchesService {
     totalReturned = round3(totalReturned);
     totalExpired = round3(totalExpired);
     totalAdjusted = round3(totalAdjusted);
+    totalRegularized = round3(totalRegularized);
 
     const currentBalance = round3(Number(batch.quantity));
 
@@ -1081,6 +1751,7 @@ export class BatchesService {
         id: batch.id,
         batchNumber: batch.batchNumber,
         expiryDate: batch.expiryDate,
+        expiryDateYmd: this.extractDateYmd(batch.expiryDate),
         currentQuantity: currentBalance,
         cost: batch.cost != null ? Number(batch.cost) : null,
         effectiveCost: unitCost,
@@ -1105,6 +1776,7 @@ export class BatchesService {
         totalReturned,
         totalExpired,
         totalAdjusted,
+        totalRegularized,
         currentBalance,
         sellableBalance: isExpired ? 0 : currentBalance,
         expiredInStock: pendingExpiredUnits,
@@ -1222,6 +1894,7 @@ export class BatchesService {
       batchId: r.batchId,
       batchNumber: r.batchNumber,
       expiryDate: r.expiryDate || null,
+      expiryDateYmd: this.extractDateYmd(r.expiryDate),
       totalQuantitySold: round3(Number(r.totalQuantitySold ?? 0)),
       totalRevenue: round2(Number(r.totalRevenue ?? 0)),
       salesCount: Number(r.salesCount ?? 0),
@@ -1350,6 +2023,7 @@ export class BatchesService {
         batchId: batch?.id || null,
         batchNumber: batch?.batchNumber || null,
         expiryDate: batch?.expiryDate || null,
+        expiryDateYmd: this.extractDateYmd(batch?.expiryDate),
         quantity: qty,
         unitCost,
         unitPrice,
@@ -1425,6 +2099,7 @@ export class BatchesService {
           batchId: b.id,
           batchNumber: b.batchNumber,
           expiryDate: b.expiryDate,
+          expiryDateYmd: this.extractDateYmd(b.expiryDate),
           daysExpired: Math.abs(daysToExpiry),
           quantity: qty,
           unitCost,

@@ -9,6 +9,8 @@ export class TokenResponseDto {
     email: string;
     role: UserRole;
     businessId: string;
+    isOrgOwner?: boolean;
+    organizationId?: string | null;
     phone?: string | null;
     vehicleType?: string | null;
     vehiclePlate?: string | null;
@@ -42,6 +44,10 @@ export class TokenResponseDto {
     id: string;
     name: string;
     slug: string | null;
+    role: UserRole;
+    isOwner: boolean;
     isPrimary: boolean;
+    organizationId: string | null;
+    organizationName: string | null;
   }>;
 }

@@ -92,13 +92,13 @@ export class UsersController {
     @Body() dto: UpdateUserDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.service.update(id, dto, user.businessId);
+    return this.service.update(id, dto, user.businessId, user);
   }
 
   @Delete(':id')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   deactivate(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.service.deactivate(id, user.businessId, user.sub);
+    return this.service.deactivate(id, user.businessId, user);
   }
 
   @Get('health')
