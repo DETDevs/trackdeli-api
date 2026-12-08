@@ -32,7 +32,7 @@ export class PosUsersController {
   @Post()
   async createBusinessUser(@CurrentUser() user: JwtPayload, @Body() dto: any, @Query('businessId') qBid?: string) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.posUsersService.createUser(businessId, dto, user.sub);
+    return this.posUsersService.createUser(businessId, dto, user);
   }
 
   @Patch(':id/pin')

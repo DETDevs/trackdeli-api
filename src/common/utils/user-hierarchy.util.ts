@@ -149,3 +149,98 @@ export async function assertCanManageUser(
     throw new ForbiddenException('No tenés permiso para modificar a este usuario.');
   }
 }
+
+/**
+ * 346j: Verifica en BD si `actor` es dueño del grupo (`organization_owners`)
+ * al que pertenece `activeBusinessId`.
+ */
+export async function isActorOrgOwnerForBusiness(
+  prisma: PrismaService,
+  actor: Pick<JwtPayload, 'sub' | 'role' | 'businessId'>,
+  activeBusinessId?: string | null,
+): Promise<boolean> {
+  if (!activeBusinessId || !actor?.sub) {
+    return false;
+  }
+
+  const activeBiz = await prisma.business.findUnique({
+    where: { id: activeBusinessId },
+    select: { organizationId: true },
+  });
+
+  if (!activeBiz?.organizationId) {
+    return false;
+  }
+
+  const ownerRow = await prisma.organizationOwner.findUnique({
+    where: {
+      organizationId_userId: {
+        organizationId: activeBiz.organizationId,
+        userId: actor.sub,
+      },
+    },
+    select: { id: true },
+  });
+
+  return Boolean(ownerRow);
+}
+
+/**
+ * 346j: Evalúa si `actor` puede asignar `targetRole` (al crear usuario o cambiar rol)
+ * en `activeBusinessId` según su posición en la jerarquía:
+ * - SUPERADMIN: puede asignar roles según `allowSuperadminAny` o `allowedForOwner`.
+ * - Nadie salvo SUPERADMIN puede asignar SUPERADMIN.
+ * - Dueño del grupo en `activeBusinessId`: roles en `allowedForOwner`.
+ * - ENCARGADO (no dueño): roles en `allowedForEncargado`.
+ */
+export async function canAssignRole(
+  prisma: PrismaService,
+  actor: Pick<JwtPayload, 'sub' | 'role' | 'businessId'>,
+  targetRole: UserRole,
+  activeBusinessId: string | null | undefined,
+  allowedForEncargado: readonly UserRole[],
+  allowedForOwner: readonly UserRole[],
+  options?: { allowSuperadminAny?: boolean },
+): Promise<boolean> {
+  if (actor.role === UserRole.SUPERADMIN) {
+    return options?.allowSuperadminAny ? true : allowedForOwner.includes(targetRole);
+  }
+
+  if (targetRole === UserRole.SUPERADMIN) {
+    return false;
+  }
+
+  if (actor.role !== UserRole.ENCARGADO || !activeBusinessId) {
+    return false;
+  }
+
+  const isOwner = await isActorOrgOwnerForBusiness(prisma, actor, activeBusinessId);
+  return isOwner
+    ? allowedForOwner.includes(targetRole)
+    : allowedForEncargado.includes(targetRole);
+}
+
+export async function assertCanAssignRole(
+  prisma: PrismaService,
+  actor: Pick<JwtPayload, 'sub' | 'role' | 'businessId'>,
+  targetRole: UserRole,
+  activeBusinessId: string | null | undefined,
+  allowedForEncargado: readonly UserRole[],
+  allowedForOwner: readonly UserRole[],
+  options?: { allowSuperadminAny?: boolean; message?: string },
+): Promise<void> {
+  const allowed = await canAssignRole(
+    prisma,
+    actor,
+    targetRole,
+    activeBusinessId,
+    allowedForEncargado,
+    allowedForOwner,
+    options,
+  );
+  if (!allowed) {
+    throw new ForbiddenException(
+      options?.message || 'No tenés permiso para asignar este rol.',
+    );
+  }
+}

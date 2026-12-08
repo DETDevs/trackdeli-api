@@ -88,7 +88,7 @@ export class UsersService {
       throw new NotFoundException('Usuario no encontrado');
     }
     if (id === actor.sub && dto.isActive === false) {
-      throw new ForbiddenException('No tenés permiso para modificar a este usuario.');
+      throw new BadRequestException('No podés desactivar tu propio usuario.');
     }
     if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
       throw new ForbiddenException('No puedes modificar usuarios de otra sucursal');
@@ -120,7 +120,7 @@ export class UsersService {
 
   async deactivate(id: string, businessId: string, actor: JwtPayload): Promise<UserResponseDto> {
     if (id === actor.sub) {
-      throw new BadRequestException('No puedes desactivarte a ti mismo');
+      throw new BadRequestException('No podés desactivar tu propio usuario.');
     }
 
     const user = await this.prisma.user.findUnique({

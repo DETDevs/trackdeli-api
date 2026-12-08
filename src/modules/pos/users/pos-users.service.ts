@@ -5,7 +5,10 @@ import { UserRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PushService } from '../push/push.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
-import { assertCanManageUser } from '../../../common/utils/user-hierarchy.util';
+import {
+  assertCanAssignRole,
+  assertCanManageUser,
+} from '../../../common/utils/user-hierarchy.util';
 import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
 
 type ManageActor = Pick<JwtPayload, 'sub' | 'role' | 'businessId'>;
@@ -134,18 +137,31 @@ export class PosUsersService {
     return { users, usage };
   }
 
-  async createUser(businessId: string, dto: any, creatorId: string) {
+  async createUser(businessId: string, dto: any, actor: ManageActor) {
     if (dto.role === UserRole.WAITER) {
       throw new UnprocessableEntityException('Los meseros se gestionan en su propia sección (pos_waiters). No se permite crear rol WAITER aquí.');
     }
+
     if (
+      dto.role !== UserRole.ENCARGADO &&
       dto.role !== UserRole.CAJERO &&
       dto.role !== UserRole.VENDEDOR &&
-      dto.role !== UserRole.REPARTIDOR
+      dto.role !== UserRole.REPARTIDOR &&
+      dto.role !== UserRole.SUPERADMIN
     ) {
-      throw new UnprocessableEntityException('Rol inválido. Solo puede crear CAJERO, VENDEDOR o REPARTIDOR.');
+      throw new UnprocessableEntityException('Rol inválido. Solo puede crear CAJERO, VENDEDOR, REPARTIDOR o ENCARGADO (si sos dueño).');
     }
-    
+
+    await assertCanAssignRole(
+      this.prisma,
+      actor,
+      dto.role,
+      businessId,
+      [UserRole.CAJERO, UserRole.VENDEDOR, UserRole.REPARTIDOR],
+      [UserRole.ENCARGADO, UserRole.CAJERO, UserRole.VENDEDOR, UserRole.REPARTIDOR],
+      { message: 'No tenés permiso para crear un usuario con este rol.' },
+    );
+
     await this.quotaService.checkQuota(businessId);
 
     const tempPassword = this.generateTempPassword();
@@ -175,12 +191,13 @@ export class PosUsersService {
         email: true,
         phone: true,
         role: true,
+        businessId: true,
         isActive: true,
         createdAt: true,
       }
     });
 
-    this.logger.log(`[createUser] creatorId=${creatorId} creó a userId=${user.id} role=${user.role} en businessId=${businessId}`);
+    this.logger.log(`[createUser] creatorId=${actor.sub} creó a userId=${user.id} role=${user.role} en businessId=${businessId}`);
     return { user, tempPassword };
   }
 
@@ -206,15 +223,28 @@ export class PosUsersService {
       if (user.id === actor.sub) {
         throw new ForbiddenException('No puede cambiar su propio rol');
       }
-      if (
-        actor.role === UserRole.ENCARGADO &&
-        (dto.role === UserRole.ENCARGADO || dto.role === UserRole.SUPERADMIN)
-      ) {
-        throw new ForbiddenException('No tenés permiso para modificar a este usuario.');
-      }
       if (dto.role === UserRole.WAITER) {
         throw new UnprocessableEntityException('Los meseros se gestionan en su propia sección (pos_waiters). No se permite asignar rol WAITER aquí.');
       }
+      if (
+        dto.role !== UserRole.ENCARGADO &&
+        dto.role !== UserRole.CAJERO &&
+        dto.role !== UserRole.VENDEDOR &&
+        dto.role !== UserRole.SUPERADMIN
+      ) {
+        throw new UnprocessableEntityException('Solo puede cambiar el rol a CAJERO, VENDEDOR o ENCARGADO (si sos dueño)');
+      }
+
+      await assertCanAssignRole(
+        this.prisma,
+        actor,
+        dto.role,
+        targetBranchId,
+        [UserRole.CAJERO, UserRole.VENDEDOR],
+        [UserRole.ENCARGADO, UserRole.CAJERO, UserRole.VENDEDOR],
+        { message: 'No tenés permiso para modificar a este usuario.' },
+      );
+
       if (dto.role === UserRole.VENDEDOR) {
         const business = await this.prisma.business.findUnique({
           where: { id: targetBranchId },
@@ -223,8 +253,6 @@ export class PosUsersService {
         if (!business?.twoStepSaleEnabled) {
           throw new BadRequestException('El modo Venta en dos pasos no está habilitado para este negocio. No se puede asignar el rol VENDEDOR.');
         }
-      } else if (dto.role !== UserRole.CAJERO) {
-        throw new UnprocessableEntityException('Solo puede cambiar el rol a CAJERO o VENDEDOR');
       }
       updateData.role = dto.role;
     }
@@ -241,7 +269,7 @@ export class PosUsersService {
   async deactivateUser(businessId: string, id: string, actor: ManageActor) {
     const user = await this.prisma.user.findUnique({ where: { id } });
     if (!user) throw new NotFoundException('Usuario no encontrado');
-    if (user.id === actor.sub) throw new ForbiddenException('No puede desactivarse a sí mismo');
+    if (user.id === actor.sub) throw new BadRequestException('No podés desactivar tu propio usuario.');
     if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
       throw new ForbiddenException('No puedes desactivar usuarios de otra sucursal');
     }
