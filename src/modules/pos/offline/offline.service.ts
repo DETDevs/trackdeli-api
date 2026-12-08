@@ -25,6 +25,8 @@ import { BusinessProductsService } from "../../business-products/business-produc
 import { BusinessProductType } from "@prisma/client";
 import { calculateSaleTotals, RawSaleItemCalculationInput } from "../sales/utils/sale-calculation.util";
 import { PosPaymentMethod, Prisma, ProductFieldDataType, UserRole } from "@prisma/client";
+import { isCostHiddenRole } from "../../../common/utils/user-hierarchy.util";
+import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
 
 @Injectable()
 export class OfflineService {
@@ -274,19 +276,12 @@ export class OfflineService {
               select: { id: true, businessId: true, isActive: true, role: true },
             });
 
-            let belongsToBusiness = Boolean(offlineUser && offlineUser.businessId === businessId);
-            if (!belongsToBusiness && offlineUser && offlineUser.role === UserRole.ENCARGADO) {
-              const branchAccess = await tx.userBusinessAccess.findUnique({
-                where: {
-                  userId_businessId: {
-                    userId: offlineUser.id,
-                    businessId,
-                  },
-                },
-                select: { id: true },
-              });
-              belongsToBusiness = Boolean(branchAccess);
-            }
+            const access = offlineUser
+              ? await resolveBranchAccess(tx, offlineUser, businessId, {
+                  ignoreInactiveUser: true,
+                })
+              : null;
+            const belongsToBusiness = Boolean(access?.allowed);
 
             if (belongsToBusiness && offlineUser) {
               effectiveCashierId = offlineUser.id;
@@ -1387,7 +1382,8 @@ export class OfflineService {
     };
   }
 
-  async getCatalogSnapshot(businessId: string, since?: string) {
+  async getCatalogSnapshot(businessId: string, since?: string, userRole?: UserRole | string) {
+    const hideCost = isCostHiddenRole(userRole);
     const [categories, products, business, activeFieldsWithOptions, presentationAgg, soldAggs] = await Promise.all([
       this.prisma.category.findMany({
         where: { businessId, isActive: true },
@@ -1774,10 +1770,24 @@ export class OfflineService {
       product_fields: productFields,
       products: products.map((p) => {
         const isRecipe = Boolean(p.isRecipe);
-        const { recipeComponents, reservedStock: _rStock, presentations: rawPresentations, ...rest } = p as any;
+        const {
+          recipeComponents,
+          reservedStock: _rStock,
+          presentations: rawPresentations,
+          cost: rawCost,
+          markupPct: rawMarkupPct,
+          ...rest
+        } = p as any;
         const stockNum = Number(p.stock);
         return {
           ...rest,
+          ...(hideCost
+            ? {}
+            : {
+                cost: rawCost,
+                markup_pct: rawMarkupPct != null ? Number(rawMarkupPct) : null,
+                markupPct: rawMarkupPct != null ? Number(rawMarkupPct) : null,
+              }),
           stock: stockNum,
           minStock: Number(p.minStock),
           maxStock: p.maxStock != null ? Number(p.maxStock) : null,
@@ -1791,13 +1801,11 @@ export class OfflineService {
           promoDiscountPct: (p as any).promoDiscountPct != null ? Number((p as any).promoDiscountPct) : null,
           list_price: p.listPrice != null ? Number(p.listPrice) : null,
           listPrice: p.listPrice != null ? Number(p.listPrice) : null,
-          markup_pct: p.markupPct != null ? Number(p.markupPct) : null,
-          markupPct: p.markupPct != null ? Number(p.markupPct) : null,
           taxable: Boolean(p.taxable),
           unit: p.unit || 'UND',
           baseUnitName: (p as any).baseUnitName?.trim() || 'Unidad',
           presentations: Array.isArray(rawPresentations)
-            ? rawPresentations.map((pr: any) => formatPresentation(pr, undefined, stockNum))
+            ? rawPresentations.map((pr: any) => formatPresentation(pr, userRole, stockNum))
             : [],
           trackInventory: p.trackStock,
           isRecipe,

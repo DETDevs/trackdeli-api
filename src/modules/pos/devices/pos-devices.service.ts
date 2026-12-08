@@ -28,6 +28,10 @@ import { PushCategory } from '../push/push.constants';
 import { PosAction, PosPermissionsService } from '../permissions/permissions.service';
 import { PoliciesService } from '../policies/policies.service';
 import {
+  canAccessBranch,
+  getBranchAuthorizedUsers,
+} from '../../../common/utils/branch-access.util';
+import {
   deriveDevicePinVerifier,
   generateDeviceSecret,
   hashDeviceSecret,
@@ -1793,7 +1797,7 @@ export class PosDevicesService {
   }
 
   /**
-   * 341d: Misma regla de acceso a sucursal que AuthService.resolveBranchAccess (341a).
+   * 341d / 346c: Misma regla de acceso a sucursal que AuthService.resolveBranchAccess (helper unificado).
    */
   private async canActorAccessBusiness(
     actor: JwtPayload,
@@ -1810,7 +1814,6 @@ export class PosDevicesService {
         role: true,
         businessId: true,
         isActive: true,
-        business: { select: { organizationId: true } },
       },
     });
 
@@ -1818,49 +1821,7 @@ export class PosDevicesService {
       return false;
     }
 
-    if (actorUser.role === UserRole.SUPERADMIN) {
-      return true;
-    }
-
-    if (targetBiz.organizationId) {
-      const ownerRow = await this.prisma.organizationOwner.findUnique({
-        where: {
-          organizationId_userId: {
-            organizationId: targetBiz.organizationId,
-            userId: actorUser.id,
-          },
-        },
-        select: { id: true },
-      });
-      if (ownerRow) {
-        return true;
-      }
-    }
-
-    if (actorUser.businessId === targetBiz.id) {
-      return true;
-    }
-
-    if (
-      actorUser.role === UserRole.ENCARGADO &&
-      targetBiz.organizationId &&
-      actorUser.business?.organizationId === targetBiz.organizationId
-    ) {
-      const access = await this.prisma.userBusinessAccess.findUnique({
-        where: {
-          userId_businessId: {
-            userId: actorUser.id,
-            businessId: targetBiz.id,
-          },
-        },
-        select: { id: true },
-      });
-      if (access) {
-        return true;
-      }
-    }
-
-    return false;
+    return canAccessBranch(this.prisma, actorUser, targetBiz.id);
   }
 
   /**
@@ -2047,103 +2008,28 @@ export class PosDevicesService {
       UserRole.VENDEDOR,
     ];
 
-    const [localUsers, policies] = await Promise.all([
-      this.prisma.user.findMany({
-        where: {
-          businessId,
-          isActive: true,
-          role: { in: desktopRoles },
-        },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          role: true,
-          pinHash: true,
-        },
-        orderBy: [{ role: 'asc' }, { name: 'asc' }],
+    const [authorizedUsers, policies] = await Promise.all([
+      getBranchAuthorizedUsers(this.prisma, businessId, {
+        allowedEffectiveRoles: desktopRoles,
       }),
       this.policiesService.get(businessId),
     ]);
 
-    // Incluir usuarios locales, dueños del grupo (rol efectivo ENCARGADO) y usuarios con acceso por user_business_access (con su rol efectivo)
-    const usersById = new Map<
-      string,
-      { id: string; name: string; email: string; role: UserRole; pinHash: string | null }
-    >();
-    for (const u of localUsers) {
-      usersById.set(u.id, u);
-    }
-
-    if (businessInfo.organizationId) {
-      const [orgOwners, accesses] = await Promise.all([
-        this.prisma.organizationOwner.findMany({
-          where: {
-            organizationId: businessInfo.organizationId,
-            user: { isActive: true },
-          },
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                email: true,
-                role: true,
-                pinHash: true,
-              },
-            },
-          },
-        }),
-        this.prisma.userBusinessAccess.findMany({
-          where: {
-            businessId,
-            user: {
-              isActive: true,
-              role: UserRole.ENCARGADO,
-              business: { organizationId: businessInfo.organizationId },
-            },
-          },
-          include: {
-            user: {
-              select: {
-                id: true,
-                name: true,
-                email: true,
-                role: true,
-                pinHash: true,
-              },
-            },
-          },
-        }),
-      ]);
-
-      // Dueños del grupo siempre operan con rol efectivo ENCARGADO
-      for (const owner of orgOwners) {
-        if (owner.user) {
-          usersById.set(owner.user.id, {
-            ...owner.user,
-            role: UserRole.ENCARGADO,
-          });
-        }
-      }
-
-      // Usuarios con acceso por user_business_access usando su rol efectivo (sin sobreescribir dueño ni usuario local)
-      for (const acc of accesses) {
-        if (acc.user && !usersById.has(acc.user.id)) {
-          const effectiveRole = acc.role ?? acc.user.role;
-          if (desktopRoles.includes(effectiveRole)) {
-            usersById.set(acc.user.id, {
-              ...acc.user,
-              role: effectiveRole,
-            });
-          }
-        }
-      }
-    }
+    const sortedUsers = authorizedUsers
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        email: u.email,
+        role: u.effectiveRole,
+        pinHash: u.pinHash,
+      }))
+      .sort((a, b) =>
+        a.role === b.role ? a.name.localeCompare(b.name) : a.role.localeCompare(b.role),
+      );
 
     const allActions = Object.values(PosAction);
     const credentialUsers = await Promise.all(
-      Array.from(usersById.values()).map(async (u) => {
+      sortedUsers.map(async (u) => {
         const permissions: Record<string, boolean> = {};
         const allowedActions: string[] = [];
         for (const action of allActions) {

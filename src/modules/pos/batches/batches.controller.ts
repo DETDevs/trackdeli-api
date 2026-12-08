@@ -91,7 +91,7 @@ export class BatchesController {
       throw new BadRequestException('El parámetro productId es obligatorio');
     }
     const businessId = resolveBusinessId(user, qBid);
-    return this.batchesService.getBatchesByProduct(businessId, productId);
+    return this.batchesService.getBatchesByProduct(businessId, productId, user.role);
   }
 }
 

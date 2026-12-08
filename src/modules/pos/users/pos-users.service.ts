@@ -4,6 +4,11 @@ import { UserQuotaService } from '../../users/user-quota.service';
 import { UserRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PushService } from '../push/push.service';
+import { JwtPayload } from '../../../common/types/jwt-payload.interface';
+import { assertCanManageUser } from '../../../common/utils/user-hierarchy.util';
+import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
+
+type ManageActor = Pick<JwtPayload, 'sub' | 'role' | 'businessId'>;
 
 @Injectable()
 export class PosUsersService {
@@ -75,115 +80,57 @@ export class PosUsersService {
     return bcrypt.hash(cleanPin, 10);
   }
 
-  async setUserPin(businessId: string, userId: string, pin: string, updaterId: string) {
+  async setUserPin(businessId: string, userId: string, pin: string, actor: ManageActor) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
     });
     if (!user) {
       throw new NotFoundException('Usuario no encontrado');
     }
-    if (user.businessId !== businessId) {
-      throw new ForbiddenException('No puedes modificar usuarios de otra sucursal');
+    if (userId !== actor.sub) {
+      if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
+        throw new ForbiddenException('No puedes modificar usuarios de otra sucursal');
+      }
+      await assertCanManageUser(this.prisma, actor, user, businessId);
     }
     if (!user.isActive) {
       throw new BadRequestException('El usuario está inactivo');
     }
 
-    const pinHash = await this.validateAndHashPin(businessId, pin, userId);
+    const targetBranchId = user.businessId || businessId;
+    const pinHash = await this.validateAndHashPin(targetBranchId, pin, userId);
     await this.prisma.user.update({
       where: { id: userId },
       data: { pinHash },
     });
 
-    this.logger.log(`[setUserPin] updaterId=${updaterId} asignó PIN a userId=${userId} en businessId=${businessId}`);
+    this.logger.log(`[setUserPin] updaterId=${actor.sub} asignó PIN a userId=${userId} en businessId=${targetBranchId}`);
     return { success: true, message: 'PIN actualizado exitosamente' };
   }
 
   async getUsers(businessId: string) {
-    const rawUsers = await this.prisma.user.findMany({
-      where: { businessId },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        role: true,
-        isActive: true,
-        pinHash: true,
-        createdAt: true,
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-    // 240a: Incluir encargados con acceso multi-sucursal a este negocio
-    const currentBiz = await this.prisma.business.findUnique({
-      where: { id: businessId },
-      select: { organizationId: true },
-    });
+    // 240a / 346c: Incluye usuarios locales, dueños del grupo (isOrgOwner: true) y encargados multi-sucursal (con rol efectivo)
+    const [authorizedUsers, usage] = await Promise.all([
+      getBranchAuthorizedUsers(this.prisma, businessId, {
+        includeInactiveLocal: true,
+      }),
+      this.quotaService.getUsage(businessId),
+    ]);
 
-    let multiBranchUsers: any[] = [];
-    if (currentBiz?.organizationId) {
-      const accesses = await this.prisma.userBusinessAccess.findMany({
-        where: {
-          businessId,
-          user: {
-            isActive: true,
-            role: UserRole.ENCARGADO,
-            business: { organizationId: currentBiz.organizationId },
-          },
-        },
-        include: {
-          user: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              phone: true,
-              role: true,
-              isActive: true,
-              pinHash: true,
-              createdAt: true,
-              business: {
-                select: { name: true },
-              },
-            },
-          },
-        },
-      });
-      multiBranchUsers = accesses.map((a) => ({
-        ...a.user,
-        isVisiting: true,
-        primaryBusinessName: a.user.business?.name || null,
-      }));
-    }
-
-    const localUsers = rawUsers.map((u) => ({
+    const users = authorizedUsers.map((u) => ({
       id: u.id,
       name: u.name,
       email: u.email,
       phone: u.phone,
-      role: u.role,
+      role: u.effectiveRole,
       isActive: u.isActive,
       hasPin: Boolean(u.pinHash),
       createdAt: u.createdAt,
-      isVisiting: false,
-      primaryBusinessName: null,
-    }));
-
-    const visitingUsers = multiBranchUsers.map((u) => ({
-      id: u.id,
-      name: u.name,
-      email: u.email,
-      phone: u.phone,
-      role: u.role,
-      isActive: u.isActive,
-      hasPin: Boolean(u.pinHash),
-      createdAt: u.createdAt,
-      isVisiting: true,
+      isOrgOwner: u.isOrgOwner,
+      isVisiting: u.isVisiting,
       primaryBusinessName: u.primaryBusinessName,
     }));
 
-    const users = [...localUsers, ...visitingUsers];
-    const usage = await this.quotaService.getUsage(businessId);
     return { users, usage };
   }
 
@@ -237,30 +184,40 @@ export class PosUsersService {
     return { user, tempPassword };
   }
 
-  async updateUser(businessId: string, id: string, dto: any, updaterId: string) {
+  async updateUser(businessId: string, id: string, dto: any, actor: ManageActor) {
     const user = await this.prisma.user.findUnique({ where: { id } });
     if (!user) throw new NotFoundException('Usuario no encontrado');
-    if (user.businessId !== businessId) {
-      throw new ForbiddenException('No puedes modificar usuarios de otra sucursal');
+    if (id !== actor.sub) {
+      if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
+        throw new ForbiddenException('No puedes modificar usuarios de otra sucursal');
+      }
+      await assertCanManageUser(this.prisma, actor, user, businessId);
     }
 
+    const targetBranchId = user.businessId || businessId;
     const updateData: any = {};
     if (dto.name) updateData.name = dto.name;
     if (dto.phone !== undefined) updateData.phone = dto.phone;
     if (dto.pin !== undefined) {
-      updateData.pinHash = dto.pin ? await this.validateAndHashPin(businessId, dto.pin, id) : null;
+      updateData.pinHash = dto.pin ? await this.validateAndHashPin(targetBranchId, dto.pin, id) : null;
     }
 
     if (dto.role) {
-      if (user.id === updaterId) {
+      if (user.id === actor.sub) {
         throw new ForbiddenException('No puede cambiar su propio rol');
+      }
+      if (
+        actor.role === UserRole.ENCARGADO &&
+        (dto.role === UserRole.ENCARGADO || dto.role === UserRole.SUPERADMIN)
+      ) {
+        throw new ForbiddenException('No tenés permiso para modificar a este usuario.');
       }
       if (dto.role === UserRole.WAITER) {
         throw new UnprocessableEntityException('Los meseros se gestionan en su propia sección (pos_waiters). No se permite asignar rol WAITER aquí.');
       }
       if (dto.role === UserRole.VENDEDOR) {
         const business = await this.prisma.business.findUnique({
-          where: { id: businessId },
+          where: { id: targetBranchId },
           select: { twoStepSaleEnabled: true },
         });
         if (!business?.twoStepSaleEnabled) {
@@ -277,21 +234,23 @@ export class PosUsersService {
       data: updateData,
       select: { id: true, name: true, email: true, phone: true, role: true, isActive: true, createdAt: true }
     });
-    this.logger.log(`[updateUser] updaterId=${updaterId} editó a userId=${id}`);
+    this.logger.log(`[updateUser] updaterId=${actor.sub} editó a userId=${id}`);
     return updated;
   }
 
-  async deactivateUser(businessId: string, id: string, updaterId: string) {
+  async deactivateUser(businessId: string, id: string, actor: ManageActor) {
     const user = await this.prisma.user.findUnique({ where: { id } });
     if (!user) throw new NotFoundException('Usuario no encontrado');
-    if (user.businessId !== businessId) {
+    if (user.id === actor.sub) throw new ForbiddenException('No puede desactivarse a sí mismo');
+    if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
       throw new ForbiddenException('No puedes desactivar usuarios de otra sucursal');
     }
-    if (user.id === updaterId) throw new ForbiddenException('No puede desactivarse a sí mismo');
+    await assertCanManageUser(this.prisma, actor, user, businessId);
 
+    const targetBranchId = user.businessId || businessId;
     if (user.role === UserRole.ENCARGADO) {
       const activeEncargados = await this.prisma.user.count({
-        where: { businessId, role: UserRole.ENCARGADO, isActive: true, id: { not: id } }
+        where: { businessId: targetBranchId, role: UserRole.ENCARGADO, isActive: true, id: { not: id } }
       });
       if (activeEncargados === 0) {
         throw new UnprocessableEntityException('No puede desactivar al único encargado activo del negocio');
@@ -310,19 +269,21 @@ export class PosUsersService {
         `[deactivateUser] No se pudieron desactivar tokens push del usuario ${id}: ${err?.message || 'desconocido'}`,
       );
     }
-    this.logger.log(`[deactivateUser] updaterId=${updaterId} desactivó a userId=${id}`);
+    this.logger.log(`[deactivateUser] updaterId=${actor.sub} desactivó a userId=${id}`);
     return updated;
   }
 
-  async activateUser(businessId: string, id: string, updaterId: string) {
+  async activateUser(businessId: string, id: string, actor: ManageActor) {
     const user = await this.prisma.user.findUnique({ where: { id } });
     if (!user) throw new NotFoundException('Usuario no encontrado');
-    if (user.businessId !== businessId) {
+    if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
       throw new ForbiddenException('No puedes reactivar usuarios de otra sucursal');
     }
-    
+    await assertCanManageUser(this.prisma, actor, user, businessId);
+
+    const targetBranchId = user.businessId || businessId;
     if (!user.isActive) {
-      await this.quotaService.checkQuota(businessId);
+      await this.quotaService.checkQuota(targetBranchId);
     }
 
     const updated = await this.prisma.user.update({
@@ -330,16 +291,17 @@ export class PosUsersService {
       data: { isActive: true },
       select: { id: true, name: true, email: true, phone: true, role: true, isActive: true, createdAt: true }
     });
-    this.logger.log(`[activateUser] updaterId=${updaterId} reactivó a userId=${id}`);
+    this.logger.log(`[activateUser] updaterId=${actor.sub} reactivó a userId=${id}`);
     return updated;
   }
 
-  async resetPassword(businessId: string, id: string, updaterId: string) {
+  async resetPassword(businessId: string, id: string, actor: ManageActor) {
     const user = await this.prisma.user.findUnique({ where: { id } });
     if (!user) throw new NotFoundException('Usuario no encontrado');
-    if (user.businessId !== businessId) {
+    if (actor.role === UserRole.SUPERADMIN && businessId && user.businessId !== businessId) {
       throw new ForbiddenException('No puedes reiniciar la contraseña de usuarios de otra sucursal');
     }
+    await assertCanManageUser(this.prisma, actor, user, businessId);
 
     const tempPassword = this.generateTempPassword();
     const passwordHash = await bcrypt.hash(tempPassword, 10);
@@ -349,7 +311,7 @@ export class PosUsersService {
       data: { passwordHash }
     });
 
-    this.logger.log(`[resetPassword] updaterId=${updaterId} reinició la contraseña de userId=${id}`);
+    this.logger.log(`[resetPassword] updaterId=${actor.sub} reinició la contraseña de userId=${id}`);
     return { tempPassword };
   }
 

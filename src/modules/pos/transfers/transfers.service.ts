@@ -15,6 +15,7 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { buildBusinessDateRange } from '../../../common/utils/date.util';
+import { resolveBranchAccess } from '../../../common/utils/branch-access.util';
 import { AuditService } from '../audit/audit.service';
 import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { round3, validateProductQuantity } from '../products/product-unit.util';
@@ -1222,16 +1223,12 @@ export class TransfersService {
       transfer.toBusinessId === activeBusinessId;
 
     if (!isDirectBranch && user.role !== UserRole.SUPERADMIN) {
-      const ownerRow = await this.prisma.organizationOwner.findUnique({
-        where: {
-          organizationId_userId: {
-            organizationId: transfer.organizationId,
-            userId: user.sub,
-          },
-        },
-        select: { id: true },
-      });
-      if (!ownerRow) {
+      const access = await resolveBranchAccess(
+        this.prisma,
+        { id: user.sub, role: user.role, businessId: user.businessId },
+        transfer.fromBusinessId,
+      );
+      if (!access.isOrgOwner) {
         throw new ForbiddenException('No tenés permiso para ver este traslado.');
       }
     }

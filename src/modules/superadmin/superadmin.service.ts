@@ -2308,6 +2308,12 @@ export class SuperAdminService {
           );
         }
 
+        if (candidate.role !== UserRole.ENCARGADO) {
+          throw new BadRequestException(
+            'El usuario seleccionado como encargado existente debe tener rol ENCARGADO.',
+          );
+        }
+
         await tx.userBusinessAccess.upsert({
           where: {
             userId_businessId: {

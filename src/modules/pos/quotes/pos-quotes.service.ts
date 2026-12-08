@@ -486,7 +486,7 @@ export class PosQuotesService {
         barcode: product.barcode || null,
         unitPrice,
         quantity: qty,
-        discount: round2(Number(item.discount || 0)),
+        discount: Math.max(0, round2(Number(item.discount || 0))),
         priceTier: resolved.priceTier,
         listPrice,
         taxable: Boolean(product.taxable),
@@ -503,8 +503,9 @@ export class PosQuotesService {
 
     const requestedDiscount = Math.max(0, round2(discountAmount || 0));
     const calcResult = calculateSaleTotals(rawItemsForCalc, requestedDiscount, business);
+    const totalManualDiscount = round2(calcResult.lineDiscountTotal + calcResult.discountAmount);
 
-    if (requestedDiscount > 0) {
+    if (totalManualDiscount > 0) {
       if (!policies.discountsEnabled) {
         throw new ForbiddenException({
           statusCode: 403,
@@ -517,15 +518,27 @@ export class PosQuotesService {
         throw new ForbiddenException({
           statusCode: 403,
           code: QUOTE_ERROR_CODES.DISCOUNT_NOT_ALLOWED,
-          message: 'Los vendedores no tienen permiso para aplicar descuentos globales',
+          message: 'Los vendedores no tienen permiso para aplicar descuentos',
         });
       }
 
       if (userRole === UserRole.CAJERO) {
-        const subtotalBase = calcResult.subtotal;
+        const grossBase = calcResult.lines.reduce(
+          (sum, l) => sum + Number(l.unitPrice || 0) * Number(l.quantity || 0),
+          0,
+        );
         const maxAllowedPercent = policies.cashierMaxDiscountPercent ?? 10;
-        const discountPercent =
-          subtotalBase > 0 ? (requestedDiscount / subtotalBase) * 100 : 0;
+        const overallPercent =
+          grossBase > 0 ? (totalManualDiscount / grossBase) * 100 : 0;
+        let maxLinePercent = 0;
+        for (const l of calcResult.lines) {
+          const lineGross = Number(l.unitPrice || 0) * Number(l.quantity || 0);
+          if (lineGross > 0 && Number(l.discount || 0) > 0) {
+            const linePct = (Number(l.discount) / lineGross) * 100;
+            if (linePct > maxLinePercent) maxLinePercent = linePct;
+          }
+        }
+        const discountPercent = Math.max(overallPercent, maxLinePercent);
 
         if (discountPercent > maxAllowedPercent + 0.01) {
           if (approvalToken) {

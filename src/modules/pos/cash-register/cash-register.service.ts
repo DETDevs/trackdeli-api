@@ -13,6 +13,7 @@ import { ExchangeRateService } from '../exchange-rate/exchange-rate.service';
 import { ALLOWED_DISCREPANCY_REASONS } from './constants/discrepancy-reasons.constant';
 import { PushService } from '../push/push.service';
 import { PushCategory } from '../push/push.constants';
+import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
 
 @Injectable()
 export class CashRegisterService {
@@ -1132,7 +1133,7 @@ export class CashRegisterService {
       }
     }
 
-    if (isAboveTolerance && discrepancyPolicy === 'AUTORIZACION' && !dto.reason) {
+    if (isAboveTolerance && discrepancyPolicy === 'AUTORIZACION' && !(isSupervisor && dto.reason)) {
       if (isCashierOrSeller) {
         if (currentRecounts < maxRecounts) {
           await this.prisma.cashRegister.update({
@@ -1148,8 +1149,13 @@ export class CashRegisterService {
         }
 
         // Reconteos agotados -> Exige motivo, nota y autorización por PIN de ENCARGADO o SUPERADMIN
+        // (346b: dto.reason nunca sustituye al PIN; solo puede actuar como nota de respaldo)
         const hasReason = Boolean(dto.discrepancyReason && dto.discrepancyReason.trim());
-        const hasNote = Boolean((dto.discrepancyNote && dto.discrepancyNote.trim()) || (dto.notes && dto.notes.trim()));
+        const hasNote = Boolean(
+          (dto.discrepancyNote && dto.discrepancyNote.trim()) ||
+            (dto.notes && dto.notes.trim()) ||
+            (dto.reason && dto.reason.trim()),
+        );
         const hasPin = Boolean(dto.authorizerPin && dto.authorizerPin.trim());
 
         if (!hasReason || !hasNote || !hasPin) {
@@ -1198,47 +1204,12 @@ export class CashRegisterService {
           );
         }
 
-        // 1. Encargados directos de esta sucursal (y superadmins)
-        const directAuthorizers = await this.prisma.user.findMany({
-          where: {
-            businessId,
-            isActive: true,
-            role: { in: [UserRole.ENCARGADO, UserRole.SUPERADMIN] },
-            pinHash: { not: null },
-            ...(dto.authorizerEmail ? { email: dto.authorizerEmail.trim().toLowerCase() } : {}),
-          },
-          select: { id: true, name: true, role: true, pinHash: true, email: true },
+        // 346c: Autorizadores válidos (locales, dueños del grupo y encargados multi-sucursal con rol efectivo ENCARGADO/SUPERADMIN)
+        const authorizers = await getBranchAuthorizedUsers(this.prisma, businessId, {
+          allowedEffectiveRoles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+          requirePin: true,
+          email: dto.authorizerEmail ? dto.authorizerEmail.trim().toLowerCase() : undefined,
         });
-
-        // 2. Encargados con acceso multi-sucursal a esta sucursal (240a)
-        const currentBiz = await this.prisma.business.findUnique({
-          where: { id: businessId },
-          select: { organizationId: true },
-        });
-
-        let multiBranchAuthorizers: any[] = [];
-        if (currentBiz?.organizationId) {
-          const accesses = await this.prisma.userBusinessAccess.findMany({
-            where: {
-              businessId,
-              user: {
-                isActive: true,
-                role: UserRole.ENCARGADO,
-                pinHash: { not: null },
-                business: { organizationId: currentBiz.organizationId },
-                ...(dto.authorizerEmail ? { email: dto.authorizerEmail.trim().toLowerCase() } : {}),
-              },
-            },
-            include: {
-              user: {
-                select: { id: true, name: true, role: true, pinHash: true, email: true },
-              },
-            },
-          });
-          multiBranchAuthorizers = accesses.map((a) => a.user);
-        }
-
-        const authorizers = [...directAuthorizers, ...multiBranchAuthorizers];
 
         let matchedAuthorizer: any = null;
         for (const auth of authorizers) {
@@ -1302,8 +1273,10 @@ export class CashRegisterService {
     );
 
     const finalReason = isAboveTolerance ? (dto.discrepancyReason || dto.reason || 'DESCUADRE') : null;
-    const finalDiscrepancyNote = isAboveTolerance ? (dto.discrepancyNote || dto.notes || null) : null;
-    const finalNotes = dto.reason ? `[FORZADO: ${dto.reason}] ${dto.notes || ''}`.trim() : (dto.notes || register.notes);
+    const finalDiscrepancyNote = isAboveTolerance ? (dto.discrepancyNote || dto.notes || dto.reason || null) : null;
+    const finalNotes = isSupervisor && dto.reason
+      ? `[FORZADO: ${dto.reason}] ${dto.notes || ''}`.trim()
+      : (dto.notes || register.notes);
 
     const businessBanks = await this.prisma.posBank.findMany({
       where: { businessId },

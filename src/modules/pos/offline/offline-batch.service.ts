@@ -28,6 +28,7 @@ import { BatchesService } from "../batches/batches.service";
 import { ExchangeRateService } from "../exchange-rate/exchange-rate.service";
 import { BusinessProductsService } from "../../business-products/business-products.service";
 import { SharedCatalogService } from "../shared-catalog/shared-catalog.service";
+import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
 import { getSalePaymentBreakdown } from "../cash-register/pos-cash.utils";
 import {
   calculateSaleTotals,
@@ -336,44 +337,11 @@ export class OfflineBatchService {
       );
     }
 
-    let belongs =
-      found.businessId === businessId || found.role === UserRole.SUPERADMIN;
-    let effectiveRole: UserRole = found.role;
+    const access = await resolveBranchAccess(tx, found, businessId, {
+      ignoreInactiveUser: true,
+    });
 
-    if (organizationId) {
-      const ownerRow = await tx.organizationOwner.findUnique({
-        where: {
-          organizationId_userId: {
-            organizationId,
-            userId: found.id,
-          },
-        },
-        select: { id: true },
-      });
-      if (ownerRow) {
-        belongs = true;
-        effectiveRole =
-          found.role === UserRole.SUPERADMIN ? UserRole.SUPERADMIN : UserRole.ENCARGADO;
-      }
-    }
-
-    if (
-      !belongs &&
-      found.role === UserRole.ENCARGADO &&
-      organizationId &&
-      found.business?.organizationId === organizationId
-    ) {
-      const access = await tx.userBusinessAccess.findUnique({
-        where: { userId_businessId: { userId: found.id, businessId } },
-        select: { id: true, role: true },
-      });
-      if (access) {
-        belongs = true;
-        effectiveRole = access.role ?? found.role;
-      }
-    }
-
-    if (!belongs) {
+    if (!access.allowed) {
       throw new OpRejectedError(
         "USER_NOT_IN_BUSINESS",
         "El usuario indicado no pertenece a este negocio.",
@@ -384,7 +352,7 @@ export class OfflineBatchService {
       user: {
         id: found.id,
         name: found.name,
-        role: effectiveRole,
+        role: access.effectiveRole,
         isActive: found.isActive,
       },
       inactiveWarning: !found.isActive,
@@ -394,7 +362,7 @@ export class OfflineBatchService {
   private async validateApproverUser(
     tx: Prisma.TransactionClient,
     businessId: string,
-    organizationId: string | null,
+    _organizationId: string | null,
     approverId?: string | null,
   ): Promise<string | null> {
     const cleanId = (approverId || "").trim();
@@ -407,54 +375,18 @@ export class OfflineBatchService {
         role: true,
         businessId: true,
         isActive: true,
-        business: { select: { organizationId: true } },
       },
     });
 
     if (!approver || !approver.isActive) return null;
 
-    if (approver.role === UserRole.SUPERADMIN) {
-      return approver.id;
-    }
-
-    if (organizationId) {
-      const ownerRow = await tx.organizationOwner.findUnique({
-        where: {
-          organizationId_userId: {
-            organizationId,
-            userId: approver.id,
-          },
-        },
-        select: { id: true },
-      });
-      if (ownerRow) {
-        return approver.id;
-      }
-    }
-
-    if (approver.role !== UserRole.ENCARGADO) {
-      return null;
-    }
-
-    if (approver.businessId === businessId) {
-      return approver.id;
-    }
-
+    const access = await resolveBranchAccess(tx, approver, businessId);
     if (
-      organizationId &&
-      approver.business?.organizationId === organizationId
+      access.allowed &&
+      (access.effectiveRole === UserRole.ENCARGADO ||
+        access.effectiveRole === UserRole.SUPERADMIN)
     ) {
-      const access = await tx.userBusinessAccess.findUnique({
-        where: { userId_businessId: { userId: approver.id, businessId } },
-        select: { id: true, role: true },
-      });
-      const effectiveRole = access ? (access.role ?? approver.role) : null;
-      if (
-        effectiveRole === UserRole.ENCARGADO ||
-        effectiveRole === UserRole.SUPERADMIN
-      ) {
-        return approver.id;
-      }
+      return approver.id;
     }
 
     return null;

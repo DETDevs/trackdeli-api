@@ -17,16 +17,15 @@ import { AuditService } from '../pos/audit/audit.service';
 import { hashDeviceSecret, timingSafeHexEqual } from '../pos/devices/offline-pin-crypto.util';
 import { getSalonLabels, resolveSalonProfile } from '../pos/salon/salon-profile.util';
 import { computeBusinessMembershipBilling, computeBusinessCoverage, resolveBusinessCoverage, isNonBillingAccountType } from '../superadmin/utils/membership-billing.util';
+import {
+  resolveBranchAccess as resolveBranchAccessHelper,
+  ResolvedBranchAccess,
+} from '../../common/utils/branch-access.util';
+
+export type { ResolvedBranchAccess };
 
 const DEVICE_PIN_MAX_ATTEMPTS = 5;
 const DEVICE_PIN_LOCK_MS = 5 * 60 * 1000; // 5 minutos
-
-export interface ResolvedBranchAccess {
-  allowed: boolean;
-  effectiveRole: UserRole;
-  isOrgOwner: boolean;
-  organizationId: string | null;
-}
 
 export interface UserBranchInfo {
   id: string;
@@ -149,111 +148,7 @@ export class AuthService {
     user: { id: string; role: UserRole; businessId?: string | null; isActive?: boolean },
     targetBusinessId: string,
   ): Promise<ResolvedBranchAccess> {
-    const denied: ResolvedBranchAccess = {
-      allowed: false,
-      effectiveRole: user.role,
-      isOrgOwner: false,
-      organizationId: null,
-    };
-
-    if (!targetBusinessId || user.isActive === false) {
-      return denied;
-    }
-
-    const targetBiz = await this.prisma.business.findUnique({
-      where: { id: targetBusinessId },
-      select: { id: true, organizationId: true, isActive: true },
-    });
-
-    if (!targetBiz || !targetBiz.isActive) {
-      return denied;
-    }
-
-    if (user.role === UserRole.SUPERADMIN) {
-      let isOwner = false;
-      if (targetBiz.organizationId) {
-        const ownerRow = await this.prisma.organizationOwner.findUnique({
-          where: {
-            organizationId_userId: {
-              organizationId: targetBiz.organizationId,
-              userId: user.id,
-            },
-          },
-          select: { id: true },
-        });
-        isOwner = Boolean(ownerRow);
-      }
-      return {
-        allowed: true,
-        effectiveRole: UserRole.SUPERADMIN,
-        isOrgOwner: isOwner,
-        organizationId: targetBiz.organizationId ?? null,
-      };
-    }
-
-    // 1. Dueño del grupo de esa sucursal -> acceso a todas las sucursales activas del grupo como ENCARGADO
-    if (targetBiz.organizationId) {
-      const ownerRow = await this.prisma.organizationOwner.findUnique({
-        where: {
-          organizationId_userId: {
-            organizationId: targetBiz.organizationId,
-            userId: user.id,
-          },
-        },
-        select: { id: true },
-      });
-
-      if (ownerRow) {
-        return {
-          allowed: true,
-          effectiveRole: UserRole.ENCARGADO,
-          isOrgOwner: true,
-          organizationId: targetBiz.organizationId,
-        };
-      }
-    }
-
-    // 2. Sucursal principal del usuario -> rol de user.role
-    if (user.businessId === targetBusinessId) {
-      return {
-        allowed: true,
-        effectiveRole: user.role,
-        isOrgOwner: false,
-        organizationId: targetBiz.organizationId ?? null,
-      };
-    }
-
-    // 3. Acceso explícito en user_business_access (solo ENCARGADO dentro del mismo grupo)
-    if (user.role !== UserRole.ENCARGADO || !user.businessId || !targetBiz.organizationId) {
-      return denied;
-    }
-
-    const [primaryBiz, access] = await Promise.all([
-      this.prisma.business.findUnique({
-        where: { id: user.businessId },
-        select: { organizationId: true, isActive: true },
-      }),
-      this.prisma.userBusinessAccess.findUnique({
-        where: {
-          userId_businessId: {
-            userId: user.id,
-            businessId: targetBusinessId,
-          },
-        },
-        select: { id: true, role: true },
-      }),
-    ]);
-
-    if (!access || !primaryBiz?.organizationId || primaryBiz.organizationId !== targetBiz.organizationId) {
-      return denied;
-    }
-
-    return {
-      allowed: true,
-      effectiveRole: access.role ?? user.role,
-      isOrgOwner: false,
-      organizationId: targetBiz.organizationId,
-    };
+    return resolveBranchAccessHelper(this.prisma, user, targetBusinessId);
   }
 
   async canAccessBusiness(

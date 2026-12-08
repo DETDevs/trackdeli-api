@@ -33,6 +33,7 @@ import {
   PromotionRule,
 } from '../promotions/promotions-engine.util';
 import { PushService } from '../push/push.service';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { PushCategory } from '../push/push.constants';
 
 @Injectable()
@@ -96,14 +97,17 @@ export class SalesService {
         })),
       };
       if (itemCopy.product) {
-        if (userRole === UserRole.CAJERO || userRole === UserRole.WAITER) {
+        if (isCostHiddenRole(userRole)) {
           delete itemCopy.product.cost;
           delete itemCopy.product.costAtTime;
+          delete itemCopy.product.markupPct;
         }
       }
-      if (userRole === UserRole.CAJERO || userRole === UserRole.WAITER) {
+      if (isCostHiddenRole(userRole)) {
         delete itemCopy.cost;
         delete itemCopy.costAtTime;
+        delete itemCopy.unitCost;
+        delete itemCopy.costSource;
       }
       return itemCopy;
     });

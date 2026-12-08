@@ -10,6 +10,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { UpdateBatchDto } from './dto/update-batch.dto';
 import { RegularizeBatchDto, RegularizeBatchMode } from './dto/regularize-batch.dto';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
@@ -1273,7 +1274,8 @@ export class BatchesService {
   /**
    * Lista los lotes de un producto.
    */
-  async getBatchesByProduct(businessId: string, productId: string) {
+  async getBatchesByProduct(businessId: string, productId: string, userRole?: string) {
+    const hideCost = isCostHiddenRole(userRole);
     const product = await this.prisma.product.findFirst({
       where: { id: productId, businessId },
       select: { id: true, name: true, tracksBatches: true, stock: true },
@@ -1316,7 +1318,7 @@ export class BatchesService {
           expiryDateYmd: this.extractDateYmd(b.expiryDate),
           daysRemaining,
           quantity: Number(b.quantity),
-          cost: b.cost != null ? Number(b.cost) : null,
+          ...(hideCost ? {} : { cost: b.cost != null ? Number(b.cost) : null }),
           status,
           createdAt: b.createdAt,
           updatedAt: b.updatedAt,

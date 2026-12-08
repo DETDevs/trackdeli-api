@@ -28,6 +28,7 @@ import { UnitsService } from '../units/units.service';
 import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { buildBusinessDateRangeFromToNow, formatDateInTimezone } from '../../../common/utils/date.util';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
   validateProductCreationForIndustry,
@@ -203,12 +204,13 @@ export class ProductsService {
       mapped.channelPrice = null;
     }
 
-    if (userRole === UserRole.CAJERO || userRole === UserRole.WAITER || userRole === UserRole.VENDEDOR) {
+    if (isCostHiddenRole(userRole)) {
       delete mapped.cost;
+      delete mapped.markupPct;
+      delete mapped.markup_pct;
     }
 
     if (userRole === UserRole.VENDEDOR) {
-      delete mapped.markupPct;
       delete mapped.supplierId;
       delete mapped.supplier;
       delete mapped.purchasePrice;
