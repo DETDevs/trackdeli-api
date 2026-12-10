@@ -461,6 +461,7 @@ export class ProductsService {
       categoryId?: string;
       lowStock?: boolean;
       isActive?: boolean;
+      includeInactive?: boolean;
       taxable?: boolean;
       type?: string;
       expiry?: string;
@@ -474,7 +475,7 @@ export class ProductsService {
 
     if (filters?.isActive !== undefined) {
       where.isActive = filters.isActive;
-    } else {
+    } else if (!filters?.includeInactive) {
       where.isActive = true;
     }
 
