@@ -36,6 +36,7 @@ import {
 } from "../sales/utils/sale-calculation.util";
 import { round3, validateProductQuantity } from "../products/product-unit.util";
 import { assertNotVariantParent } from "../products/variant.utils";
+import { buildRecipeBreakdown } from "../../../common/utils/recipe.util";
 import {
   formatOfflineInvoiceNumber,
   normalizeOfflineCapabilities,
@@ -1755,6 +1756,8 @@ export class OfflineBatchService {
         items: {
           create: preparedLines.map((line, idx) => {
             const calcLine = calcResult.lines[idx];
+            const lineBaseQty = round3(line.quantity * line.conversionFactor);
+            const lineRecipeBreakdown = buildRecipeBreakdown(line.product, lineBaseQty);
             return {
               productId: line.product.id,
               productName: line.product.name,
@@ -1776,6 +1779,9 @@ export class OfflineBatchService {
               presentationId: line.presentation?.id || null,
               presentationName: line.presentation?.name || null,
               conversionFactor: new Prisma.Decimal(line.conversionFactor),
+              ...(lineRecipeBreakdown
+                ? { recipeBreakdown: lineRecipeBreakdown as any }
+                : {}),
             };
           }),
         },
@@ -4275,14 +4281,7 @@ export class OfflineBatchService {
       );
     }
 
-    if (product.isVariantParent) {
-      throw new OpRejectedError(
-        "VARIANT_PARENT_NOT_SUPPORTED",
-        "Los productos con variantes no se pueden editar sin internet.",
-      );
-    }
-
-    // Solo campos permitidos: nombre, precio, precio por mayor, costo y código de barras (NUNCA stock)
+    // Solo campos permitidos: nombre, precio, precio por mayor, costo, código de barras e isActive (NUNCA stock)
     const offlineChanges: Record<string, any> = {};
     if (payload.name !== undefined) offlineChanges.name = String(payload.name || "").trim();
     if (payload.price !== undefined) offlineChanges.price = Number(payload.price);
@@ -4314,6 +4313,30 @@ export class OfflineBatchService {
           ? null
           : String(payload.barcode).trim().slice(0, 50);
     }
+    if (payload.isActive !== undefined) {
+      if (typeof payload.isActive !== "boolean") {
+        throw new OpRejectedError(
+          "INVALID_IS_ACTIVE",
+          "El campo isActive debe ser un valor booleano (true o false).",
+        );
+      }
+      offlineChanges.isActive = payload.isActive;
+    }
+
+    const hasNonActiveChanges =
+      offlineChanges.name !== undefined ||
+      offlineChanges.price !== undefined ||
+      offlineChanges.wholesalePrice !== undefined ||
+      offlineChanges.wholesaleMinQty !== undefined ||
+      offlineChanges.cost !== undefined ||
+      offlineChanges.barcode !== undefined;
+
+    if (product.isVariantParent && hasNonActiveChanges) {
+      throw new OpRejectedError(
+        "VARIANT_PARENT_NOT_SUPPORTED",
+        "Los productos con variantes no se pueden editar sin internet.",
+      );
+    }
 
     // Si el servidor cambió el producto después de baseUpdatedAt -> NO aplica, NEEDS_REVIEW
     if (product.updatedAt.getTime() > baseUpdatedAt.getTime()) {
@@ -4331,6 +4354,7 @@ export class OfflineBatchService {
             product.wholesalePrice != null ? Number(product.wholesalePrice) : null,
           cost: product.cost,
           barcode: product.barcode,
+          isActive: product.isActive,
         },
         offlineValues: offlineChanges,
       };
@@ -4535,10 +4559,23 @@ export class OfflineBatchService {
       updateData.barcode = nextBarcode;
     }
 
+    if (offlineChanges.isActive !== undefined) {
+      updateData.isActive = offlineChanges.isActive;
+    }
+
     const updated = await tx.product.update({
       where: { id: product.id },
       data: updateData,
     });
+
+    let cascadedVariantsCount = 0;
+    if (product.isVariantParent && offlineChanges.isActive !== undefined) {
+      const cascadeRes = await tx.product.updateMany({
+        where: { businessId, parentProductId: product.id },
+        data: { isActive: offlineChanges.isActive },
+      });
+      cascadedVariantsCount = cascadeRes.count;
+    }
 
     if (costChanged && newCostForHistory !== null) {
       await tx.productCostHistory.create({
@@ -4569,6 +4606,7 @@ export class OfflineBatchService {
             product.wholesalePrice != null ? Number(product.wholesalePrice) : null,
           cost: product.cost,
           barcode: product.barcode,
+          isActive: product.isActive,
         },
         after: {
           name: updated.name,
@@ -4577,6 +4615,8 @@ export class OfflineBatchService {
             updated.wholesalePrice != null ? Number(updated.wholesalePrice) : null,
           cost: updated.cost,
           barcode: updated.barcode,
+          isActive: updated.isActive,
+          ...(product.isVariantParent ? { cascadedVariantsCount } : {}),
           syncedFromOfflineBatch: true,
         },
         reason: "Producto editado sin internet",

@@ -29,6 +29,8 @@ import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { buildBusinessDateRangeFromToNow, formatDateInTimezone } from '../../../common/utils/date.util';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
+import { computeMaxMakeable } from '../../../common/utils/recipe.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
   validateProductCreationForIndustry,
@@ -80,7 +82,11 @@ export class ProductsService {
     }
   }
 
-  private mapProductWithInventory(product: any, twoStepSaleEnabled?: boolean) {
+  private mapProductWithInventory(
+    product: any,
+    twoStepSaleEnabled?: boolean,
+    subtractReservedForCombo?: boolean,
+  ) {
     if (!product) return product;
     const {
       recipeComponents: rawComponents,
@@ -103,6 +109,13 @@ export class ProductsService {
         }))
       : undefined;
 
+    const maxMakeable = computeMaxMakeable(
+      product,
+      subtractReservedForCombo !== undefined
+        ? Boolean(subtractReservedForCombo)
+        : Boolean(twoStepSaleEnabled),
+    );
+
     const stock = product.stock != null ? Number(product.stock) : 0;
     const mapped: any = {
       ...rest,
@@ -113,6 +126,7 @@ export class ProductsService {
       baseUnitName: product.baseUnitName?.trim() || 'Unidad',
       trackInventory: product.trackStock,
       isRecipe,
+      maxMakeable,
       parentProductId: product.parentProductId ?? null,
       isVariantParent: Boolean(product.isVariantParent),
       variantAxes: product.variantAxes ?? null,
@@ -139,6 +153,7 @@ export class ProductsService {
     wholesaleEnabled?: boolean,
     twoStepSaleEnabled?: boolean,
     businessChannelConfig?: any,
+    subtractReservedForCombo?: boolean,
   ) {
     if (!product) return product;
     const rawAttrs =
@@ -171,7 +186,11 @@ export class ProductsService {
       : false;
 
     const mapped = {
-      ...this.mapProductWithInventory(product, isTwoStepEnabled),
+      ...this.mapProductWithInventory(
+        product,
+        isTwoStepEnabled,
+        subtractReservedForCombo !== undefined ? subtractReservedForCombo : isTwoStepEnabled,
+      ),
       attributes: filteredAttrs,
       presentations: Array.isArray(product.presentations)
         ? product.presentations.map((pr: any) =>
@@ -461,6 +480,7 @@ export class ProductsService {
       categoryId?: string;
       lowStock?: boolean;
       isActive?: boolean;
+      includeInactive?: boolean;
       taxable?: boolean;
       type?: string;
       expiry?: string;
@@ -474,7 +494,7 @@ export class ProductsService {
 
     if (filters?.isActive !== undefined) {
       where.isActive = filters.isActive;
-    } else {
+    } else if (!filters?.includeInactive) {
       where.isActive = true;
     }
 
@@ -541,7 +561,7 @@ export class ProductsService {
       ];
     }
 
-    const [products, business, soldAggs] = await Promise.all([
+    const [products, business, soldAggs, preventaSub] = await Promise.all([
       this.prisma.product.findMany({
         where,
         include: {
@@ -553,7 +573,16 @@ export class ProductsService {
           },
           recipeComponents: {
             include: {
-              componentProduct: { select: { id: true, name: true, unit: true, stock: true } },
+              componentProduct: {
+                select: {
+                  id: true,
+                  name: true,
+                  unit: true,
+                  stock: true,
+                  reservedStock: true,
+                  trackStock: true,
+                },
+              },
             },
           },
           ...(filters?.groupVariants
@@ -597,7 +626,17 @@ export class ProductsService {
           AND si."productId" IS NOT NULL
         GROUP BY si."productId";
       `,
+      this.prisma.businessProductSubscription.findFirst({
+        where: {
+          businessId,
+          productType: BusinessProductType.PREVENTA,
+          status: 'ACTIVE',
+        },
+        select: { id: true },
+      }),
     ]);
+
+    const subtractReservedForCombo = Boolean(business?.twoStepSaleEnabled || preventaSub);
 
     const soldMap = new Map<string, number>();
     for (const row of soldAggs || []) {
@@ -661,7 +700,15 @@ export class ProductsService {
     const rawProductMap = new Map(products.map((pr) => [pr.id, pr]));
 
     let mapped = products.map((p) => {
-      const item = this.filterActiveAttributes(p, activeKeys, userRole, business?.wholesaleEnabled, business?.twoStepSaleEnabled, business);
+      const item = this.filterActiveAttributes(
+        p,
+        activeKeys,
+        userRole,
+        business?.wholesaleEnabled,
+        business?.twoStepSaleEnabled,
+        business,
+        subtractReservedForCombo,
+      );
       if (filters?.groupVariants) {
         item.variants =
           p.isVariantParent && Array.isArray((p as any).variants)
@@ -774,7 +821,16 @@ export class ProductsService {
         },
         recipeComponents: {
           include: {
-            componentProduct: { select: { id: true, name: true, unit: true, stock: true } },
+            componentProduct: {
+              select: {
+                id: true,
+                name: true,
+                unit: true,
+                stock: true,
+                reservedStock: true,
+                trackStock: true,
+              },
+            },
           },
         },
       },
@@ -787,23 +843,42 @@ export class ProductsService {
     });
     const activeKeys = new Set(activeFields.map((f) => f.key));
 
-    const business = await this.prisma.business.findUnique({
-      where: { id: businessId },
-      select: {
-        wholesaleEnabled: true,
-        tracksBatches: true,
-        twoStepSaleEnabled: true,
-        pedidosYaChannelEnabled: true,
-        useListPrice: true,
-        pedidosYaCommissionPct: true,
-        pedidosYaTaxPct: true,
-        pedidosYaPriceMode: true,
-        pedidosYaRounding: true,
-        pedidosYaCapAtListPrice: true,
-      },
-    });
+    const [business, preventaSub] = await Promise.all([
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: {
+          wholesaleEnabled: true,
+          tracksBatches: true,
+          twoStepSaleEnabled: true,
+          pedidosYaChannelEnabled: true,
+          useListPrice: true,
+          pedidosYaCommissionPct: true,
+          pedidosYaTaxPct: true,
+          pedidosYaPriceMode: true,
+          pedidosYaRounding: true,
+          pedidosYaCapAtListPrice: true,
+        },
+      }),
+      this.prisma.businessProductSubscription.findFirst({
+        where: {
+          businessId,
+          productType: BusinessProductType.PREVENTA,
+          status: 'ACTIVE',
+        },
+        select: { id: true },
+      }),
+    ]);
 
-    const item = this.filterActiveAttributes(product, activeKeys, userRole, business?.wholesaleEnabled, business?.twoStepSaleEnabled, business);
+    const subtractReservedForCombo = Boolean(business?.twoStepSaleEnabled || preventaSub);
+    const item = this.filterActiveAttributes(
+      product,
+      activeKeys,
+      userRole,
+      business?.wholesaleEnabled,
+      business?.twoStepSaleEnabled,
+      business,
+      subtractReservedForCombo,
+    );
 
     if (business?.tracksBatches) {
       const batchAggs: any[] = await this.prisma.$queryRaw`
@@ -1149,13 +1224,17 @@ export class ProductsService {
     const initialStock = Number(product.stock);
     let initialBatchId: string | null = null;
 
+    const parsedInitialExpiryDate = parseAndValidateExpiryDate(dto.initialExpiryDate, {
+      productName: product.name,
+    });
+
     if (product.trackStock && initialStock > 0) {
       if (dto.tracksBatches) {
         const customBatch =
-          dto.initialLotNumber || dto.initialExpiryDate
+          dto.initialLotNumber || parsedInitialExpiryDate
             ? {
                 batchNumber: dto.initialLotNumber?.trim() || 'INICIAL',
-                expiryDate: dto.initialExpiryDate ? new Date(dto.initialExpiryDate) : null,
+                expiryDate: parsedInitialExpiryDate,
               }
             : undefined;
 
@@ -1208,8 +1287,8 @@ export class ProductsService {
     const batchInfo = initialBatchId
       ? {
           activeBatchCount: 1,
-          nextExpiryDate: dto.initialExpiryDate
-            ? new Date(dto.initialExpiryDate).toISOString().split('T')[0]
+          nextExpiryDate: parsedInitialExpiryDate
+            ? parsedInitialExpiryDate.toISOString().split('T')[0]
             : null,
         }
       : dto.tracksBatches
@@ -1677,7 +1756,7 @@ export class ProductsService {
       }
 
       if (product.isVariantParent) {
-        // Heredar al conjunto de variantes: categoría, IVA, unidad, allowDiscount, baja lógica y foto (solo si no tiene foto propia).
+        // Heredar al conjunto de variantes: categoría, IVA, unidad, allowDiscount, estado activo (baja lógica o reactivación desde inactivo) y foto (solo si no tiene foto propia).
         // Precio, costo, código de barras, SKU y existencia NO se copian.
         const childSharedUpdate: Prisma.ProductUncheckedUpdateManyInput = {};
         if (dto.categoryId !== undefined) childSharedUpdate.categoryId = saved.categoryId;
@@ -1685,7 +1764,11 @@ export class ProductsService {
         if (dto.taxIncluded !== undefined) childSharedUpdate.taxIncluded = saved.taxIncluded;
         if (dto.unit !== undefined) childSharedUpdate.unit = saved.unit;
         if (rawAllowDiscount !== undefined) childSharedUpdate.allowDiscount = saved.allowDiscount;
-        if (dto.isActive === false) childSharedUpdate.isActive = false;
+        if (dto.isActive === false) {
+          childSharedUpdate.isActive = false;
+        } else if (!product.isActive && dto.isActive === true) {
+          childSharedUpdate.isActive = true;
+        }
 
         if (Object.keys(childSharedUpdate).length > 0) {
           await tx.product.updateMany({

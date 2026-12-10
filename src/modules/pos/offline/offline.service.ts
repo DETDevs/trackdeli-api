@@ -27,6 +27,12 @@ import { calculateSaleTotals, RawSaleItemCalculationInput } from "../sales/utils
 import { PosPaymentMethod, Prisma, ProductFieldDataType, UserRole } from "@prisma/client";
 import { isCostHiddenRole } from "../../../common/utils/user-hierarchy.util";
 import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
+import {
+  buildRecipeBreakdown,
+  computeMaxMakeable,
+  parsePresaleReservedComponents,
+  RecipeBreakdownEntry,
+} from "../../../common/utils/recipe.util";
 
 @Injectable()
 export class OfflineService {
@@ -301,6 +307,7 @@ export class OfflineService {
             presentationId: string | null;
             presentationName: string | null;
             conversionFactor: number;
+            recipeBreakdown: RecipeBreakdownEntry[] | null;
           }> = [];
           const discrepancies: any[] = [];
           const pendingAllocations: Array<{
@@ -726,6 +733,7 @@ export class OfflineService {
               presentationId: presentation?.id ?? null,
               presentationName: presentation?.name ?? null,
               conversionFactor,
+              recipeBreakdown: buildRecipeBreakdown(product, baseQty),
             });
 
             rawItemsForCalc.push({
@@ -778,6 +786,9 @@ export class OfflineService {
             taxable: l.taxable,
             taxRate: l.taxRate,
             taxAmount: l.taxAmount,
+            ...(lineCostData[idx]?.recipeBreakdown
+              ? { recipeBreakdown: lineCostData[idx].recipeBreakdown as any }
+              : {}),
           }));
 
           const occurredDate = new Date(saleDto.occurredAt);
@@ -915,10 +926,19 @@ export class OfflineService {
                 });
                 for (const tItem of ticketItems) {
                   if (tItem.productId && Number(tItem.reservedQty) > 0) {
-                    await tx.product.update({
-                      where: { id: tItem.productId },
-                      data: { reservedStock: { decrement: Number(tItem.reservedQty) } },
-                    });
+                    const dec = Number(tItem.reservedQty);
+                    await tx.$executeRaw`
+                      UPDATE "pos_products"
+                      SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+                      WHERE "id" = ${tItem.productId}
+                    `;
+                  }
+                  for (const rc of parsePresaleReservedComponents((tItem as any).reservedComponents)) {
+                    await tx.$executeRaw`
+                      UPDATE "pos_products"
+                      SET "reservedStock" = GREATEST(0, "reservedStock" - ${rc.reservedQty})
+                      WHERE "id" = ${rc.productId}
+                    `;
                   }
                 }
               }
@@ -1401,6 +1421,14 @@ export class OfflineService {
             select: {
               componentProductId: true,
               quantity: true,
+              componentProduct: {
+                select: {
+                  id: true,
+                  stock: true,
+                  reservedStock: true,
+                  trackStock: true,
+                },
+              },
             },
           },
         },
@@ -1809,6 +1837,7 @@ export class OfflineService {
             : [],
           trackInventory: p.trackStock,
           isRecipe,
+          maxMakeable: computeMaxMakeable(p, exposeReservedStock),
           sharedProductId: (p as any).sharedProductId ?? null,
           priceOverridden: Boolean((p as any).priceOverridden),
           isShared: Boolean((p as any).sharedProductId),

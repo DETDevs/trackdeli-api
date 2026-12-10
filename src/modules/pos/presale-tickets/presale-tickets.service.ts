@@ -20,6 +20,10 @@ import { calculateSaleTotals } from '../sales/utils/sale-calculation.util';
 import { round3 } from '../products/product-unit.util';
 import { assertNotVariantParent } from '../products/variant.utils';
 import { resolveLineUnitPrice } from '../sales/utils/pricing.util';
+import {
+  parsePresaleReservedComponents,
+  PresaleReservedComponentEntry,
+} from '../../../common/utils/recipe.util';
 import { CreatePresaleTicketDto } from './dto/create-presale-ticket.dto';
 import { UpdatePresaleItemsDto } from './dto/update-presale-items.dto';
 import { ChargePresaleTicketDto } from './dto/charge-presale-ticket.dto';
@@ -69,6 +73,47 @@ export class PresaleTicketsService {
     private readonly policiesService: PoliciesService,
     private readonly auditService: AuditService,
   ) {}
+
+  /**
+   * 356a: Libera las reservas de stock asociadas a una línea de ticket por cobrar
+   * (producto simple via reservedQty y componentes de combo/receta via reservedComponents).
+   */
+  private async releaseTicketItemReservations(
+    tx: Prisma.TransactionClient,
+    item: {
+      productId: string | null;
+      reservedQty: any;
+      reservedComponents?: unknown;
+    },
+  ): Promise<void> {
+    const releaseByProd = new Map<string, number>();
+    const directQty = round3(Number(item.reservedQty || 0));
+    if (item.productId && directQty > 0) {
+      releaseByProd.set(
+        item.productId,
+        round3((releaseByProd.get(item.productId) || 0) + directQty),
+      );
+    }
+    const compEntries = parsePresaleReservedComponents(item.reservedComponents);
+    for (const rc of compEntries) {
+      releaseByProd.set(
+        rc.productId,
+        round3((releaseByProd.get(rc.productId) || 0) + rc.reservedQty),
+      );
+    }
+
+    const sortedIds = Array.from(releaseByProd.keys()).sort();
+    for (const pid of sortedIds) {
+      const dec = releaseByProd.get(pid) || 0;
+      if (dec > 0) {
+        await tx.$executeRaw`
+          UPDATE "pos_products"
+          SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+          WHERE "id" = ${pid}
+        `;
+      }
+    }
+  }
 
   /**
    * Crea un ticket por cobrar (preventa), reserva stock atómicamente y asigna número diario.
@@ -208,10 +253,11 @@ export class PresaleTicketsService {
         `;
       }
 
-      // Validar disponibilidad
+      // Validar disponibilidad acumulando demanda dentro del mismo ticket
       const policies = await this.policiesService.get(businessId, tx);
       const unavailableProducts: any[] = [];
       const stockReservationsToApply: Array<{ productId: string; qty: number }> = [];
+      const pendingReserveByProd = new Map<string, number>();
 
       for (const item of dto.items) {
         const product = productMap.get(item.productId);
@@ -226,8 +272,10 @@ export class PresaleTicketsService {
             const compProd = comp.componentProduct;
             if (compProd && compProd.trackStock) {
               const compReqQty = round3(requestedQty * Number(comp.quantity));
-              const compAvailable =
-                Number(compProd.stock) - Number(compProd.reservedStock || 0);
+              const alreadyPending = pendingReserveByProd.get(compProd.id) || 0;
+              const compAvailable = round3(
+                Number(compProd.stock) - Number(compProd.reservedStock || 0) - alreadyPending,
+              );
               if (compAvailable < compReqQty && !policies.allowNegativeStock) {
                 unavailableProducts.push({
                   productId: compProd.id,
@@ -236,6 +284,7 @@ export class PresaleTicketsService {
                   requested: compReqQty,
                 });
               } else {
+                pendingReserveByProd.set(compProd.id, round3(alreadyPending + compReqQty));
                 stockReservationsToApply.push({
                   productId: compProd.id,
                   qty: compReqQty,
@@ -244,7 +293,10 @@ export class PresaleTicketsService {
             }
           }
         } else if (product.trackStock) {
-          const available = Number(product.stock) - Number(product.reservedStock || 0);
+          const alreadyPending = pendingReserveByProd.get(product.id) || 0;
+          const available = round3(
+            Number(product.stock) - Number(product.reservedStock || 0) - alreadyPending,
+          );
           if (available < requestedQty && !policies.allowNegativeStock) {
             unavailableProducts.push({
               productId: product.id,
@@ -253,6 +305,7 @@ export class PresaleTicketsService {
               requested: requestedQty,
             });
           } else {
+            pendingReserveByProd.set(product.id, round3(alreadyPending + requestedQty));
             stockReservationsToApply.push({
               productId: product.id,
               qty: requestedQty,
@@ -372,13 +425,29 @@ export class PresaleTicketsService {
           items: {
             create: totals.lines.map((l) => {
               const prod = productMap.get(l.productId!)!;
-              const reservedQty = prod.trackStock ? l.quantity : 0;
+              const isRecipe = Boolean(prod.isRecipe && prod.recipeComponents && prod.recipeComponents.length > 0);
+              const reservedQty = !isRecipe && prod.trackStock ? l.quantity : 0;
+              const reservedComponents: PresaleReservedComponentEntry[] = isRecipe
+                ? prod.recipeComponents
+                    .filter((comp: any) => comp.componentProduct?.trackStock)
+                    .map((comp: any) => {
+                      const qtyPerUnit = round3(Number(comp.quantity));
+                      return {
+                        productId: comp.componentProduct.id,
+                        quantityPerUnit: qtyPerUnit,
+                        reservedQty: round3(l.quantity * qtyPerUnit),
+                      };
+                    })
+                : [];
               return {
                 productId: l.productId,
                 productName: l.productName,
                 barcode: l.barcode,
                 quantity: l.quantity,
                 reservedQty,
+                ...(reservedComponents.length > 0
+                  ? { reservedComponents: reservedComponents as any }
+                  : {}),
                 unitPrice: l.unitPrice,
                 priceTier: l.priceTier,
                 listPrice: l.listPrice,
@@ -744,13 +813,8 @@ export class PresaleTicketsService {
           });
 
           if (item) {
-            // Liberar reserva
-            if (item.productId && Number(item.reservedQty) > 0) {
-              await tx.product.update({
-                where: { id: item.productId },
-                data: { reservedStock: { decrement: Number(item.reservedQty) } },
-              });
-            }
+            // Liberar reserva (producto simple y/o componentes de combo)
+            await this.releaseTicketItemReservations(tx, item);
 
             await tx.presaleTicketItem.update({
               where: { id: item.id },
@@ -759,6 +823,7 @@ export class PresaleTicketsService {
                 removedById: cashier.sub,
                 removedReason: act.reason,
                 reservedQty: 0,
+                reservedComponents: Prisma.DbNull,
               },
             });
 
@@ -797,14 +862,13 @@ export class PresaleTicketsService {
           const oldQty = Number(item.quantity);
           const oldReserved = Number(item.reservedQty);
 
+          const existingReservedComps = parsePresaleReservedComponents(
+            (item as any).reservedComponents,
+          );
+
           if (newQty <= 0) {
             // Equivalente a quitar
-            if (item.productId && oldReserved > 0) {
-              await tx.product.update({
-                where: { id: item.productId },
-                data: { reservedStock: { decrement: oldReserved } },
-              });
-            }
+            await this.releaseTicketItemReservations(tx, item);
 
             await tx.presaleTicketItem.update({
               where: { id: item.id },
@@ -813,6 +877,7 @@ export class PresaleTicketsService {
                 removedById: cashier.sub,
                 removedReason: act.reason,
                 reservedQty: 0,
+                reservedComponents: Prisma.DbNull,
               },
             });
 
@@ -831,14 +896,42 @@ export class PresaleTicketsService {
               },
             });
           } else if (newQty < oldQty) {
-            // Reducir cantidad: liberar diferencia
-            const diff = oldQty - newQty;
-            const newReserved = Math.max(0, oldReserved - diff);
+            // Reducir cantidad: liberar diferencia (producto simple y/o componentes de combo)
+            const diff = round3(oldQty - newQty);
+            const newReserved = Math.max(0, round3(oldReserved - diff));
             if (item.productId && diff > 0 && oldReserved > 0) {
-              await tx.product.update({
-                where: { id: item.productId },
-                data: { reservedStock: { decrement: diff } },
-              });
+              const releaseSimple = Math.min(diff, oldReserved);
+              await tx.$executeRaw`
+                UPDATE "pos_products"
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${releaseSimple})
+                WHERE "id" = ${item.productId}
+              `;
+            }
+
+            let nextReservedComps: PresaleReservedComponentEntry[] | undefined;
+            if (existingReservedComps.length > 0) {
+              nextReservedComps = [];
+              for (const rc of existingReservedComps) {
+                const targetReserved =
+                  rc.quantityPerUnit > 0
+                    ? Math.min(rc.reservedQty, round3(newQty * rc.quantityPerUnit))
+                    : Math.min(rc.reservedQty, round3(rc.reservedQty * (newQty / oldQty)));
+                const releaseComp = round3(rc.reservedQty - targetReserved);
+                if (releaseComp > 0) {
+                  await tx.$executeRaw`
+                    UPDATE "pos_products"
+                    SET "reservedStock" = GREATEST(0, "reservedStock" - ${releaseComp})
+                    WHERE "id" = ${rc.productId}
+                  `;
+                }
+                if (targetReserved > 0) {
+                  nextReservedComps.push({
+                    productId: rc.productId,
+                    quantityPerUnit: rc.quantityPerUnit,
+                    reservedQty: targetReserved,
+                  });
+                }
+              }
             }
 
             const newSubtotal = round3(newQty * Number(item.unitPrice));
@@ -847,6 +940,14 @@ export class PresaleTicketsService {
               data: {
                 quantity: newQty,
                 reservedQty: newReserved,
+                ...(nextReservedComps !== undefined
+                  ? {
+                      reservedComponents:
+                        nextReservedComps.length > 0
+                          ? (nextReservedComps as any)
+                          : Prisma.DbNull,
+                    }
+                  : {}),
                 subtotal: newSubtotal,
               },
             });
@@ -875,17 +976,67 @@ export class PresaleTicketsService {
           const qty = Number(act.quantity || 1);
           const product = await tx.product.findFirst({
             where: { id: act.productId, businessId },
+            include: {
+              recipeComponents: {
+                include: { componentProduct: true },
+              },
+            },
           });
           if (!product) throw new NotFoundException('Producto no encontrado');
           assertNotVariantParent(product);
 
-          // Reservar stock si aplica
+          const policies = await this.policiesService.get(businessId, tx);
+
+          // Reservar stock si aplica (producto simple o componentes de combo/receta)
           let reservedQty = 0;
-          if (product.trackStock) {
-            const available = Number(product.stock) - Number(product.reservedStock || 0);
-            if (available < qty) {
+          const addedReservedComps: PresaleReservedComponentEntry[] = [];
+          if (product.isRecipe && product.recipeComponents && product.recipeComponents.length > 0) {
+            const compIds = product.recipeComponents
+              .map((c) => c.componentProductId)
+              .filter(Boolean)
+              .sort();
+            if (compIds.length > 0) {
+              await tx.$executeRaw`
+                SELECT id FROM pos_products
+                WHERE id = ANY(${compIds}::text[]) AND "businessId" = ${businessId}
+                ORDER BY id FOR UPDATE;
+              `;
+            }
+            for (const comp of product.recipeComponents) {
+              const compProd = comp.componentProduct;
+              if (!compProd?.trackStock) continue;
+              const freshComp = await tx.product.findUnique({
+                where: { id: compProd.id },
+                select: { id: true, name: true, stock: true, reservedStock: true },
+              });
+              if (!freshComp) continue;
+              const qtyPerUnit = round3(Number(comp.quantity));
+              const compReqQty = round3(qty * qtyPerUnit);
+              const compAvailable = round3(
+                Number(freshComp.stock) - Number(freshComp.reservedStock || 0),
+              );
+              if (compAvailable < compReqQty && !policies.allowNegativeStock) {
+                throw new ConflictException(
+                  `Stock insuficiente para "${freshComp.name}" (insumo de "${product.name}"). Disponible: ${Math.max(0, compAvailable)}, solicitado: ${compReqQty}`,
+                );
+              }
+              await tx.product.update({
+                where: { id: freshComp.id },
+                data: { reservedStock: { increment: compReqQty } },
+              });
+              addedReservedComps.push({
+                productId: freshComp.id,
+                quantityPerUnit: qtyPerUnit,
+                reservedQty: compReqQty,
+              });
+            }
+          } else if (product.trackStock) {
+            const available = round3(
+              Number(product.stock) - Number(product.reservedStock || 0),
+            );
+            if (available < qty && !policies.allowNegativeStock) {
               throw new ConflictException(
-                `Stock insuficiente para "${product.name}". Disponible: ${available}, solicitado: ${qty}`,
+                `Stock insuficiente para "${product.name}". Disponible: ${Math.max(0, available)}, solicitado: ${qty}`,
               );
             }
             await tx.product.update({
@@ -895,7 +1046,6 @@ export class PresaleTicketsService {
             reservedQty = qty;
           }
 
-          const policies = await this.policiesService.get(businessId, tx);
           const isPrivileged =
             cashier.role === UserRole.ENCARGADO || cashier.role === UserRole.SUPERADMIN;
           const canOverride = isPrivileged && policies.priceOverrideEnabled;
@@ -914,6 +1064,9 @@ export class PresaleTicketsService {
               barcode: product.barcode,
               quantity: qty,
               reservedQty,
+              ...(addedReservedComps.length > 0
+                ? { reservedComponents: addedReservedComps as any }
+                : {}),
               unitPrice,
               priceTier: resolved.priceTier,
               listPrice: product.listPrice != null ? Number(product.listPrice) : null,
@@ -1132,14 +1285,9 @@ export class PresaleTicketsService {
         tx,
       );
 
-      // 5. Liberar reservas de stock de este ticket
+      // 5. Liberar reservas de stock de este ticket (productos simples y componentes de combos)
       for (const item of activeItems) {
-        if (item.productId && Number(item.reservedQty) > 0) {
-          await tx.product.update({
-            where: { id: item.productId },
-            data: { reservedStock: { decrement: Number(item.reservedQty) } },
-          });
-        }
+        await this.releaseTicketItemReservations(tx, item);
       }
 
       const cashierName = cashier.name || cashier.email || 'Cajero';
@@ -1214,12 +1362,7 @@ export class PresaleTicketsService {
       });
 
       for (const item of items) {
-        if (item.productId && Number(item.reservedQty) > 0) {
-          await tx.product.update({
-            where: { id: item.productId },
-            data: { reservedStock: { decrement: Number(item.reservedQty) } },
-          });
-        }
+        await this.releaseTicketItemReservations(tx, item);
       }
 
       const userName = user.name || user.email || 'Usuario';
@@ -1286,12 +1429,7 @@ export class PresaleTicketsService {
           });
 
           for (const item of items) {
-            if (item.productId && Number(item.reservedQty) > 0) {
-              await tx.product.update({
-                where: { id: item.productId },
-                data: { reservedStock: { decrement: Number(item.reservedQty) } },
-              });
-            }
+            await this.releaseTicketItemReservations(tx, item);
           }
 
           await tx.presaleTicket.update({

@@ -35,6 +35,7 @@ import {
 import { PushService } from '../push/push.service';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { PushCategory } from '../push/push.constants';
+import { buildRecipeBreakdown, RecipeBreakdownEntry } from '../../../common/utils/recipe.util';
 
 @Injectable()
 export class SalesService {
@@ -95,6 +96,7 @@ export class SalesService {
           expiryDate: ba.batch?.expiryDate,
           quantity: Number(ba.quantity),
         })),
+        recipeBreakdown: Array.isArray(i.recipeBreakdown) ? i.recipeBreakdown : null,
       };
       if (itemCopy.product) {
         if (isCostHiddenRole(userRole)) {
@@ -1326,6 +1328,7 @@ export class SalesService {
         conversionFactor: number;
         baseQty: number;
         requestedQty: number;
+        recipeBreakdown: RecipeBreakdownEntry[] | null;
       }> = [];
       const batchAllocationsByIndex = new Map<
         number,
@@ -1367,38 +1370,73 @@ export class SalesService {
       const shouldSubtractReserved =
         (Boolean(business.twoStepSaleEnabled) || isPreventaActive) && !dto.presaleTicketId;
 
-      // Chequeo agregado de stock en unidad base por producto (soporta carrito mixto presentación + unidad base)
-      for (const { product, totalBaseQty } of totalBaseDemandByProduct.values()) {
+      // 356a: Chequeo unificado de stock en unidad base por producto:
+      // suma la demanda directa (suelta / presentaciones) + la demanda como componente de combos/recetas.
+      const combinedProductIds = Array.from(
+        new Set<string>([
+          ...totalBaseDemandByProduct.keys(),
+          ...totalRecipeCompDemand.keys(),
+        ]),
+      );
+
+      for (const productId of combinedProductIds) {
+        const directEntry = totalBaseDemandByProduct.get(productId);
+        const recipeEntry = totalRecipeCompDemand.get(productId);
+        const product = directEntry?.product ?? recipeEntry?.compProd;
+        if (!product) continue;
+
+        const directQty = directEntry ? round3(directEntry.totalBaseQty) : 0;
+        const recipeQty = recipeEntry ? round3(recipeEntry.totalQty) : 0;
+        const totalCombinedQty = round3(directQty + recipeQty);
+
         const currentStock = Number(product.stock);
         const reservedStock = Number(product.reservedStock || 0);
         const availableStock = shouldSubtractReserved
-          ? currentStock - reservedStock
-          : currentStock;
-        if (availableStock < totalBaseQty) {
+          ? round3(currentStock - reservedStock)
+          : round3(currentStock);
+
+        if (availableStock < totalCombinedQty) {
           if (!policies.allowNegativeStock && !dto.isOfflineSync) {
-            const productPresLine = resolvedLines.find(
-              (rl) => rl.product?.id === product.id && rl.presentation,
-            );
             const baseUnitLabel = (product as any).baseUnitName?.trim() || product.unit || 'UND';
-            let insufficientMsg = `Existencia insuficiente para "${product.name}". Disponible: ${availableStock} ${baseUnitLabel}, solicitado: ${totalBaseQty} ${baseUnitLabel}.`;
+            let insufficientMsg: string;
             let presDetails: Record<string, any> = {};
-            if (productPresLine?.presentation) {
-              const presFactor = Number(
-                productPresLine.conversionFactor || productPresLine.presentation.factor || 1,
-              );
-              const maxForms =
-                presFactor > 0 ? Math.floor(Math.max(0, availableStock) / presFactor) : 0;
-              const presName = productPresLine.presentation.name;
-              insufficientMsg = `Existencia insuficiente para "${product.name}". Solo alcanzan ${maxForms} ${presName} (disponible: ${availableStock} ${baseUnitLabel}, solicitado: ${totalBaseQty} ${baseUnitLabel}).`;
+
+            if (directQty > 0 && recipeQty > 0) {
+              insufficientMsg = `Existencia insuficiente para "${product.name}" (${directQty} directo + ${recipeQty} en "${recipeEntry!.parentName}"). Disponible: ${availableStock} ${baseUnitLabel}, solicitado: ${totalCombinedQty} ${baseUnitLabel}.`;
               presDetails = {
-                presentationId: productPresLine.presentation.id,
-                presentationName: presName,
-                conversionFactor: presFactor,
-                availableUnits: maxForms,
+                recipeProductName: recipeEntry!.parentName,
+                directRequested: directQty,
+                recipeRequested: recipeQty,
               };
+            } else if (recipeQty > 0 && directQty === 0) {
+              insufficientMsg = `Existencia insuficiente para "${product.name}" (insumo de "${recipeEntry!.parentName}"). Disponible: ${availableStock}, solicitado: ${totalCombinedQty}.`;
+              presDetails = {
+                recipeProductName: recipeEntry!.parentName,
+              };
+            } else {
+              const productPresLine = resolvedLines.find(
+                (rl) => rl.product?.id === product.id && rl.presentation,
+              );
+              insufficientMsg = `Existencia insuficiente para "${product.name}". Disponible: ${availableStock} ${baseUnitLabel}, solicitado: ${totalCombinedQty} ${baseUnitLabel}.`;
+              if (productPresLine?.presentation) {
+                const presFactor = Number(
+                  productPresLine.conversionFactor || productPresLine.presentation.factor || 1,
+                );
+                const maxForms =
+                  presFactor > 0 ? Math.floor(Math.max(0, availableStock) / presFactor) : 0;
+                const presName = productPresLine.presentation.name;
+                insufficientMsg = `Existencia insuficiente para "${product.name}". Solo alcanzan ${maxForms} ${presName} (disponible: ${availableStock} ${baseUnitLabel}, solicitado: ${totalCombinedQty} ${baseUnitLabel}).`;
+                presDetails = {
+                  presentationId: productPresLine.presentation.id,
+                  presentationName: presName,
+                  conversionFactor: presFactor,
+                  availableUnits: maxForms,
+                };
+              }
             }
+
             // 322a (#14): si falló específicamente por reservas activas de preventa, dar mensaje claro
-            if (shouldSubtractReserved && reservedStock > 0 && currentStock >= totalBaseQty) {
+            if (shouldSubtractReserved && reservedStock > 0 && currentStock >= totalCombinedQty) {
               const preorderReservedAgg = await tx.posPreorderItem.aggregate({
                 where: {
                   productId: product.id,
@@ -1415,6 +1453,7 @@ export class SalesService {
                 insufficientMsg = `Solo hay ${safeAvailable} disponibles. El resto está reservado para pedidos de preventa.`;
               }
             }
+
             throw new UnprocessableEntityException({
               statusCode: 422,
               error: 'Unprocessable Entity',
@@ -1426,7 +1465,7 @@ export class SalesService {
                   productId: product.id,
                   productName: product.name,
                   available: availableStock,
-                  requested: totalBaseQty,
+                  requested: totalCombinedQty,
                   ...presDetails,
                 },
               },
@@ -1434,44 +1473,8 @@ export class SalesService {
                 productId: product.id,
                 productName: product.name,
                 available: currentStock,
-                requested: totalBaseQty,
+                requested: totalCombinedQty,
                 ...presDetails,
-              },
-            });
-          }
-          hasNegativeStock = true;
-        }
-      }
-
-      for (const { compProd, parentName, totalQty } of totalRecipeCompDemand.values()) {
-        const compCurrentStock = Number(compProd.stock);
-        const compReservedStock = Number(compProd.reservedStock || 0);
-        const compAvailableStock = shouldSubtractReserved
-          ? compCurrentStock - compReservedStock
-          : compCurrentStock;
-        if (compAvailableStock < totalQty) {
-          if (!policies.allowNegativeStock && !dto.isOfflineSync) {
-            throw new UnprocessableEntityException({
-              statusCode: 422,
-              error: 'Unprocessable Entity',
-              code: 'INSUFFICIENT_STOCK',
-              message: {
-                code: 'INSUFFICIENT_STOCK',
-                message: `Existencia insuficiente para "${compProd.name}" (insumo de "${parentName}"). Disponible: ${compAvailableStock}, solicitado: ${totalQty}.`,
-                details: {
-                  productId: compProd.id,
-                  productName: compProd.name,
-                  recipeProductName: parentName,
-                  available: compCurrentStock,
-                  requested: totalQty,
-                },
-              },
-              details: {
-                productId: compProd.id,
-                productName: compProd.name,
-                recipeProductName: parentName,
-                available: compCurrentStock,
-                requested: totalQty,
               },
             });
           }
@@ -1598,6 +1601,7 @@ export class SalesService {
           conversionFactor,
           baseQty,
           requestedQty,
+          recipeBreakdown: buildRecipeBreakdown(product, baseQty),
         });
       }
 
@@ -1709,6 +1713,9 @@ export class SalesService {
         origin: (dto.items[idx] as any)?.origin || 'CASHIER',
         unitCost: lineCostData[idx]?.unitCost ?? null,
         costSource: lineCostData[idx]?.costSource ?? 'NONE',
+        ...(lineCostData[idx]?.recipeBreakdown
+          ? { recipeBreakdown: lineCostData[idx].recipeBreakdown as any }
+          : {}),
       }));
 
       if (shouldAppendDeliveryLine && deliveryFeeAmount > 0) {
@@ -4878,6 +4885,9 @@ export class SalesService {
         unitPrice: item.unitPrice,
         discount: item.discount,
         subtotal: item.subtotal,
+        recipeBreakdown: Array.isArray((item as any).recipeBreakdown)
+          ? (item as any).recipeBreakdown
+          : null,
       })),
       subtotal: sale.subtotal,
       discountAmount: sale.discountAmount,

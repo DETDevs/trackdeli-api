@@ -1,4 +1,5 @@
-import { IsDateString, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsValidExpiryDate } from '../../../../common/utils/expiry-date.util';
 
 export class UpdateBatchDto {
   @IsOptional()
@@ -7,6 +8,7 @@ export class UpdateBatchDto {
   batchNumber?: string;
 
   @IsOptional()
-  @IsDateString({}, { message: 'expiryDate debe ser una fecha válida (AAAA-MM-DD o ISO)' })
+  @IsString()
+  @IsValidExpiryDate()
   expiryDate?: string | null;
 }

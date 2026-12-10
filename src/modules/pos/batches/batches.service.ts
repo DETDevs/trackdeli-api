@@ -11,6 +11,7 @@ import { AuditService } from '../audit/audit.service';
 import { UpdateBatchDto } from './dto/update-batch.dto';
 import { RegularizeBatchDto, RegularizeBatchMode } from './dto/regularize-batch.dto';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
@@ -89,32 +90,9 @@ export class BatchesService {
   }
 
   private parseYmdToUtcDate(raw: Date | string): Date {
-    if (raw instanceof Date) {
-      if (isNaN(raw.getTime())) {
-        throw new BadRequestException('Fecha de vencimiento de lote inválida');
-      }
-      return raw;
-    }
-    const str = String(raw).trim();
-    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(str);
-    if (match) {
-      const y = Number(match[1]);
-      const m = Number(match[2]);
-      const d = Number(match[3]);
-      const dt = new Date(Date.UTC(y, m - 1, d));
-      if (
-        !isNaN(dt.getTime()) &&
-        dt.getUTCFullYear() === y &&
-        dt.getUTCMonth() === m - 1 &&
-        dt.getUTCDate() === d
-      ) {
-        return dt;
-      }
-      throw new BadRequestException('Fecha de vencimiento de lote inválida');
-    }
-    const parsed = new Date(str);
-    if (isNaN(parsed.getTime())) {
-      throw new BadRequestException('Fecha de vencimiento de lote inválida');
+    const parsed = parseAndValidateExpiryDate(raw);
+    if (!parsed) {
+      throw new BadRequestException('La fecha de vencimiento no es válida.');
     }
     return parsed;
   }
