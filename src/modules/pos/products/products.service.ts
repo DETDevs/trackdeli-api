@@ -1683,7 +1683,7 @@ export class ProductsService {
       }
 
       if (product.isVariantParent) {
-        // Heredar al conjunto de variantes: categoría, IVA, unidad, allowDiscount, baja lógica y foto (solo si no tiene foto propia).
+        // Heredar al conjunto de variantes: categoría, IVA, unidad, allowDiscount, estado activo (baja lógica o reactivación desde inactivo) y foto (solo si no tiene foto propia).
         // Precio, costo, código de barras, SKU y existencia NO se copian.
         const childSharedUpdate: Prisma.ProductUncheckedUpdateManyInput = {};
         if (dto.categoryId !== undefined) childSharedUpdate.categoryId = saved.categoryId;
@@ -1691,7 +1691,11 @@ export class ProductsService {
         if (dto.taxIncluded !== undefined) childSharedUpdate.taxIncluded = saved.taxIncluded;
         if (dto.unit !== undefined) childSharedUpdate.unit = saved.unit;
         if (rawAllowDiscount !== undefined) childSharedUpdate.allowDiscount = saved.allowDiscount;
-        if (dto.isActive === false) childSharedUpdate.isActive = false;
+        if (dto.isActive === false) {
+          childSharedUpdate.isActive = false;
+        } else if (!product.isActive && dto.isActive === true) {
+          childSharedUpdate.isActive = true;
+        }
 
         if (Object.keys(childSharedUpdate).length > 0) {
           await tx.product.updateMany({
