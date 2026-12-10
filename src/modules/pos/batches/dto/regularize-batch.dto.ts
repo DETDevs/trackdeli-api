@@ -7,6 +7,7 @@ import {
   MaxLength,
 } from 'class-validator';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
+import { IsValidExpiryDate } from '../../../../common/utils/expiry-date.util';
 
 export enum RegularizeBatchMode {
   CREATE_BATCH = 'CREATE_BATCH',
@@ -35,6 +36,7 @@ export class RegularizeBatchDto {
   @Matches(/^\d{4}-\d{2}-\d{2}$/, {
     message: 'La fecha de vencimiento debe tener formato YYYY-MM-DD',
   })
+  @IsValidExpiryDate()
   expiryDate?: string | null;
 
   @IsOptional()

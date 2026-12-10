@@ -9,6 +9,11 @@ import { ProductFieldDataType, StockMovementType, Prisma, UserRole } from '@pris
 import * as exceljs from 'exceljs';
 import { parse } from 'csv-parse/sync';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
+import {
+  formatExpiryDateError,
+  parseAndValidateExpiryDate,
+  validateExpiryDate,
+} from '../../../common/utils/expiry-date.util';
 
 export interface ImportTarget {
   id: string;
@@ -638,18 +643,19 @@ export class ProductsImportService {
             const low = this.normalizeStr(valStr);
             parsedVal = ['si', 'sí', 'yes', 'true', '1'].includes(low);
           } else if (tgt.dataType === 'DATE') {
-            let d = new Date(valStr);
-            if (isNaN(d.getTime())) {
+            let candidate: Date | string = valStr;
+            if (/^\d+(\.\d+)?$/.test(valStr)) {
               const num = Number(valStr);
-              if (!isNaN(num)) {
-                d = new Date((num - (25567 + 2)) * 86400 * 1000);
+              if (Number.isFinite(num)) {
+                candidate = new Date((num - (25567 + 2)) * 86400 * 1000);
               }
             }
-            if (isNaN(d.getTime())) {
-              rowError = `Columna '${h}': formato de fecha inválido.`;
+            const validated = validateExpiryDate(candidate);
+            if (!validated.valid || !validated.ymd) {
+              rowError = `Columna '${h}': ${formatExpiryDateError(validated.reason || 'INVALID_FORMAT')}`;
               break;
             }
-            parsedVal = d.toISOString().split('T')[0];
+            parsedVal = validated.ymd;
           } else if (tgt.dataType === 'SELECT' && tgt.options) {
             const canonic = tgt.options.find(o => this.normalizeStr(o) === this.normalizeStr(valStr));
             if (!canonic) {
@@ -927,7 +933,7 @@ export class ProductsImportService {
         delete payload.core.lotNumber;
       }
       if (payload.core.expiryDate !== undefined) {
-        expiryDate = payload.core.expiryDate ? new Date(payload.core.expiryDate) : null;
+        expiryDate = parseAndValidateExpiryDate(payload.core.expiryDate);
         delete payload.core.expiryDate;
       }
 

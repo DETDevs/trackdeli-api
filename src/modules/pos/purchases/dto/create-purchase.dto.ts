@@ -12,6 +12,10 @@ import {
 import { Type } from 'class-transformer';
 import { PosPaymentMethod } from '@prisma/client';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
+import {
+  IsValidDateInRange,
+  ValidatePurchaseItemsExpiry,
+} from '../../../../common/utils/expiry-date.util';
 
 export class PurchaseItemDto {
   @IsString()
@@ -63,6 +67,7 @@ export class CreatePurchaseDto {
 
   @IsOptional()
   @IsString()
+  @IsValidDateInRange('La fecha de compra')
   purchaseDate?: string;
 
   @IsOptional()
@@ -80,6 +85,7 @@ export class CreatePurchaseDto {
 
   @IsOptional()
   @IsString()
+  @IsValidDateInRange('La fecha de vencimiento')
   dueDate?: string;
 
   @IsOptional()
@@ -98,6 +104,7 @@ export class CreatePurchaseDto {
   @IsArray()
   @ArrayMinSize(1)
   @ValidateNested({ each: true })
+  @ValidatePurchaseItemsExpiry()
   @Type(() => PurchaseItemDto)
   items: PurchaseItemDto[];
 }

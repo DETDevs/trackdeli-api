@@ -1,5 +1,6 @@
-import { IsString, MinLength, IsOptional, IsNumber, Min, Max, IsBoolean, IsNotEmpty, IsIn, IsDateString, MaxLength } from 'class-validator';
+import { IsString, MinLength, IsOptional, IsNumber, Min, Max, IsBoolean, IsNotEmpty, IsIn, MaxLength } from 'class-validator';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
+import { IsValidExpiryDate } from '../../../../common/utils/expiry-date.util';
 
 export class CreateProductDto {
   @SanitizeText()
@@ -197,7 +198,8 @@ export class CreateProductDto {
   initialLotNumber?: string;
 
   @IsOptional()
-  @IsDateString({}, { message: 'initialExpiryDate debe ser una fecha válida (AAAA-MM-DD o ISO)' })
+  @IsString()
+  @IsValidExpiryDate()
   initialExpiryDate?: string;
 
   @IsOptional()

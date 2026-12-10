@@ -29,6 +29,7 @@ import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { buildBusinessDateRangeFromToNow, formatDateInTimezone } from '../../../common/utils/date.util';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
   validateProductCreationForIndustry,
@@ -1150,13 +1151,17 @@ export class ProductsService {
     const initialStock = Number(product.stock);
     let initialBatchId: string | null = null;
 
+    const parsedInitialExpiryDate = parseAndValidateExpiryDate(dto.initialExpiryDate, {
+      productName: product.name,
+    });
+
     if (product.trackStock && initialStock > 0) {
       if (dto.tracksBatches) {
         const customBatch =
-          dto.initialLotNumber || dto.initialExpiryDate
+          dto.initialLotNumber || parsedInitialExpiryDate
             ? {
                 batchNumber: dto.initialLotNumber?.trim() || 'INICIAL',
-                expiryDate: dto.initialExpiryDate ? new Date(dto.initialExpiryDate) : null,
+                expiryDate: parsedInitialExpiryDate,
               }
             : undefined;
 
@@ -1209,8 +1214,8 @@ export class ProductsService {
     const batchInfo = initialBatchId
       ? {
           activeBatchCount: 1,
-          nextExpiryDate: dto.initialExpiryDate
-            ? new Date(dto.initialExpiryDate).toISOString().split('T')[0]
+          nextExpiryDate: parsedInitialExpiryDate
+            ? parsedInitialExpiryDate.toISOString().split('T')[0]
             : null,
         }
       : dto.tracksBatches
