@@ -36,6 +36,7 @@ import {
 } from "../sales/utils/sale-calculation.util";
 import { round3, validateProductQuantity } from "../products/product-unit.util";
 import { assertNotVariantParent } from "../products/variant.utils";
+import { buildRecipeBreakdown } from "../../../common/utils/recipe.util";
 import {
   formatOfflineInvoiceNumber,
   normalizeOfflineCapabilities,
@@ -1755,6 +1756,8 @@ export class OfflineBatchService {
         items: {
           create: preparedLines.map((line, idx) => {
             const calcLine = calcResult.lines[idx];
+            const lineBaseQty = round3(line.quantity * line.conversionFactor);
+            const lineRecipeBreakdown = buildRecipeBreakdown(line.product, lineBaseQty);
             return {
               productId: line.product.id,
               productName: line.product.name,
@@ -1776,6 +1779,9 @@ export class OfflineBatchService {
               presentationId: line.presentation?.id || null,
               presentationName: line.presentation?.name || null,
               conversionFactor: new Prisma.Decimal(line.conversionFactor),
+              ...(lineRecipeBreakdown
+                ? { recipeBreakdown: lineRecipeBreakdown as any }
+                : {}),
             };
           }),
         },

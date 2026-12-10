@@ -2359,6 +2359,7 @@ WHERE a."customerId" = c."id"
       await this.ensureMobileDevicesSchema();
       await this.ensureDeviceArchiveSchema();
       await this.ensurePushNotificationsSchema();
+      await this.ensureComboRecipeAndPresaleReservationsSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -8176,6 +8177,90 @@ WHERE a."customerId" = c."id"
         `[PrismaService] ⚠ 309a - Advertencia sincronizando banderas de campos del catálogo: ${err?.message || err}`,
       );
       throw err;
+    }
+  }
+
+  /**
+   * 356a — Desglose de combos en pos_sale_items ("recipeBreakdown" JSONB)
+   * y reservas de componentes de combos en pos_presale_ticket_items ("reservedComponents" JSONB),
+   * más recálculo idempotente de pos_products."reservedStock" incluyendo tickets simples,
+   * componentes de combos en tickets pendientes y pedidos activos de preventa.
+   * DDL aditivo e idempotente con advisory lock 340010.
+   */
+  private async ensureComboRecipeAndPresaleReservationsSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340010)`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_sale_items"
+          ADD COLUMN IF NOT EXISTS "recipeBreakdown" JSONB;
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TABLE "pos_presale_ticket_items"
+          ADD COLUMN IF NOT EXISTS "reservedComponents" JSONB;
+        `);
+        await this.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF to_regclass('public.pos_preorder_items') IS NOT NULL AND to_regclass('public.pos_preorders') IS NOT NULL THEN
+              UPDATE "pos_products" p
+              SET "reservedStock" = COALESCE((
+                SELECT SUM(ti."reservedQty")
+                FROM "pos_presale_ticket_items" ti
+                JOIN "pos_presale_tickets" t ON t."id" = ti."ticketId"
+                WHERE ti."productId" = p."id"
+                  AND t."status" = 'PENDING'
+                  AND ti."removedAt" IS NULL
+              ), 0) + COALESCE((
+                SELECT SUM((rc->>'reservedQty')::numeric)
+                FROM "pos_presale_ticket_items" ti
+                JOIN "pos_presale_tickets" t ON t."id" = ti."ticketId"
+                CROSS JOIN LATERAL jsonb_array_elements(ti."reservedComponents") AS rc
+                WHERE (rc->>'productId') = p."id"
+                  AND t."status" = 'PENDING'
+                  AND ti."removedAt" IS NULL
+                  AND ti."reservedComponents" IS NOT NULL
+                  AND jsonb_typeof(ti."reservedComponents") = 'array'
+              ), 0) + COALESCE((
+                SELECT SUM(pi."reservedBaseQty")
+                FROM "pos_preorder_items" pi
+                JOIN "pos_preorders" po ON po."id" = pi."preorderId"
+                WHERE pi."productId" = p."id"
+                  AND po."status" IN ('RAISED', 'PREPARING', 'READY')
+              ), 0);
+            ELSE
+              UPDATE "pos_products" p
+              SET "reservedStock" = COALESCE((
+                SELECT SUM(ti."reservedQty")
+                FROM "pos_presale_ticket_items" ti
+                JOIN "pos_presale_tickets" t ON t."id" = ti."ticketId"
+                WHERE ti."productId" = p."id"
+                  AND t."status" = 'PENDING'
+                  AND ti."removedAt" IS NULL
+              ), 0) + COALESCE((
+                SELECT SUM((rc->>'reservedQty')::numeric)
+                FROM "pos_presale_ticket_items" ti
+                JOIN "pos_presale_tickets" t ON t."id" = ti."ticketId"
+                CROSS JOIN LATERAL jsonb_array_elements(ti."reservedComponents") AS rc
+                WHERE (rc->>'productId') = p."id"
+                  AND t."status" = 'PENDING'
+                  AND ti."removedAt" IS NULL
+                  AND ti."reservedComponents" IS NOT NULL
+                  AND jsonb_typeof(ti."reservedComponents") = 'array'
+              ), 0);
+            END IF;
+          END $$;
+        `);
+        this.logger.log(
+          '[PrismaService] ✓ 356a - recipeBreakdown, reservedComponents y reconciliación de reservedStock sincronizados',
+        );
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340010)`);
+      }
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 356a - Advertencia sincronizando recipeBreakdown y reservedComponents: ${err?.message || err}`,
+      );
     }
   }
 }

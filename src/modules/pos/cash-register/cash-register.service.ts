@@ -14,6 +14,7 @@ import { ALLOWED_DISCREPANCY_REASONS } from './constants/discrepancy-reasons.con
 import { PushService } from '../push/push.service';
 import { PushCategory } from '../push/push.constants';
 import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
+import { parsePresaleReservedComponents } from '../../../common/utils/recipe.util';
 
 @Injectable()
 export class CashRegisterService {
@@ -1391,10 +1392,19 @@ export class CashRegisterService {
           });
           for (const item of items) {
             if (item.productId && Number(item.reservedQty) > 0) {
-              await tx.product.update({
-                where: { id: item.productId },
-                data: { reservedStock: { decrement: Number(item.reservedQty) } },
-              });
+              const dec = Number(item.reservedQty);
+              await tx.$executeRaw`
+                UPDATE "pos_products"
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+                WHERE "id" = ${item.productId}
+              `;
+            }
+            for (const rc of parsePresaleReservedComponents((item as any).reservedComponents)) {
+              await tx.$executeRaw`
+                UPDATE "pos_products"
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${rc.reservedQty})
+                WHERE "id" = ${rc.productId}
+              `;
             }
           }
           await tx.presaleTicket.update({
@@ -1413,6 +1423,16 @@ export class CashRegisterService {
           WHERE ti."productId" = p.id
             AND t.status = 'PENDING'
             AND ti."removedAt" IS NULL
+        ), 0) + COALESCE((
+          SELECT SUM((rc->>'reservedQty')::numeric)
+          FROM pos_presale_ticket_items ti
+          JOIN pos_presale_tickets t ON t.id = ti."ticketId"
+          CROSS JOIN LATERAL jsonb_array_elements(ti."reservedComponents") AS rc
+          WHERE (rc->>'productId') = p.id
+            AND t.status = 'PENDING'
+            AND ti."removedAt" IS NULL
+            AND ti."reservedComponents" IS NOT NULL
+            AND jsonb_typeof(ti."reservedComponents") = 'array'
         ), 0) + COALESCE((
           SELECT SUM(pi."reservedBaseQty")
           FROM pos_preorder_items pi

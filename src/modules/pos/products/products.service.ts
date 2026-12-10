@@ -30,6 +30,7 @@ import { buildBusinessDateRangeFromToNow, formatDateInTimezone } from '../../../
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
+import { computeMaxMakeable } from '../../../common/utils/recipe.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
   validateProductCreationForIndustry,
@@ -81,7 +82,11 @@ export class ProductsService {
     }
   }
 
-  private mapProductWithInventory(product: any, twoStepSaleEnabled?: boolean) {
+  private mapProductWithInventory(
+    product: any,
+    twoStepSaleEnabled?: boolean,
+    subtractReservedForCombo?: boolean,
+  ) {
     if (!product) return product;
     const {
       recipeComponents: rawComponents,
@@ -104,6 +109,13 @@ export class ProductsService {
         }))
       : undefined;
 
+    const maxMakeable = computeMaxMakeable(
+      product,
+      subtractReservedForCombo !== undefined
+        ? Boolean(subtractReservedForCombo)
+        : Boolean(twoStepSaleEnabled),
+    );
+
     const stock = product.stock != null ? Number(product.stock) : 0;
     const mapped: any = {
       ...rest,
@@ -114,6 +126,7 @@ export class ProductsService {
       baseUnitName: product.baseUnitName?.trim() || 'Unidad',
       trackInventory: product.trackStock,
       isRecipe,
+      maxMakeable,
       parentProductId: product.parentProductId ?? null,
       isVariantParent: Boolean(product.isVariantParent),
       variantAxes: product.variantAxes ?? null,
@@ -140,6 +153,7 @@ export class ProductsService {
     wholesaleEnabled?: boolean,
     twoStepSaleEnabled?: boolean,
     businessChannelConfig?: any,
+    subtractReservedForCombo?: boolean,
   ) {
     if (!product) return product;
     const rawAttrs =
@@ -172,7 +186,11 @@ export class ProductsService {
       : false;
 
     const mapped = {
-      ...this.mapProductWithInventory(product, isTwoStepEnabled),
+      ...this.mapProductWithInventory(
+        product,
+        isTwoStepEnabled,
+        subtractReservedForCombo !== undefined ? subtractReservedForCombo : isTwoStepEnabled,
+      ),
       attributes: filteredAttrs,
       presentations: Array.isArray(product.presentations)
         ? product.presentations.map((pr: any) =>
@@ -543,7 +561,7 @@ export class ProductsService {
       ];
     }
 
-    const [products, business, soldAggs] = await Promise.all([
+    const [products, business, soldAggs, preventaSub] = await Promise.all([
       this.prisma.product.findMany({
         where,
         include: {
@@ -555,7 +573,16 @@ export class ProductsService {
           },
           recipeComponents: {
             include: {
-              componentProduct: { select: { id: true, name: true, unit: true, stock: true } },
+              componentProduct: {
+                select: {
+                  id: true,
+                  name: true,
+                  unit: true,
+                  stock: true,
+                  reservedStock: true,
+                  trackStock: true,
+                },
+              },
             },
           },
           ...(filters?.groupVariants
@@ -599,7 +626,17 @@ export class ProductsService {
           AND si."productId" IS NOT NULL
         GROUP BY si."productId";
       `,
+      this.prisma.businessProductSubscription.findFirst({
+        where: {
+          businessId,
+          productType: BusinessProductType.PREVENTA,
+          status: 'ACTIVE',
+        },
+        select: { id: true },
+      }),
     ]);
+
+    const subtractReservedForCombo = Boolean(business?.twoStepSaleEnabled || preventaSub);
 
     const soldMap = new Map<string, number>();
     for (const row of soldAggs || []) {
@@ -663,7 +700,15 @@ export class ProductsService {
     const rawProductMap = new Map(products.map((pr) => [pr.id, pr]));
 
     let mapped = products.map((p) => {
-      const item = this.filterActiveAttributes(p, activeKeys, userRole, business?.wholesaleEnabled, business?.twoStepSaleEnabled, business);
+      const item = this.filterActiveAttributes(
+        p,
+        activeKeys,
+        userRole,
+        business?.wholesaleEnabled,
+        business?.twoStepSaleEnabled,
+        business,
+        subtractReservedForCombo,
+      );
       if (filters?.groupVariants) {
         item.variants =
           p.isVariantParent && Array.isArray((p as any).variants)
@@ -776,7 +821,16 @@ export class ProductsService {
         },
         recipeComponents: {
           include: {
-            componentProduct: { select: { id: true, name: true, unit: true, stock: true } },
+            componentProduct: {
+              select: {
+                id: true,
+                name: true,
+                unit: true,
+                stock: true,
+                reservedStock: true,
+                trackStock: true,
+              },
+            },
           },
         },
       },
@@ -789,23 +843,42 @@ export class ProductsService {
     });
     const activeKeys = new Set(activeFields.map((f) => f.key));
 
-    const business = await this.prisma.business.findUnique({
-      where: { id: businessId },
-      select: {
-        wholesaleEnabled: true,
-        tracksBatches: true,
-        twoStepSaleEnabled: true,
-        pedidosYaChannelEnabled: true,
-        useListPrice: true,
-        pedidosYaCommissionPct: true,
-        pedidosYaTaxPct: true,
-        pedidosYaPriceMode: true,
-        pedidosYaRounding: true,
-        pedidosYaCapAtListPrice: true,
-      },
-    });
+    const [business, preventaSub] = await Promise.all([
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: {
+          wholesaleEnabled: true,
+          tracksBatches: true,
+          twoStepSaleEnabled: true,
+          pedidosYaChannelEnabled: true,
+          useListPrice: true,
+          pedidosYaCommissionPct: true,
+          pedidosYaTaxPct: true,
+          pedidosYaPriceMode: true,
+          pedidosYaRounding: true,
+          pedidosYaCapAtListPrice: true,
+        },
+      }),
+      this.prisma.businessProductSubscription.findFirst({
+        where: {
+          businessId,
+          productType: BusinessProductType.PREVENTA,
+          status: 'ACTIVE',
+        },
+        select: { id: true },
+      }),
+    ]);
 
-    const item = this.filterActiveAttributes(product, activeKeys, userRole, business?.wholesaleEnabled, business?.twoStepSaleEnabled, business);
+    const subtractReservedForCombo = Boolean(business?.twoStepSaleEnabled || preventaSub);
+    const item = this.filterActiveAttributes(
+      product,
+      activeKeys,
+      userRole,
+      business?.wholesaleEnabled,
+      business?.twoStepSaleEnabled,
+      business,
+      subtractReservedForCombo,
+    );
 
     if (business?.tracksBatches) {
       const batchAggs: any[] = await this.prisma.$queryRaw`

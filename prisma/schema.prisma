@@ -1387,6 +1387,9 @@ model SaleItem {
   promotionName       String?              @db.VarChar(150)
   promoDiscount       Decimal              @default(0) @db.Decimal(12, 2)
 
+  // 356a: Snapshot de componentes consumidos al vender un combo/receta
+  recipeBreakdown     Json?
+
   returnItems      SaleReturnItem[]
   batchAllocations SaleItemBatch[]
 
@@ -3318,6 +3321,8 @@ model PresaleTicketItem {
   barcode           String?        @db.VarChar(100)
   quantity          Decimal        @db.Decimal(12, 3)
   reservedQty       Decimal        @default(0) @db.Decimal(12, 3)
+  // 356a: Reservas de componentes cuando la línea corresponde a un combo/receta
+  reservedComponents Json?
   unitPrice         Decimal        @db.Decimal(12, 2)
   priceTier         String         @default("RETAIL") @db.VarChar(30)
   listPrice         Decimal?       @db.Decimal(12, 2)
