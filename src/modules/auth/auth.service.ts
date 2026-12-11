@@ -372,6 +372,7 @@ export class AuthService {
         autoUpdatePriceOnPurchase: b.autoUpdatePriceOnPurchase ?? false,
         twoStepSaleEnabled: b.twoStepSaleEnabled ?? false,
         twoStepTicketTtlHours: b.twoStepTicketTtlHours ?? 4,
+        distributorFeaturesEnabled: Boolean((b as any).distributorFeaturesEnabled),
         taxId: b.taxId ?? null,
         billing_anchor_day: billing.billing_anchor_day,
         current_period_start: billing.current_period_start,

@@ -2123,6 +2123,13 @@ export class BusinessProductsService {
           hasCitas: isActive,
         },
       });
+    } else if (productType === BusinessProductType.PREVENTA && isActive) {
+      await tx.business.update({
+        where: { id: businessId },
+        data: {
+          distributorFeaturesEnabled: true,
+        },
+      });
     }
   }
 }

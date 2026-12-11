@@ -322,6 +322,10 @@ export class CreateBusinessSuperAdminDto {
   twoStepSaleEnabled?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  distributorFeaturesEnabled?: boolean;
+
+  @IsOptional()
   @IsNumber()
   @Min(1)
   twoStepTicketTtlHours?: number;

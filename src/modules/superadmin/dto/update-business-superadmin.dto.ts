@@ -1,5 +1,6 @@
 import { Type, Transform } from 'class-transformer';
 import {
+  IsBoolean,
   IsEmail,
   IsIn,
   IsOptional,
@@ -197,6 +198,10 @@ export class SuperAdminUpdateBusinessDto extends UpdateBusinessDto {
   @IsString()
   @MaxLength(40)
   contactTaxId?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  distributorFeaturesEnabled?: boolean;
 
   @IsOptional()
   @SanitizeText()

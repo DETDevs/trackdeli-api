@@ -2360,6 +2360,7 @@ WHERE a."customerId" = c."id"
       await this.ensureDeviceArchiveSchema();
       await this.ensurePushNotificationsSchema();
       await this.ensureComboRecipeAndPresaleReservationsSchema();
+      await this.ensureDistributorFeaturesSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -8261,6 +8262,75 @@ WHERE a."customerId" = c."id"
       this.logger.warn(
         `[PrismaService] ⚠ 356a - Advertencia sincronizando recipeBreakdown y reservedComponents: ${err?.message || err}`,
       );
+    }
+  }
+
+  /**
+   * 357a — Interruptor "Funciones de distribuidor" por negocio (businesses."distributorFeaturesEnabled").
+   * DDL aditivo e idempotente con backfill inicial único dentro de la misma transacción
+   * bajo pg_advisory_xact_lock(340011). Si la columna ya existe en arranques siguientes,
+   * no se vuelve a ejecutar el UPDATE para no pisar ajustes del Superadmin.
+   */
+  private async ensureDistributorFeaturesSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340011);`);
+
+          const colCheck = await tx.$queryRaw<Array<{ exists: boolean }>>`
+            SELECT EXISTS (
+              SELECT 1
+              FROM information_schema.columns
+              WHERE table_schema = 'public'
+                AND table_name = 'businesses'
+                AND column_name = 'distributorFeaturesEnabled'
+            ) AS "exists";
+          `;
+
+          const alreadyExists = Boolean(colCheck[0]?.exists);
+          if (!alreadyExists) {
+            await tx.$executeRawUnsafe(`
+              ALTER TABLE "businesses"
+              ADD COLUMN "distributorFeaturesEnabled" BOOLEAN NOT NULL DEFAULT false;
+            `);
+
+            await tx.$executeRawUnsafe(`
+              UPDATE "businesses" b
+              SET "distributorFeaturesEnabled" = true
+              WHERE EXISTS (
+                SELECT 1
+                FROM "business_product_subscriptions" s
+                WHERE s."businessId" = b."id"
+                  AND s."productType" = 'PREVENTA'
+                  AND s."status" = 'ACTIVE'
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM "industries" i
+                WHERE i."id" = b."industryId"
+                  AND (
+                    LOWER(COALESCE(i."code", '')) LIKE '%distribuidor%'
+                    OR LOWER(COALESCE(i."name", '')) LIKE '%distribuidor%'
+                  )
+              );
+            `);
+
+            this.logger.log(
+              '[PrismaService] ✓ 357a - Columna distributorFeaturesEnabled creada e inicializada en businesses',
+            );
+          } else {
+            this.logger.log(
+              '[PrismaService] ✓ 357a - Columna distributorFeaturesEnabled ya existe en businesses (sin cambios)',
+            );
+          }
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 357a - Advertencia sincronizando distributorFeaturesEnabled: ${err?.message || err}`,
+      );
+      throw err;
     }
   }
 }

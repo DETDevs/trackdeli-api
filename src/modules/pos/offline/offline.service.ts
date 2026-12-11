@@ -1447,6 +1447,7 @@ export class OfflineService {
           autoUpdatePriceOnPurchase: true,
           twoStepSaleEnabled: true,
           twoStepTicketTtlHours: true,
+          distributorFeaturesEnabled: true,
           organization: { select: { sharedCatalogEnabled: true } },
         },
       }),
@@ -1759,6 +1760,8 @@ export class OfflineService {
         twoStepSaleEnabled: business?.twoStepSaleEnabled ?? false,
         two_step_ticket_ttl_hours: business?.twoStepTicketTtlHours ?? 4,
         twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
+        distributor_features_enabled: Boolean((business as any)?.distributorFeaturesEnabled),
+        distributorFeaturesEnabled: Boolean((business as any)?.distributorFeaturesEnabled),
       };
     }
 
@@ -1784,6 +1787,8 @@ export class OfflineService {
       twoStepSaleEnabled: business?.twoStepSaleEnabled ?? false,
       two_step_ticket_ttl_hours: business?.twoStepTicketTtlHours ?? 4,
       twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
+      distributor_features_enabled: Boolean((business as any)?.distributorFeaturesEnabled),
+      distributorFeaturesEnabled: Boolean((business as any)?.distributorFeaturesEnabled),
       categories,
       ...(hasCartera
         ? {
