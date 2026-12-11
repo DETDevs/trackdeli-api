@@ -15,6 +15,7 @@ import {
   ALLOWED_ACCOUNT_TYPES,
   BusinessAccountType,
 } from '../utils/membership-billing.util';
+import { WARRANTY_REPLACEMENT_POLICIES } from '../../../common/utils/warranty.util';
 
 const trimOrNull = ({ value }: { value: any }) => {
   if (value === undefined) return undefined;
@@ -202,6 +203,16 @@ export class SuperAdminUpdateBusinessDto extends UpdateBusinessDto {
   @IsOptional()
   @IsBoolean()
   distributorFeaturesEnabled?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  warrantiesEnabled?: boolean;
+
+  @IsOptional()
+  @IsIn(WARRANTY_REPLACEMENT_POLICIES, {
+    message: 'La política de reemplazo de garantía debe ser CONTINUE_ORIGINAL o RESTART.',
+  })
+  warrantyReplacementPolicy?: 'CONTINUE_ORIGINAL' | 'RESTART';
 
   @IsOptional()
   @SanitizeText()

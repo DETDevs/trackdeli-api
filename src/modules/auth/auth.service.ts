@@ -373,6 +373,8 @@ export class AuthService {
         twoStepSaleEnabled: b.twoStepSaleEnabled ?? false,
         twoStepTicketTtlHours: b.twoStepTicketTtlHours ?? 4,
         distributorFeaturesEnabled: Boolean((b as any).distributorFeaturesEnabled),
+        warrantiesEnabled: Boolean((b as any).warrantiesEnabled),
+        warrantyReplacementPolicy: (b as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
         taxId: b.taxId ?? null,
         billing_anchor_day: billing.billing_anchor_day,
         current_period_start: billing.current_period_start,

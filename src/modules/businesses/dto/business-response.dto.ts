@@ -51,6 +51,8 @@ export class BusinessResponseDto {
   twoStepSaleEnabled?: boolean;
   twoStepTicketTtlHours?: number;
   distributorFeaturesEnabled?: boolean;
+  warrantiesEnabled?: boolean;
+  warrantyReplacementPolicy?: string;
   twoStepMinVersion?: string | null;
   taxEnabled?: boolean;
   taxIncluded?: boolean;

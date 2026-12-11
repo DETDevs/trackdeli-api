@@ -2361,6 +2361,8 @@ WHERE a."customerId" = c."id"
       await this.ensurePushNotificationsSchema();
       await this.ensureComboRecipeAndPresaleReservationsSchema();
       await this.ensureDistributorFeaturesSchema();
+      await this.ensureWarrantiesSchema();
+      await this.ensureWarrantiesClaimsSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -8329,6 +8331,309 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 357a - Advertencia sincronizando distributorFeaturesEnabled: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 358a — Módulo Garantías (parte 1):
+   * - businesses."warrantiesEnabled" y "warrantyReplacementPolicy"
+   * - pos_categories."warranty*" y pos_products."warranty*"
+   * - pos_warranty_counters y pos_warranties
+   * DDL aditivo e idempotente dentro de una transacción con pg_advisory_xact_lock(340012).
+   */
+  private async ensureWarrantiesSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340012);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "warrantiesEnabled" BOOLEAN NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS "warrantyReplacementPolicy" VARCHAR(30) NOT NULL DEFAULT 'CONTINUE_ORIGINAL';
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_categories"
+            ADD COLUMN IF NOT EXISTS "warrantyEnabled" BOOLEAN NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS "warrantyDuration" INTEGER,
+            ADD COLUMN IF NOT EXISTS "warrantyUnit" VARCHAR(10),
+            ADD COLUMN IF NOT EXISTS "warrantyTerms" TEXT,
+            ADD COLUMN IF NOT EXISTS "warrantyRequiresSerial" BOOLEAN NOT NULL DEFAULT false;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_products"
+            ADD COLUMN IF NOT EXISTS "warrantyEnabled" BOOLEAN,
+            ADD COLUMN IF NOT EXISTS "warrantyDuration" INTEGER,
+            ADD COLUMN IF NOT EXISTS "warrantyUnit" VARCHAR(10),
+            ADD COLUMN IF NOT EXISTS "warrantyTerms" TEXT,
+            ADD COLUMN IF NOT EXISTS "warrantyRequiresSerial" BOOLEAN;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_warranty_counters" (
+              "businessId" TEXT NOT NULL,
+              "lastNumber" INTEGER NOT NULL DEFAULT 0,
+              CONSTRAINT "pos_warranty_counters_pkey" PRIMARY KEY ("businessId"),
+              CONSTRAINT "pos_warranty_counters_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_warranties" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "number" INTEGER NOT NULL,
+              "warrantyNumber" VARCHAR(20) NOT NULL,
+              "saleId" TEXT NOT NULL,
+              "saleItemId" TEXT NOT NULL,
+              "productId" TEXT,
+              "productNameSnapshot" VARCHAR(200) NOT NULL,
+              "productCodeSnapshot" VARCHAR(100),
+              "unitPriceSnapshot" DOUBLE PRECISION NOT NULL,
+              "warrantyDuration" INTEGER NOT NULL,
+              "warrantyUnit" VARCHAR(10) NOT NULL,
+              "warrantyTermsSnapshot" TEXT,
+              "serialNumber" VARCHAR(100),
+              "customerId" TEXT,
+              "customerName" VARCHAR(120),
+              "customerIdNumber" VARCHAR(40),
+              "customerPhone" VARCHAR(30),
+              "sellerId" TEXT,
+              "sellerName" VARCHAR(120),
+              "startsAt" TIMESTAMP(3) NOT NULL,
+              "endsAt" TIMESTAMP(3) NOT NULL,
+              "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+              "voidedAt" TIMESTAMP(3),
+              "voidReason" VARCHAR(500),
+              "parentWarrantyId" TEXT,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_warranties_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_warranties_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranties_saleId_fkey"
+                FOREIGN KEY ("saleId") REFERENCES "pos_sales"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranties_saleItemId_fkey"
+                FOREIGN KEY ("saleItemId") REFERENCES "pos_sale_items"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranties_productId_fkey"
+                FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranties_customerId_fkey"
+                FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranties_sellerId_fkey"
+                FOREIGN KEY ("sellerId") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranties_parentWarrantyId_fkey"
+                FOREIGN KEY ("parentWarrantyId") REFERENCES "pos_warranties"("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "pos_warranties_businessId_warrantyNumber_key"
+            ON "pos_warranties"("businessId", "warrantyNumber");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranties_businessId_status_endsAt_idx"
+            ON "pos_warranties"("businessId", "status", "endsAt");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranties_businessId_saleId_idx"
+            ON "pos_warranties"("businessId", "saleId");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranties_businessId_saleItemId_idx"
+            ON "pos_warranties"("businessId", "saleItemId");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranties_businessId_serialNumber_idx"
+            ON "pos_warranties"("businessId", "serialNumber");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranties_businessId_createdAt_idx"
+            ON "pos_warranties"("businessId", "createdAt");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 358a - Esquema de Garantías (businesses, categorías, productos, contadores y pos_warranties) sincronizado',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 358a - Advertencia sincronizando esquema de Garantías: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 358b — Módulo Garantías (parte 2: reclamos, reemplazo, unidades dañadas y devolución al proveedor):
+   * - Enum StockMovementType: GARANTIA y REPOSICION_GARANTIA
+   * - pos_warranty_claim_counters, pos_warranty_claims y pos_warranty_damaged_units
+   * DDL aditivo e idempotente con advisory lock 340013.
+   */
+  private async ensureWarrantiesClaimsSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340013);`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'GARANTIA';
+        `);
+        await this.$executeRawUnsafe(`
+          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'REPOSICION_GARANTIA';
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340013);`);
+      }
+
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340013);`);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_warranty_claim_counters" (
+              "businessId" TEXT NOT NULL,
+              "lastNumber" INTEGER NOT NULL DEFAULT 0,
+              CONSTRAINT "pos_warranty_claim_counters_pkey" PRIMARY KEY ("businessId"),
+              CONSTRAINT "pos_warranty_claim_counters_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_warranty_claims" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "number" INTEGER NOT NULL,
+              "claimNumber" VARCHAR(20) NOT NULL,
+              "warrantyId" TEXT NOT NULL,
+              "reportedIssue" TEXT NOT NULL,
+              "diagnosis" TEXT,
+              "isOutOfWarranty" BOOLEAN NOT NULL DEFAULT false,
+              "decision" VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+              "rejectionReason" TEXT,
+              "registeredById" TEXT,
+              "registeredByName" VARCHAR(120),
+              "decidedById" TEXT,
+              "decidedByName" VARCHAR(120),
+              "decidedAt" TIMESTAMP(3),
+              "replacementProductId" TEXT,
+              "replacementProductName" VARCHAR(200),
+              "replacementSerialNumber" VARCHAR(100),
+              "replacementWarrantyId" TEXT,
+              "brandSnapshot" VARCHAR(120),
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_warranty_claims_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_warranty_claims_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_claims_warrantyId_fkey"
+                FOREIGN KEY ("warrantyId") REFERENCES "pos_warranties"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_claims_registeredById_fkey"
+                FOREIGN KEY ("registeredById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_claims_decidedById_fkey"
+                FOREIGN KEY ("decidedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_claims_replacementProductId_fkey"
+                FOREIGN KEY ("replacementProductId") REFERENCES "pos_products"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_claims_replacementWarrantyId_fkey"
+                FOREIGN KEY ("replacementWarrantyId") REFERENCES "pos_warranties"("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "pos_warranty_claims_businessId_claimNumber_key"
+            ON "pos_warranty_claims"("businessId", "claimNumber");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_claims_businessId_warrantyId_idx"
+            ON "pos_warranty_claims"("businessId", "warrantyId");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_claims_businessId_decision_idx"
+            ON "pos_warranty_claims"("businessId", "decision");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_claims_businessId_createdAt_idx"
+            ON "pos_warranty_claims"("businessId", "createdAt");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_warranty_damaged_units" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "claimId" TEXT NOT NULL,
+              "warrantyId" TEXT NOT NULL,
+              "productId" TEXT,
+              "productNameSnapshot" VARCHAR(200) NOT NULL,
+              "productCodeSnapshot" VARCHAR(100),
+              "brandSnapshot" VARCHAR(120),
+              "serialNumber" VARCHAR(100),
+              "unitCost" DOUBLE PRECISION NOT NULL DEFAULT 0,
+              "supplierId" TEXT,
+              "supplierNameSnapshot" VARCHAR(200),
+              "status" VARCHAR(30) NOT NULL DEFAULT 'PENDING_SUPPLIER',
+              "sentToSupplierAt" TIMESTAMP(3),
+              "sentReference" VARCHAR(120),
+              "sentNotes" TEXT,
+              "resolvedAt" TIMESTAMP(3),
+              "resolvedById" TEXT,
+              "resolvedByName" VARCHAR(120),
+              "resolvedNotes" TEXT,
+              "creditAmount" DOUBLE PRECISION,
+              "creditReference" VARCHAR(120),
+              "lossAmount" DOUBLE PRECISION NOT NULL DEFAULT 0,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_warranty_damaged_units_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_warranty_damaged_units_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_damaged_units_claimId_fkey"
+                FOREIGN KEY ("claimId") REFERENCES "pos_warranty_claims"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_damaged_units_warrantyId_fkey"
+                FOREIGN KEY ("warrantyId") REFERENCES "pos_warranties"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_damaged_units_productId_fkey"
+                FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_damaged_units_supplierId_fkey"
+                FOREIGN KEY ("supplierId") REFERENCES "pos_suppliers"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+              CONSTRAINT "pos_warranty_damaged_units_resolvedById_fkey"
+                FOREIGN KEY ("resolvedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "pos_warranty_damaged_units_claimId_key"
+            ON "pos_warranty_damaged_units"("claimId");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_damaged_units_businessId_status_idx"
+            ON "pos_warranty_damaged_units"("businessId", "status");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_damaged_units_businessId_supplierId_idx"
+            ON "pos_warranty_damaged_units"("businessId", "supplierId");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_damaged_units_businessId_createdAt_idx"
+            ON "pos_warranty_damaged_units"("businessId", "createdAt");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_damaged_units_businessId_resolvedAt_idx"
+            ON "pos_warranty_damaged_units"("businessId", "resolvedAt");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 358b - Esquema de Reclamos y Unidades Dañadas de Garantías (enum + tablas) sincronizado',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 358b - Advertencia sincronizando esquema de Reclamos de Garantías: ${err?.message || err}`,
       );
       throw err;
     }

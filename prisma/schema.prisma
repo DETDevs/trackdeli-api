@@ -179,6 +179,8 @@ enum StockMovementType {
   INITIAL
   PURCHASE
   REGULARIZACION
+  GARANTIA
+  REPOSICION_GARANTIA
 }
 
 enum PurchaseStatus {
@@ -399,6 +401,14 @@ model Business {
   twoStepTicketTtlHours Int                     @default(4)
   // 357a - Interruptor "Funciones de distribuidor" (Hoja de ruta, pagaré y firmas de despacho)
   distributorFeaturesEnabled Boolean            @default(false)
+  // 358a - Módulo Garantías por negocio y política de reemplazo
+  warrantiesEnabled          Boolean            @default(false)
+  warrantyReplacementPolicy  String             @default("CONTINUE_ORIGINAL") @db.VarChar(30)
+  warrantyCounter            PosWarrantyCounter?
+  warranties                 PosWarranty[]
+  warrantyClaimCounter       PosWarrantyClaimCounter?
+  warrantyClaims             PosWarrantyClaim[]
+  warrantyDamagedUnits       PosWarrantyDamagedUnit[]
   presaleTickets        PresaleTicket[]
   presaleCounters       PresaleCounter[]
 
@@ -628,6 +638,12 @@ model User {
 
   // 343a - Traslados entre sucursales
   sentTransfers                StockTransfer[]     @relation("TransferSentBy")
+  // 358a - Garantías emitidas por vendedor
+  soldWarranties               PosWarranty[]            @relation("WarrantySeller")
+  // 358b - Reclamos y unidades dañadas de garantías
+  registeredWarrantyClaims     PosWarrantyClaim[]       @relation("WarrantyClaimRegisteredBy")
+  decidedWarrantyClaims        PosWarrantyClaim[]       @relation("WarrantyClaimDecidedBy")
+  resolvedWarrantyDamagedUnits PosWarrantyDamagedUnit[] @relation("WarrantyDamagedResolvedBy")
   receivedTransfers            StockTransfer[]     @relation("TransferReceivedBy")
   cancelledTransfers           StockTransfer[]     @relation("TransferCancelledBy")
 
@@ -959,6 +975,7 @@ model Customer {
   quotes           PosQuote[]
   routeVisits      PosRouteVisit[]
   preorders        PosPreorder[]
+  warranties       PosWarranty[]
 
   @@unique([businessId, phone])
   @@index([businessId, phone])
@@ -1099,6 +1116,12 @@ model Category {
   sortOrder        Int       @default(0)
   isActive         Boolean   @default(true)
   sharedCategoryId String?   @map("shared_category_id")
+  // 358a - Garantía por defecto de la categoría
+  warrantyEnabled        Boolean   @default(false)
+  warrantyDuration       Int?
+  warrantyUnit           String?   @db.VarChar(10)
+  warrantyTerms          String?   @db.Text
+  warrantyRequiresSerial Boolean   @default(false)
   products         Product[]
   createdAt   DateTime  @default(now())
 
@@ -1119,7 +1142,8 @@ model Supplier {
   isActive   Boolean    @default(true)
   products   Product[]
   purchases  Purchase[]
-  payableAccounts PayableAccount[]
+  payableAccounts      PayableAccount[]
+  warrantyDamagedUnits PosWarrantyDamagedUnit[]
   createdAt  DateTime   @default(now())
   updatedAt  DateTime   @default(now()) @updatedAt
 
@@ -1170,6 +1194,13 @@ model Product {
   sharedProductId String?   @map("shared_product_id")
   priceOverridden Boolean   @default(false) @map("price_overridden")
 
+  // 358a - Garantía del producto (null = hereda de su categoría)
+  warrantyEnabled        Boolean?
+  warrantyDuration       Int?
+  warrantyUnit           String?   @db.VarChar(10)
+  warrantyTerms          String?   @db.Text
+  warrantyRequiresSerial Boolean?
+
   parentProductId String?
   parentProduct   Product?  @relation("ProductVariants", fields: [parentProductId], references: [id], onDelete: Cascade)
   variants        Product[] @relation("ProductVariants")
@@ -1194,6 +1225,9 @@ model Product {
   preorderItems          PosPreorderItem[]
   outgoingTransferItems  StockTransferItem[]   @relation("TransferItemFromProduct")
   incomingTransferItems  StockTransferItem[]   @relation("TransferItemToProduct")
+  warranties                  PosWarranty[]
+  replacementWarrantyClaims   PosWarrantyClaim[]       @relation("WarrantyClaimReplacementProduct")
+  warrantyDamagedUnits        PosWarrantyDamagedUnit[]
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -1334,6 +1368,9 @@ model Sale {
   offlineSeriesPrefix          String?                 @db.VarChar(16)
   offlineInvoiceSeq            Int?
 
+  // 358a - Garantías generadas por esta venta
+  warranties                   PosWarranty[]
+
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
@@ -1394,6 +1431,7 @@ model SaleItem {
 
   returnItems      SaleReturnItem[]
   batchAllocations SaleItemBatch[]
+  warranties       PosWarranty[]
 
   @@index([saleId])
   @@index([presentationId])
@@ -3843,4 +3881,175 @@ model StockTransferItem {
   @@unique([transferId, fromProductId])
   @@index([transferId])
   @@map("pos_stock_transfer_items")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 358a — MÓDULO GARANTÍAS (CORRELATIVO POR NEGOCIO Y GARANTÍAS POR UNIDAD VENDIDA)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model PosWarrantyCounter {
+  businessId String   @id
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  lastNumber Int      @default(0)
+
+  @@map("pos_warranty_counters")
+}
+
+model PosWarranty {
+  id                    String        @id @default(uuid())
+  businessId            String
+  business              Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  number                Int
+  warrantyNumber        String        @db.VarChar(20)
+  saleId                String
+  sale                  Sale          @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  saleItemId            String
+  saleItem              SaleItem      @relation(fields: [saleItemId], references: [id], onDelete: Restrict)
+  productId             String?
+  product               Product?      @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  productNameSnapshot   String        @db.VarChar(200)
+  productCodeSnapshot   String?       @db.VarChar(100)
+  unitPriceSnapshot     Float
+  warrantyDuration      Int
+  warrantyUnit          String        @db.VarChar(10)
+  warrantyTermsSnapshot String?       @db.Text
+  serialNumber          String?       @db.VarChar(100)
+
+  customerId            String?
+  customer              Customer?     @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName          String?       @db.VarChar(120)
+  customerIdNumber      String?       @db.VarChar(40)
+  customerPhone         String?       @db.VarChar(30)
+
+  sellerId              String?
+  seller                User?         @relation("WarrantySeller", fields: [sellerId], references: [id], onDelete: SetNull)
+  sellerName            String?       @db.VarChar(120)
+
+  startsAt              DateTime
+  endsAt                DateTime
+  status                String        @default("ACTIVE") @db.VarChar(20)
+  voidedAt              DateTime?
+  voidReason            String?       @db.VarChar(500)
+
+  parentWarrantyId      String?
+  parentWarranty        PosWarranty?  @relation("WarrantyReplacements", fields: [parentWarrantyId], references: [id], onDelete: SetNull)
+  replacementWarranties PosWarranty[] @relation("WarrantyReplacements")
+  claims                PosWarrantyClaim[]       @relation("WarrantyClaims")
+  replacementForClaims  PosWarrantyClaim[]       @relation("WarrantyClaimReplacementWarranty")
+  damagedUnits          PosWarrantyDamagedUnit[]
+
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  @@unique([businessId, warrantyNumber])
+  @@index([businessId, status, endsAt])
+  @@index([businessId, saleId])
+  @@index([businessId, saleItemId])
+  @@index([businessId, serialNumber])
+  @@index([businessId, createdAt])
+  @@map("pos_warranties")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 358b — MÓDULO GARANTÍAS (PARTE 2: RECLAMOS, REEMPLAZO Y UNIDADES DAÑADAS)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model PosWarrantyClaimCounter {
+  businessId String   @id
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  lastNumber Int      @default(0)
+
+  @@map("pos_warranty_claim_counters")
+}
+
+model PosWarrantyClaim {
+  id                      String       @id @default(uuid())
+  businessId              String
+  business                Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  number                  Int
+  claimNumber             String       @db.VarChar(20)
+  warrantyId              String
+  warranty                PosWarranty  @relation("WarrantyClaims", fields: [warrantyId], references: [id], onDelete: Cascade)
+
+  reportedIssue           String       @db.Text
+  diagnosis               String?      @db.Text
+  isOutOfWarranty         Boolean      @default(false)
+  decision                String       @default("PENDING") @db.VarChar(20)
+  rejectionReason         String?      @db.Text
+
+  registeredById          String?
+  registeredBy            User?        @relation("WarrantyClaimRegisteredBy", fields: [registeredById], references: [id], onDelete: SetNull)
+  registeredByName        String?      @db.VarChar(120)
+
+  decidedById             String?
+  decidedBy               User?        @relation("WarrantyClaimDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+  decidedByName           String?      @db.VarChar(120)
+  decidedAt               DateTime?
+
+  replacementProductId    String?
+  replacementProduct      Product?     @relation("WarrantyClaimReplacementProduct", fields: [replacementProductId], references: [id], onDelete: SetNull)
+  replacementProductName  String?      @db.VarChar(200)
+  replacementSerialNumber String?      @db.VarChar(100)
+  replacementWarrantyId   String?
+  replacementWarranty     PosWarranty? @relation("WarrantyClaimReplacementWarranty", fields: [replacementWarrantyId], references: [id], onDelete: SetNull)
+
+  brandSnapshot           String?      @db.VarChar(120)
+
+  damagedUnit             PosWarrantyDamagedUnit?
+
+  createdAt               DateTime     @default(now())
+  updatedAt               DateTime     @updatedAt
+
+  @@unique([businessId, claimNumber])
+  @@index([businessId, warrantyId])
+  @@index([businessId, decision])
+  @@index([businessId, createdAt])
+  @@map("pos_warranty_claims")
+}
+
+model PosWarrantyDamagedUnit {
+  id                   String           @id @default(uuid())
+  businessId           String
+  business             Business         @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  claimId              String           @unique
+  claim                PosWarrantyClaim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  warrantyId           String
+  warranty             PosWarranty      @relation(fields: [warrantyId], references: [id], onDelete: Cascade)
+
+  productId            String?
+  product              Product?         @relation(fields: [productId], references: [id], onDelete: SetNull)
+  productNameSnapshot  String           @db.VarChar(200)
+  productCodeSnapshot  String?          @db.VarChar(100)
+  brandSnapshot        String?          @db.VarChar(120)
+  serialNumber         String?          @db.VarChar(100)
+  unitCost             Float            @default(0)
+
+  supplierId           String?
+  supplier             Supplier?        @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  supplierNameSnapshot String?          @db.VarChar(200)
+
+  status               String           @default("PENDING_SUPPLIER") @db.VarChar(30)
+  sentToSupplierAt     DateTime?
+  sentReference        String?          @db.VarChar(120)
+  sentNotes            String?          @db.Text
+
+  resolvedAt           DateTime?
+  resolvedById         String?
+  resolvedBy           User?            @relation("WarrantyDamagedResolvedBy", fields: [resolvedById], references: [id], onDelete: SetNull)
+  resolvedByName       String?          @db.VarChar(120)
+  resolvedNotes        String?          @db.Text
+
+  creditAmount         Float?
+  creditReference      String?          @db.VarChar(120)
+  lossAmount           Float            @default(0)
+
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+
+  @@index([businessId, status])
+  @@index([businessId, supplierId])
+  @@index([businessId, createdAt])
+  @@index([businessId, resolvedAt])
+  @@map("pos_warranty_damaged_units")
 }

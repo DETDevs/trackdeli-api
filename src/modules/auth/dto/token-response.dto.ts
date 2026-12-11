@@ -32,6 +32,8 @@ export class TokenResponseDto {
       twoStepSaleEnabled?: boolean;
       twoStepTicketTtlHours?: number;
       distributorFeaturesEnabled?: boolean;
+      warrantiesEnabled?: boolean;
+      warrantyReplacementPolicy?: string;
     } | null;
     salonProfile?: string | null;
     salonLabels?: any;

@@ -1,5 +1,6 @@
-import { IsString, IsOptional, IsNumber, Min, Max, IsBoolean, IsNotEmpty, IsIn, MaxLength } from 'class-validator';
+import { IsString, IsOptional, IsNumber, IsInt, Min, Max, IsBoolean, IsNotEmpty, IsIn, MaxLength, ValidateIf } from 'class-validator';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
+import { WARRANTY_UNITS } from '../../../../common/utils/warranty.util';
 
 export class UpdateProductDto {
   @IsOptional()
@@ -214,4 +215,35 @@ export class UpdateProductDto {
   @IsString()
   @MaxLength(500, { message: 'El motivo del ajuste no puede superar los 500 caracteres' })
   stockAdjustmentReason?: string;
+
+  // 358a: Garantía a nivel de producto (null = hereda de la categoría)
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsBoolean()
+  warrantyEnabled?: boolean | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsInt({ message: 'La duración de la garantía debe ser un número entero.' })
+  @Min(1, { message: 'La duración de la garantía debe ser al menos 1.' })
+  @Max(3650, { message: 'La duración de la garantía no puede superar 3650.' })
+  warrantyDuration?: number | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  @IsIn(WARRANTY_UNITS, { message: 'La unidad de garantía debe ser DAYS o MONTHS.' })
+  warrantyUnit?: 'DAYS' | 'MONTHS' | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @SanitizeText()
+  @IsString()
+  @MaxLength(2000, { message: 'Los términos de garantía no pueden superar los 2000 caracteres.' })
+  warrantyTerms?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsBoolean()
+  warrantyRequiresSerial?: boolean | null;
 }

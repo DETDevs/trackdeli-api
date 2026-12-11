@@ -25,6 +25,8 @@ export class SettingsService {
         taxRate: true, taxEnabled: true, taxIncluded: true, currency: true, invoicePrefix: true, invoiceCounter: true,
         posAddress: true, posPhone: true, posFooter: true, wholesaleEnabled: true, useListPrice: true,
         distributorFeaturesEnabled: true,
+        warrantiesEnabled: true,
+        warrantyReplacementPolicy: true,
         deliveryChannelEnabled: true, pedidosYaChannelEnabled: true,
         deliveryDefaultFee: true, deliveryTaxable: true, deliveryRequireDriver: true,
         pedidosYaCommissionPct: true, pedidosYaTaxPct: true,
@@ -89,6 +91,10 @@ export class SettingsService {
       useListPrice: Boolean(business.useListPrice),
       distributor_features_enabled: Boolean((business as any).distributorFeaturesEnabled),
       distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
+      warranties_enabled: Boolean((business as any).warrantiesEnabled),
+      warrantiesEnabled: Boolean((business as any).warrantiesEnabled),
+      warranty_replacement_policy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       saleUnits,
       channels: {
         delivery: {
@@ -124,7 +130,7 @@ export class SettingsService {
     this.logger.log(`[updateSettings] businessId=${businessId}, role=${role}`);
 
     const businessFields: (keyof UpdatePosSettingsDto)[] = [
-      'taxRate', 'taxEnabled', 'taxIncluded', 'invoicePrefix', 'posAddress', 'posPhone', 'posFooter', 'posVertical', 'gridColumns', 'gridRows'
+      'taxRate', 'taxEnabled', 'taxIncluded', 'invoicePrefix', 'posAddress', 'posPhone', 'posFooter', 'posVertical', 'gridColumns', 'gridRows', 'warrantyReplacementPolicy'
     ];
 
     const hasBusinessFields = businessFields.some(field => dto[field] !== undefined);

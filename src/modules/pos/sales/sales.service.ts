@@ -36,6 +36,7 @@ import { PushService } from '../push/push.service';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { PushCategory } from '../push/push.constants';
 import { buildRecipeBreakdown, RecipeBreakdownEntry } from '../../../common/utils/recipe.util';
+import { formatWarrantySummary, WarrantiesService, WarrantySaleItemInput } from '../warranties/warranties.service';
 
 @Injectable()
 export class SalesService {
@@ -50,6 +51,7 @@ export class SalesService {
     private readonly approvalsService: ApprovalsService,
     private readonly batchesService: BatchesService,
     private readonly pushService: PushService,
+    private readonly warrantiesService: WarrantiesService,
   ) { }
 
   private formatSale(sale: any, userRole?: string) {
@@ -153,6 +155,19 @@ export class SalesService {
         : null,
       items: formattedItems,
       returns: formattedReturns,
+      ...(Array.isArray(sale.warranties)
+        ? {
+            warranties: sale.warranties.map((w: any) =>
+              formatWarrantySummary({
+                ...w,
+                sale: w.sale || {
+                  invoiceNumber: sale.invoiceNumber ?? null,
+                  invoiceDate: sale.invoiceDate ?? null,
+                },
+              }),
+            ),
+          }
+        : {}),
       payments: (sale.payments || []).map((p: any) => ({
         ...p,
         bankId: p.bankId || null,
@@ -332,17 +347,18 @@ export class SalesService {
       if (item.productId) {
         product = await db.product.findFirst({
           where: { id: item.productId, businessId },
-          ...(includeRecipeComponents
-            ? {
-                include: {
+          include: {
+            category: true,
+            ...(includeRecipeComponents
+              ? {
                   recipeComponents: {
                     include: {
                       componentProduct: true,
                     },
                   },
-                },
-              }
-            : {}),
+                }
+              : {}),
+          },
         });
         if (!product) throw new NotFoundException(`Producto ${item.productId} no encontrado`);
         assertNotVariantParent(product);
@@ -1122,6 +1138,7 @@ export class SalesService {
           pedidosYaRounding: true,
           pedidosYaCapAtListPrice: true,
           pedidosYaRequireOrderNumber: true,
+          warrantiesEnabled: true,
         },
       });
       if (!business) throw new NotFoundException("Negocio no encontrado");
@@ -2733,6 +2750,7 @@ export class SalesService {
       }
 
       const consumedSaleItemIds = new Set<string>();
+      const warrantyInputs: WarrantySaleItemInput[] = [];
       for (let itemIdx = 0; itemIdx < dto.items.length; itemIdx++) {
         const item = dto.items[itemIdx];
         const lineMeta = lineCostData[itemIdx];
@@ -2740,6 +2758,7 @@ export class SalesService {
           const product = await tx.product.findUnique({
             where: { id: item.productId },
             include: {
+              category: true,
               recipeComponents: {
                 include: {
                   componentProduct: true,
@@ -2759,6 +2778,22 @@ export class SalesService {
           }
 
           const baseQty = lineMeta?.baseQty ?? round3(item.quantity);
+          if (business.warrantiesEnabled && lineSaleItem && product) {
+            const unitPriceSnapshot =
+              baseQty > 0
+                ? Math.round((Number(lineSaleItem.subtotal) / baseQty) * 100) / 100
+                : Number(lineSaleItem.unitPrice);
+            warrantyInputs.push({
+              saleItemId: lineSaleItem.id,
+              productId: product.id,
+              product,
+              productNameSnapshot: lineSaleItem.productName || product.name,
+              productCodeSnapshot: product.sku || product.barcode || null,
+              unitPriceSnapshot,
+              baseQty,
+              serialNumbers: item.serialNumbers,
+            });
+          }
           const baseUnitLabel = (product as any)?.baseUnitName?.trim() || 'Unidad';
           const presSuffix = lineMeta?.presentationName
             ? ` (${lineMeta.requestedQty} ${lineMeta.presentationName} x${lineMeta.conversionFactor} = ${baseQty} ${baseUnitLabel})`
@@ -2944,6 +2979,32 @@ export class SalesService {
         }
       }
 
+      // 358a: Crear garantías dentro de la misma transacción si el módulo está activo
+      let createdWarranties: any[] = [];
+      if (business.warrantiesEnabled) {
+        const effectiveCustomerIdNumber =
+          dto.customerIdNumber?.trim() ||
+          effectiveCustomerRuc?.trim() ||
+          (sale.customer as any)?.ruc ||
+          null;
+        const warrantyRes = await this.warrantiesService.createWarrantiesForSale(tx, {
+          businessId,
+          warrantiesEnabled: true,
+          saleId: sale.id,
+          startsAt: sale.invoiceDate || sale.occurredAt || new Date(),
+          customerId: sale.customerId,
+          customerName: sale.customerName,
+          customerIdNumber: effectiveCustomerIdNumber,
+          customerPhone: sale.customerPhone,
+          sellerId: sellerId || cashierId,
+          sellerName: sellerName || sale.seller?.name || sale.cashier?.name || null,
+          items: warrantyInputs,
+          isOffline: Boolean(dto.isOfflineSync),
+        });
+        createdWarranties = warrantyRes.created;
+      }
+      (sale as any).warranties = createdWarranties;
+
       if (lockedQuote) {
         await tx.posQuote.update({
           where: { id: lockedQuote.id },
@@ -3128,6 +3189,9 @@ export class SalesService {
             items: true,
           },
           orderBy: { createdAt: 'desc' },
+        },
+        warranties: {
+          orderBy: { number: 'asc' },
         },
       },
     });
@@ -3941,6 +4005,14 @@ export class SalesService {
         },
       });
 
+      // 5.5 358a: Anular garantías activas asociadas al comprobante anulado
+      await this.warrantiesService.voidWarrantiesForSale(
+        tx,
+        businessId,
+        sale.id,
+        `Anulación de comprobante ${sale.invoiceNumber}: ${dto.reason.trim()}`,
+      );
+
       // 6. Audit Log
       await this.auditService.record(
         {
@@ -4278,6 +4350,8 @@ export class SalesService {
           saleItem,
           qty: itemInput.qty,
           restock: itemInput.restock !== false,
+          warrantyIds: itemInput.warrantyIds,
+          serialNumbers: itemInput.serialNumbers,
           discountProrated: Number(proratedDiscountDec),
           taxRate: sale.taxModel === 'PER_LINE' ? (saleItem.taxable ? saleItem.taxRate : 0) : sale.taxRate,
           taxIncluded: sale.taxModel === 'PER_LINE' ? false : sale.taxIncluded,
@@ -4539,6 +4613,19 @@ export class SalesService {
           where: { id: saleItem.id },
           data: { returnedQty: { increment: line.qty } },
         });
+
+        // 358a: Anular las garantías correspondientes a las unidades devueltas
+        await this.warrantiesService.voidWarrantiesForReturnItem(
+          tx,
+          businessId,
+          saleItem.id,
+          baseRestockQty,
+          `Devolución en comprobante ${sale.invoiceNumber}: ${dto.reason}`,
+          {
+            warrantyIds: (line as any).warrantyIds,
+            serialNumbers: (line as any).serialNumbers,
+          },
+        );
 
         if (saleItem.productId && saleItem.product?.isRecipe && saleItem.product.recipeComponents && saleItem.product.recipeComponents.length > 0) {
           for (const comp of saleItem.product.recipeComponents) {

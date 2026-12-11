@@ -59,6 +59,8 @@ export class BusinessesService {
       twoStepSaleEnabled: (business as any).twoStepSaleEnabled ?? false,
       twoStepTicketTtlHours: (business as any).twoStepTicketTtlHours ?? 4,
       distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
+      warrantiesEnabled: Boolean((business as any).warrantiesEnabled),
+      warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       twoStepMinVersion: twoStepMinVersion ?? null,
       taxEnabled: Boolean((business as any).taxEnabled),
       taxIncluded: Boolean((business as any).taxIncluded),

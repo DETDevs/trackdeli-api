@@ -37,6 +37,7 @@ import {
 import { round3, validateProductQuantity } from "../products/product-unit.util";
 import { assertNotVariantParent } from "../products/variant.utils";
 import { buildRecipeBreakdown } from "../../../common/utils/recipe.util";
+import { WarrantiesService, WarrantySaleItemInput } from "../warranties/warranties.service";
 import {
   formatOfflineInvoiceNumber,
   normalizeOfflineCapabilities,
@@ -120,6 +121,7 @@ export class OfflineBatchService {
     private readonly exchangeRateService: ExchangeRateService,
     private readonly businessProductsService: BusinessProductsService,
     private readonly sharedCatalogService: SharedCatalogService,
+    private readonly warrantiesService: WarrantiesService,
   ) {}
 
   async syncBatch(
@@ -188,6 +190,7 @@ export class OfflineBatchService {
         taxIncluded: true,
         tracksBatches: true,
         wholesaleEnabled: true,
+        warrantiesEnabled: true,
       },
     });
 
@@ -459,6 +462,7 @@ export class OfflineBatchService {
       taxIncluded: boolean;
       tracksBatches: boolean;
       wholesaleEnabled: boolean;
+      warrantiesEnabled: boolean;
     };
     actor: JwtPayload;
     device: {
@@ -1088,6 +1092,7 @@ export class OfflineBatchService {
         taxRate: number;
         taxIncluded: boolean;
         tracksBatches: boolean;
+        warrantiesEnabled: boolean;
       };
       device: {
         id: string;
@@ -1209,6 +1214,7 @@ export class OfflineBatchService {
     const products = await tx.product.findMany({
       where: { id: { in: productIds }, businessId },
       include: {
+        category: true,
         presentations: true,
         recipeComponents: {
           include: { componentProduct: true },
@@ -1227,6 +1233,7 @@ export class OfflineBatchService {
       discount: number;
       taxable: boolean;
       notes: string | null;
+      serialNumbers?: string[];
     }> = [];
 
     for (const { raw: item, productId: pid } of resolvedItems) {
@@ -1314,6 +1321,9 @@ export class OfflineBatchService {
         discount: Number.isFinite(discount) && discount > 0 ? discount : 0,
         taxable,
         notes: typeof item.notes === "string" ? item.notes.trim() || null : null,
+        serialNumbers: Array.isArray(item.serialNumbers)
+          ? item.serialNumbers.map((s: any) => (s != null ? String(s) : ""))
+          : undefined,
       });
 
       calcInputs.push({
@@ -1696,7 +1706,7 @@ export class OfflineBatchService {
     } else if (resolvedCustomerId) {
       resolvedCustomer = await tx.customer.findFirst({
         where: { id: resolvedCustomerId, businessId },
-        select: { id: true, name: true },
+        select: { id: true, name: true, phone: true, ruc: true },
       });
     }
 
@@ -1705,6 +1715,18 @@ export class OfflineBatchService {
       (typeof payload.customerName === "string"
         ? payload.customerName.trim() || null
         : null);
+    const effectiveCustomerPhone =
+      (typeof payload.customerPhone === "string" ? payload.customerPhone.trim() || null : null) ||
+      (resolvedCustomer as any)?.phone ||
+      null;
+    const effectiveCustomerRuc =
+      (typeof payload.customerRuc === "string" ? payload.customerRuc.trim() || null : null) ||
+      (resolvedCustomer as any)?.ruc ||
+      null;
+    const effectiveCustomerIdNumber =
+      (typeof payload.customerIdNumber === "string" ? payload.customerIdNumber.trim() || null : null) ||
+      effectiveCustomerRuc ||
+      null;
 
     const creditLimitReviewMessage =
       creditLimitConflictData?.entity === "GROUP"
@@ -1727,6 +1749,8 @@ export class OfflineBatchService {
         cashRegisterId: resolvedShiftId,
         customerId: resolvedCustomer?.id ?? resolvedCustomerId ?? null,
         customerName: effectiveCustomerName,
+        customerPhone: effectiveCustomerPhone,
+        customerRuc: effectiveCustomerRuc,
         invoiceNumber: finalInvoiceNumber,
         invoiceDate: occurredAt,
         offlineSeriesPrefix: prefix,
@@ -2085,6 +2109,91 @@ export class OfflineBatchService {
       );
     }
 
+    // 358a: Crear garantías para ventas offline si el módulo está activo (nunca rechazar; marcar revisión si faltan datos o hay conflicto)
+    let warrantyReviewIssues: Array<{
+      code: 'WARRANTY_DATA_INCOMPLETE' | 'WARRANTY_SERIAL_CONFLICT';
+      message: string;
+      productId?: string | null;
+      serialNumber?: string | null;
+    }> = [];
+    if (business.warrantiesEnabled) {
+      const warrantyInputs: WarrantySaleItemInput[] = [];
+      for (let idx = 0; idx < preparedLines.length; idx++) {
+        const line = preparedLines[idx];
+        const saleItem = sale.items[idx];
+        if (!saleItem || !line.product) continue;
+        const baseQty = round3(line.quantity * line.conversionFactor);
+        const unitPriceSnapshot =
+          baseQty > 0
+            ? Math.round((Number(saleItem.subtotal) / baseQty) * 100) / 100
+            : Number(line.unitPrice);
+        warrantyInputs.push({
+          saleItemId: saleItem.id,
+          productId: line.product.id,
+          product: line.product,
+          productNameSnapshot: saleItem.productName || line.product.name,
+          productCodeSnapshot: line.product.sku || line.product.barcode || null,
+          unitPriceSnapshot,
+          baseQty,
+          serialNumbers: line.serialNumbers,
+        });
+      }
+      const warrantyRes = await this.warrantiesService.createWarrantiesForSale(tx, {
+        businessId,
+        warrantiesEnabled: true,
+        saleId: sale.id,
+        startsAt: occurredAt,
+        customerId: sale.customerId,
+        customerName: effectiveCustomerName,
+        customerIdNumber: effectiveCustomerIdNumber,
+        customerPhone: effectiveCustomerPhone,
+        sellerId: opUser.id,
+        sellerName: opUser.name,
+        items: warrantyInputs,
+        isOffline: true,
+      });
+      warrantyReviewIssues = warrantyRes.reviewIssues;
+
+      if (warrantyReviewIssues.length > 0) {
+        const warrantyReviewReason = warrantyReviewIssues.map((i) => i.message).join(' · ');
+        const primaryCode = warrantyReviewIssues.some((i) => i.code === 'WARRANTY_SERIAL_CONFLICT')
+          ? 'WARRANTY_SERIAL_CONFLICT'
+          : 'WARRANTY_DATA_INCOMPLETE';
+        const mergedReason = [effectiveReviewReason, warrantyReviewReason]
+          .filter(Boolean)
+          .join(' · ');
+
+        await tx.sale.update({
+          where: { id: sale.id },
+          data: {
+            needsReview: true,
+            reviewReason: mergedReason,
+          },
+        });
+
+        await tx.posOfflineReviewItem.create({
+          data: {
+            businessId,
+            entityType: isCreditSale ? "CREDIT_SALE" : "SALE",
+            entityId: sale.id,
+            operationType: "SALE",
+            clientRequestId: op.clientRequestId.trim(),
+            deviceId: device.deviceId,
+            deviceName: device.name,
+            userId: opUser.id,
+            userName: opUser.name,
+            code: primaryCode,
+            reason: warrantyReviewReason,
+            conflictData: {
+              saleId: sale.id,
+              invoiceNumber: finalInvoiceNumber,
+              issues: warrantyReviewIssues,
+            } as any,
+          },
+        });
+      }
+    }
+
     if (needsInvoiceReview && invoiceReviewCode && invoiceReviewReason) {
       await tx.posOfflineReviewItem.create({
         data: {
@@ -2148,6 +2257,26 @@ export class OfflineBatchService {
         code: invoiceReviewCode,
         message: invoiceReviewReason,
         conflictData: invoiceConflictData,
+        reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
+      };
+    }
+
+    if (warrantyReviewIssues.length > 0) {
+      const primaryCode = warrantyReviewIssues.some((i) => i.code === 'WARRANTY_SERIAL_CONFLICT')
+        ? 'WARRANTY_SERIAL_CONFLICT'
+        : 'WARRANTY_DATA_INCOMPLETE';
+      const warrantyReviewReason = warrantyReviewIssues.map((i) => i.message).join(' · ');
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: sale.id,
+        invoiceNumber: finalInvoiceNumber,
+        code: primaryCode,
+        message: warrantyReviewReason,
+        conflictData: {
+          saleId: sale.id,
+          invoiceNumber: finalInvoiceNumber,
+          issues: warrantyReviewIssues,
+        },
         reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
       };
     }
@@ -2541,6 +2670,14 @@ export class OfflineBatchService {
       },
     });
 
+    // 358a: Anular garantías activas asociadas al comprobante anulado offline
+    await this.warrantiesService.voidWarrantiesForSale(
+      tx,
+      businessId,
+      sale.id,
+      `Anulación offline de comprobante ${sale.invoiceNumber}: ${reason}`,
+    );
+
     await this.auditService.record({
       businessId,
       userId: opUser.id,
@@ -2737,6 +2874,8 @@ export class OfflineBatchService {
       saleItem: any;
       qty: number;
       restock: boolean;
+      warrantyIds?: string[];
+      serialNumbers?: string[];
       discountProrated: number;
       taxRate: number;
       taxIncluded: boolean;
@@ -2869,6 +3008,8 @@ export class OfflineBatchService {
         saleItem,
         qty: effectiveQty,
         restock: itemInput.restock !== false,
+        warrantyIds: Array.isArray(itemInput.warrantyIds) ? itemInput.warrantyIds : undefined,
+        serialNumbers: Array.isArray(itemInput.serialNumbers) ? itemInput.serialNumbers : undefined,
         discountProrated: Number(proratedDiscountDec),
         taxRate:
           sale.taxModel === "PER_LINE"
@@ -3020,6 +3161,19 @@ export class OfflineBatchService {
         where: { id: saleItem.id },
         data: { returnedQty: { increment: line.qty } },
       });
+
+      // 358a: Anular las garantías correspondientes a las unidades devueltas offline
+      await this.warrantiesService.voidWarrantiesForReturnItem(
+        tx,
+        businessId,
+        saleItem.id,
+        baseRestockQty,
+        `Devolución offline en comprobante ${sale.invoiceNumber}: ${reason}`,
+        {
+          warrantyIds: (line as any).warrantyIds,
+          serialNumbers: (line as any).serialNumbers,
+        },
+      );
 
       if (
         saleItem.productId &&

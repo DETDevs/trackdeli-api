@@ -31,6 +31,12 @@ import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
 import { computeMaxMakeable } from '../../../common/utils/recipe.util';
+import {
+  normalizeWarrantyTerms,
+  normalizeWarrantyUnit,
+  resolveEffectiveWarranty,
+  validateWarrantyConfig,
+} from '../../../common/utils/warranty.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
   validateProductCreationForIndustry,
@@ -134,6 +140,12 @@ export class ProductsService {
       sharedProductId: product.sharedProductId ?? null,
       priceOverridden: Boolean(product.priceOverridden),
       isShared: Boolean(product.sharedProductId),
+      warrantyEnabled: product.warrantyEnabled ?? null,
+      warrantyDuration: product.warrantyDuration ?? null,
+      warrantyUnit: product.warrantyUnit ?? null,
+      warrantyTerms: product.warrantyTerms ?? null,
+      warrantyRequiresSerial: product.warrantyRequiresSerial ?? null,
+      effectiveWarranty: resolveEffectiveWarranty(product, product.category),
       ...(isRecipe && components ? { components } : {}),
     };
 
@@ -1201,6 +1213,54 @@ export class ProductsService {
     if (dto.minStock !== undefined) productData.minStock = dto.minStock;
     if (dto.supplierId !== undefined) productData.supplierId = dto.supplierId;
 
+    // 358a: Normalizar y validar garantía a nivel de producto (null = hereda de la categoría)
+    if (dto.warrantyEnabled !== undefined) {
+      productData.warrantyEnabled = dto.warrantyEnabled === null ? null : Boolean(dto.warrantyEnabled);
+    }
+    if (dto.warrantyDuration !== undefined) {
+      productData.warrantyDuration = dto.warrantyDuration === null ? null : Number(dto.warrantyDuration);
+    }
+    if (dto.warrantyUnit !== undefined) {
+      productData.warrantyUnit = normalizeWarrantyUnit(dto.warrantyUnit);
+    }
+    if (dto.warrantyTerms !== undefined) {
+      productData.warrantyTerms = normalizeWarrantyTerms(dto.warrantyTerms);
+    }
+    if (dto.warrantyRequiresSerial !== undefined) {
+      productData.warrantyRequiresSerial =
+        dto.warrantyRequiresSerial === null ? null : Boolean(dto.warrantyRequiresSerial);
+    }
+    if (
+      dto.warrantyEnabled !== undefined ||
+      dto.warrantyDuration !== undefined ||
+      dto.warrantyUnit !== undefined ||
+      dto.warrantyTerms !== undefined ||
+      dto.warrantyRequiresSerial !== undefined
+    ) {
+      const candidateResolved = resolveEffectiveWarranty(
+        {
+          warrantyEnabled: productData.warrantyEnabled ?? null,
+          warrantyDuration: productData.warrantyDuration ?? null,
+          warrantyUnit: productData.warrantyUnit ?? null,
+          warrantyTerms: productData.warrantyTerms ?? null,
+          warrantyRequiresSerial: productData.warrantyRequiresSerial ?? null,
+        },
+        category,
+      );
+      const rawWarrantyEnabled =
+        productData.warrantyEnabled !== undefined && productData.warrantyEnabled !== null
+          ? Boolean(productData.warrantyEnabled)
+          : Boolean((category as any)?.warrantyEnabled);
+      validateWarrantyConfig(
+        {
+          enabled: rawWarrantyEnabled,
+          duration: candidateResolved.duration,
+          unit: candidateResolved.unit,
+        },
+        'La garantía del producto',
+      );
+    }
+
     const product = await this.prisma.product.create({
       data: {
         ...productData,
@@ -1325,7 +1385,10 @@ export class ProductsService {
     userId?: string,
     userRole?: string,
   ) {
-    const product = await this.prisma.product.findFirst({ where: { id, businessId } });
+    const product = await this.prisma.product.findFirst({
+      where: { id, businessId },
+      include: { category: true },
+    });
     if (!product) throw new NotFoundException("Producto no encontrado");
 
     const business = await this.prisma.business.findUnique({
@@ -1396,6 +1459,7 @@ export class ProductsService {
       dto.barcode = trimmedBarcode;
     }
 
+    let targetCategory: any = product.category;
     if (dto.categoryId !== undefined) {
       if (!dto.categoryId) {
         throw new BadRequestException("La categoría no puede estar vacía");
@@ -1406,6 +1470,7 @@ export class ProductsService {
       if (!category) {
         throw new BadRequestException("La categoría especificada no existe o no pertenece a este negocio");
       }
+      targetCategory = category;
     }
 
     let trackStock = dto.trackStock ?? dto.trackInventory;
@@ -1513,6 +1578,75 @@ export class ProductsService {
     }
     if (dto.minStock !== undefined) (updateData as any).minStock = dto.minStock;
     if (dto.supplierId !== undefined) (updateData as any).supplierId = dto.supplierId;
+
+    // 358a: Normalizar y validar garantía a nivel de producto (null = hereda de la categoría)
+    if (dto.warrantyEnabled !== undefined) {
+      (updateData as any).warrantyEnabled =
+        dto.warrantyEnabled === null ? null : Boolean(dto.warrantyEnabled);
+    }
+    if (dto.warrantyDuration !== undefined) {
+      (updateData as any).warrantyDuration =
+        dto.warrantyDuration === null ? null : Number(dto.warrantyDuration);
+    }
+    if (dto.warrantyUnit !== undefined) {
+      (updateData as any).warrantyUnit = normalizeWarrantyUnit(dto.warrantyUnit);
+    }
+    if (dto.warrantyTerms !== undefined) {
+      (updateData as any).warrantyTerms = normalizeWarrantyTerms(dto.warrantyTerms);
+    }
+    if (dto.warrantyRequiresSerial !== undefined) {
+      (updateData as any).warrantyRequiresSerial =
+        dto.warrantyRequiresSerial === null ? null : Boolean(dto.warrantyRequiresSerial);
+    }
+    if (
+      dto.warrantyEnabled !== undefined ||
+      dto.warrantyDuration !== undefined ||
+      dto.warrantyUnit !== undefined ||
+      dto.warrantyTerms !== undefined ||
+      dto.warrantyRequiresSerial !== undefined
+    ) {
+      const candidateResolved = resolveEffectiveWarranty(
+        {
+          warrantyEnabled:
+            dto.warrantyEnabled !== undefined
+              ? (updateData as any).warrantyEnabled
+              : (product as any).warrantyEnabled,
+          warrantyDuration:
+            dto.warrantyDuration !== undefined
+              ? (updateData as any).warrantyDuration
+              : (product as any).warrantyDuration,
+          warrantyUnit:
+            dto.warrantyUnit !== undefined
+              ? (updateData as any).warrantyUnit
+              : (product as any).warrantyUnit,
+          warrantyTerms:
+            dto.warrantyTerms !== undefined
+              ? (updateData as any).warrantyTerms
+              : (product as any).warrantyTerms,
+          warrantyRequiresSerial:
+            dto.warrantyRequiresSerial !== undefined
+              ? (updateData as any).warrantyRequiresSerial
+              : (product as any).warrantyRequiresSerial,
+        },
+        targetCategory,
+      );
+      const nextProdWarrantyEnabled =
+        dto.warrantyEnabled !== undefined
+          ? (updateData as any).warrantyEnabled
+          : (product as any).warrantyEnabled;
+      const rawWarrantyEnabled =
+        nextProdWarrantyEnabled !== undefined && nextProdWarrantyEnabled !== null
+          ? Boolean(nextProdWarrantyEnabled)
+          : Boolean((targetCategory as any)?.warrantyEnabled);
+      validateWarrantyConfig(
+        {
+          enabled: rawWarrantyEnabled,
+          duration: candidateResolved.duration,
+          unit: candidateResolved.unit,
+        },
+        'La garantía del producto',
+      );
+    }
 
     if (trackStock !== undefined) {
       (updateData as any).trackStock = trackStock;
@@ -1764,6 +1898,14 @@ export class ProductsService {
         if (dto.taxIncluded !== undefined) childSharedUpdate.taxIncluded = saved.taxIncluded;
         if (dto.unit !== undefined) childSharedUpdate.unit = saved.unit;
         if (rawAllowDiscount !== undefined) childSharedUpdate.allowDiscount = saved.allowDiscount;
+        // 358a: Propagar configuración de garantía del padre a todas sus variantes
+        if (dto.warrantyEnabled !== undefined) childSharedUpdate.warrantyEnabled = saved.warrantyEnabled;
+        if (dto.warrantyDuration !== undefined) childSharedUpdate.warrantyDuration = saved.warrantyDuration;
+        if (dto.warrantyUnit !== undefined) childSharedUpdate.warrantyUnit = saved.warrantyUnit;
+        if (dto.warrantyTerms !== undefined) childSharedUpdate.warrantyTerms = saved.warrantyTerms;
+        if (dto.warrantyRequiresSerial !== undefined) {
+          childSharedUpdate.warrantyRequiresSerial = saved.warrantyRequiresSerial;
+        }
         if (dto.isActive === false) {
           childSharedUpdate.isActive = false;
         } else if (!product.isActive && dto.isActive === true) {
@@ -1902,7 +2044,10 @@ export class ProductsService {
   }
 
   async remove(id: string, businessId: string) {
-    const product = await this.prisma.product.findFirst({ where: { id, businessId } });
+    const product = await this.prisma.product.findFirst({
+      where: { id, businessId },
+      include: { category: true },
+    });
     if (!product) throw new NotFoundException("Producto no encontrado");
 
     const removed = await this.prisma.$transaction(async (tx) => {

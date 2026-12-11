@@ -1,0 +1,186 @@
+import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { UserRole } from '@prisma/client';
+import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
+import { PosGuard } from '../../../common/guards/pos.guard';
+import { RolesGuard } from '../../../common/guards/roles.guard';
+import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
+import { Roles } from '../../../common/decorators/roles.decorator';
+import { CurrentUser } from '../../../common/decorators/current-user.decorator';
+import { JwtPayload } from '../../../common/types/jwt-payload.interface';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import { resolveBusinessId } from '../pos.utils';
+import { WarrantiesService } from './warranties.service';
+import { WarrantyClaimsService } from './warranty-claims.service';
+import { ListWarrantiesQueryDto } from './dto/list-warranties-query.dto';
+import {
+  ApproveWarrantyClaimDto,
+  CreateWarrantyClaimDto,
+  ListWarrantyClaimsQueryDto,
+  RejectWarrantyClaimDto,
+} from './dto/warranty-claims.dto';
+import {
+  ListDamagedUnitsQueryDto,
+  ResolveDamagedUnitsDto,
+  SendDamagedUnitsDto,
+  WarrantyReportsQueryDto,
+} from './dto/warranty-damaged-units.dto';
+
+@SkipMembershipCheck()
+@UseGuards(JwtAuthGuard, PosGuard, RolesGuard)
+@Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+@Controller('pos/warranties')
+export class WarrantiesController {
+  constructor(
+    private readonly service: WarrantiesService,
+    private readonly claimsService: WarrantyClaimsService,
+  ) {}
+
+  // ── 358b: Reportes de garantías (solo ENCARGADO / dueño / SUPERADMIN) ──
+  @Get('reports')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getReports(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: WarrantyReportsQueryDto,
+  ) {
+    return this.claimsService.getReports(resolveBusinessId(user, query.businessId), query);
+  }
+
+  // ── 358b: Unidades dañadas / devolución al proveedor (solo ENCARGADO / dueño / SUPERADMIN) ──
+  @Get('damaged-units')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  findAllDamagedUnits(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListDamagedUnitsQueryDto,
+  ) {
+    return this.claimsService.findAllDamagedUnits(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('damaged-units/send')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  sendDamagedUnits(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: SendDamagedUnitsDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.claimsService.sendDamagedUnitsToSupplier(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+    );
+  }
+
+  @Post('damaged-units/resolve')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  resolveDamagedUnits(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: ResolveDamagedUnitsDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.claimsService.resolveDamagedUnits(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+    );
+  }
+
+  // ── 358b: Reclamos de garantías ──
+  @Get('claims')
+  @Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  findAllClaims(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListWarrantyClaimsQueryDto,
+  ) {
+    return this.claimsService.findAllClaims(
+      resolveBusinessId(user, query.businessId),
+      query,
+      isCostHiddenRole(user.role),
+    );
+  }
+
+  @Get('claims/:id/act')
+  @Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getClaimAct(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.claimsService.findOneClaim(
+      resolveBusinessId(user, qBid),
+      id,
+      isCostHiddenRole(user.role),
+    );
+  }
+
+  @Get('claims/:id')
+  @Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  findOneClaim(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.claimsService.findOneClaim(
+      resolveBusinessId(user, qBid),
+      id,
+      isCostHiddenRole(user.role),
+    );
+  }
+
+  @Post('claims/:id/approve')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  approveClaim(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: ApproveWarrantyClaimDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.claimsService.approveClaim(resolveBusinessId(user, qBid), id, dto, user);
+  }
+
+  @Post('claims/:id/reject')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  rejectClaim(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: RejectWarrantyClaimDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.claimsService.rejectClaim(resolveBusinessId(user, qBid), id, dto, user);
+  }
+
+  // ── 358a + 358b: Garantías individuales ──
+  @Get()
+  findAll(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListWarrantiesQueryDto,
+  ) {
+    return this.service.findAll(resolveBusinessId(user, query.businessId), query);
+  }
+
+  @Post(':id/claims')
+  @Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createClaim(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') warrantyId: string,
+    @Body() dto: CreateWarrantyClaimDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.claimsService.createClaim(
+      resolveBusinessId(user, qBid),
+      warrantyId,
+      dto,
+      user,
+    );
+  }
+
+  @Get(':id')
+  findOne(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.findOne(resolveBusinessId(user, qBid), id);
+  }
+}
