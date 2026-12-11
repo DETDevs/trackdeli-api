@@ -58,6 +58,7 @@ export class BusinessesService {
       useListPrice: (business as any).useListPrice ?? false,
       twoStepSaleEnabled: (business as any).twoStepSaleEnabled ?? false,
       twoStepTicketTtlHours: (business as any).twoStepTicketTtlHours ?? 4,
+      distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
       twoStepMinVersion: twoStepMinVersion ?? null,
       taxEnabled: Boolean((business as any).taxEnabled),
       taxIncluded: Boolean((business as any).taxIncluded),

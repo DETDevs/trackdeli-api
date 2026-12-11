@@ -397,6 +397,8 @@ model Business {
   // Venta en dos pasos (213a)
   twoStepSaleEnabled    Boolean                 @default(false)
   twoStepTicketTtlHours Int                     @default(4)
+  // 357a - Interruptor "Funciones de distribuidor" (Hoja de ruta, pagaré y firmas de despacho)
+  distributorFeaturesEnabled Boolean            @default(false)
   presaleTickets        PresaleTicket[]
   presaleCounters       PresaleCounter[]
 

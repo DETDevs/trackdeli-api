@@ -24,6 +24,7 @@ export class SettingsService {
         industry: { select: { code: true, name: true } },
         taxRate: true, taxEnabled: true, taxIncluded: true, currency: true, invoicePrefix: true, invoiceCounter: true,
         posAddress: true, posPhone: true, posFooter: true, wholesaleEnabled: true, useListPrice: true,
+        distributorFeaturesEnabled: true,
         deliveryChannelEnabled: true, pedidosYaChannelEnabled: true,
         deliveryDefaultFee: true, deliveryTaxable: true, deliveryRequireDriver: true,
         pedidosYaCommissionPct: true, pedidosYaTaxPct: true,
@@ -86,6 +87,8 @@ export class SettingsService {
       wholesaleEnabled: Boolean(business.wholesaleEnabled),
       use_list_price: Boolean(business.useListPrice),
       useListPrice: Boolean(business.useListPrice),
+      distributor_features_enabled: Boolean((business as any).distributorFeaturesEnabled),
+      distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
       saleUnits,
       channels: {
         delivery: {

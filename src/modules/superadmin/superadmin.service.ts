@@ -547,6 +547,7 @@ export class SuperAdminService {
         autoUpdatePriceOnPurchase: b.autoUpdatePriceOnPurchase,
         twoStepSaleEnabled: b.twoStepSaleEnabled,
         twoStepTicketTtlHours: b.twoStepTicketTtlHours,
+        distributorFeaturesEnabled: Boolean((b as any).distributorFeaturesEnabled),
         deliveryChannelEnabled: b.deliveryChannelEnabled,
         pedidosYaChannelEnabled: b.pedidosYaChannelEnabled,
         twoStepMinVersion: twoStepMinVersion || null,
@@ -1722,6 +1723,7 @@ export class SuperAdminService {
       autoUpdatePriceOnPurchase: business.autoUpdatePriceOnPurchase,
       twoStepSaleEnabled: business.twoStepSaleEnabled,
       twoStepTicketTtlHours: business.twoStepTicketTtlHours,
+      distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
       deliveryChannelEnabled: business.deliveryChannelEnabled,
       pedidosYaChannelEnabled: business.pedidosYaChannelEnabled,
       twoStepMinVersion: (await this.clientVersionService.getTwoStepMinVersion()) || null,
@@ -2176,6 +2178,10 @@ export class SuperAdminService {
         const resolvedSalonProfile =
           dto.salonProfile || (isTallerIndustry ? 'TALLER' : 'RESTAURANTE');
 
+        const isDistributorIndustry =
+          Boolean(targetIndustry?.code?.toLowerCase().includes('distribuidor')) ||
+          Boolean(targetIndustry?.name?.toLowerCase().includes('distribuidor'));
+
         const business = await tx.business.create({
           data: {
             name: dto.name,
@@ -2189,6 +2195,10 @@ export class SuperAdminService {
             autoUpdatePriceOnPurchase: dto.autoUpdatePriceOnPurchase !== undefined ? dto.autoUpdatePriceOnPurchase : false,
             twoStepSaleEnabled: dto.twoStepSaleEnabled !== undefined ? dto.twoStepSaleEnabled : false,
             twoStepTicketTtlHours: dto.twoStepTicketTtlHours !== undefined ? dto.twoStepTicketTtlHours : 4,
+            distributorFeaturesEnabled:
+              dto.distributorFeaturesEnabled !== undefined
+                ? dto.distributorFeaturesEnabled
+                : isDistributorIndustry,
             deliveryChannelEnabled: dto.deliveryChannelEnabled !== undefined ? dto.deliveryChannelEnabled : false,
             pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled !== undefined ? dto.pedidosYaChannelEnabled : false,
             businessType: dto.businessType || BusinessType.NEGOCIO,
@@ -3355,6 +3365,9 @@ export class SuperAdminService {
         ...(dto.autoUpdatePriceOnPurchase !== undefined && { autoUpdatePriceOnPurchase: dto.autoUpdatePriceOnPurchase }),
         ...(dto.twoStepSaleEnabled !== undefined && { twoStepSaleEnabled: dto.twoStepSaleEnabled }),
         ...(dto.twoStepTicketTtlHours !== undefined && { twoStepTicketTtlHours: dto.twoStepTicketTtlHours }),
+        ...(dto.distributorFeaturesEnabled !== undefined && {
+          distributorFeaturesEnabled: dto.distributorFeaturesEnabled,
+        }),
         ...(dto.deliveryChannelEnabled !== undefined && { deliveryChannelEnabled: dto.deliveryChannelEnabled }),
         ...(dto.pedidosYaChannelEnabled !== undefined && { pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled }),
         ...(addressToUpdate !== undefined && { posAddress: addressToUpdate }),

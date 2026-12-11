@@ -31,6 +31,7 @@ export class TokenResponseDto {
       autoUpdatePriceOnPurchase?: boolean;
       twoStepSaleEnabled?: boolean;
       twoStepTicketTtlHours?: number;
+      distributorFeaturesEnabled?: boolean;
     } | null;
     salonProfile?: string | null;
     salonLabels?: any;

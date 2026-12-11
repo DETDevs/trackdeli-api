@@ -50,6 +50,7 @@ export class BusinessResponseDto {
   useListPrice?: boolean;
   twoStepSaleEnabled?: boolean;
   twoStepTicketTtlHours?: number;
+  distributorFeaturesEnabled?: boolean;
   twoStepMinVersion?: string | null;
   taxEnabled?: boolean;
   taxIncluded?: boolean;
