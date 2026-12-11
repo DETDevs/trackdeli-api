@@ -8,6 +8,11 @@ import {
 import { UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
+import {
+  normalizeWarrantyTerms,
+  normalizeWarrantyUnit,
+  validateWarrantyConfig,
+} from '../../../common/utils/warranty.util';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 
@@ -91,6 +96,11 @@ export class CategoriesService {
         description: cat.description ?? null,
         sortOrder: cat.sortOrder ?? 0,
         isActive: cat.isActive,
+        warrantyEnabled: Boolean((cat as any).warrantyEnabled),
+        warrantyDuration: (cat as any).warrantyDuration ?? null,
+        warrantyUnit: (cat as any).warrantyUnit ?? null,
+        warrantyTerms: (cat as any).warrantyTerms ?? null,
+        warrantyRequiresSerial: Boolean((cat as any).warrantyRequiresSerial),
         activeProducts,
         inactiveProducts,
         totalProducts: activeProducts + inactiveProducts,
@@ -108,6 +118,11 @@ export class CategoriesService {
       description: null,
       sortOrder: null,
       isActive: true,
+      warrantyEnabled: false,
+      warrantyDuration: null,
+      warrantyUnit: null,
+      warrantyTerms: null,
+      warrantyRequiresSerial: false,
       activeProducts: uncatAgg.activeProducts,
       inactiveProducts: uncatAgg.inactiveProducts,
       totalProducts: uncatAgg.activeProducts + uncatAgg.inactiveProducts,
@@ -127,6 +142,18 @@ export class CategoriesService {
     if (existing) {
       throw new ConflictException('La categoría "' + dto.name + '" ya existe');
     }
+
+    const warrantyEnabled = Boolean(dto.warrantyEnabled);
+    const warrantyDuration = dto.warrantyDuration !== undefined ? dto.warrantyDuration : null;
+    const warrantyUnit = normalizeWarrantyUnit(dto.warrantyUnit);
+    const warrantyTerms = normalizeWarrantyTerms(dto.warrantyTerms);
+    const warrantyRequiresSerial = Boolean(dto.warrantyRequiresSerial);
+
+    validateWarrantyConfig(
+      { enabled: warrantyEnabled, duration: warrantyDuration, unit: warrantyUnit },
+      `La garantía de la categoría "${dto.name}"`,
+    );
+
     const created = await this.prisma.category.create({
       data: {
         name: dto.name,
@@ -134,6 +161,11 @@ export class CategoriesService {
         icon: dto.icon ?? null,
         description: dto.description ?? null,
         sortOrder: dto.sortOrder !== undefined ? dto.sortOrder : 0,
+        warrantyEnabled,
+        warrantyDuration,
+        warrantyUnit,
+        warrantyTerms,
+        warrantyRequiresSerial,
         businessId,
       },
     });
@@ -155,6 +187,43 @@ export class CategoriesService {
     }
 
     this.logger.log('[update] id=' + id + ' businessId=' + businessId);
+
+    const nextWarrantyEnabled =
+      dto.warrantyEnabled !== undefined
+        ? Boolean(dto.warrantyEnabled)
+        : Boolean((category as any).warrantyEnabled);
+    const nextWarrantyDuration =
+      dto.warrantyDuration !== undefined
+        ? dto.warrantyDuration
+        : ((category as any).warrantyDuration ?? null);
+    const nextWarrantyUnit =
+      dto.warrantyUnit !== undefined
+        ? normalizeWarrantyUnit(dto.warrantyUnit)
+        : ((category as any).warrantyUnit ?? null);
+    const nextWarrantyTerms =
+      dto.warrantyTerms !== undefined
+        ? normalizeWarrantyTerms(dto.warrantyTerms)
+        : ((category as any).warrantyTerms ?? null);
+    const nextWarrantyRequiresSerial =
+      dto.warrantyRequiresSerial !== undefined
+        ? Boolean(dto.warrantyRequiresSerial)
+        : Boolean((category as any).warrantyRequiresSerial);
+
+    if (
+      dto.warrantyEnabled !== undefined ||
+      dto.warrantyDuration !== undefined ||
+      dto.warrantyUnit !== undefined
+    ) {
+      validateWarrantyConfig(
+        {
+          enabled: nextWarrantyEnabled,
+          duration: nextWarrantyDuration,
+          unit: nextWarrantyUnit,
+        },
+        `La garantía de la categoría "${dto.name ?? category.name}"`,
+      );
+    }
+
     const updated = await this.prisma.category.update({
       where: { id },
       data: {
@@ -164,6 +233,13 @@ export class CategoriesService {
         icon: dto.icon !== undefined ? dto.icon : undefined,
         sortOrder: dto.sortOrder !== undefined ? dto.sortOrder : undefined,
         isActive: dto.isActive !== undefined ? dto.isActive : undefined,
+        ...(dto.warrantyEnabled !== undefined && { warrantyEnabled: nextWarrantyEnabled }),
+        ...(dto.warrantyDuration !== undefined && { warrantyDuration: nextWarrantyDuration }),
+        ...(dto.warrantyUnit !== undefined && { warrantyUnit: nextWarrantyUnit }),
+        ...(dto.warrantyTerms !== undefined && { warrantyTerms: nextWarrantyTerms }),
+        ...(dto.warrantyRequiresSerial !== undefined && {
+          warrantyRequiresSerial: nextWarrantyRequiresSerial,
+        }),
       },
     });
     if (dto.isActive !== false) {

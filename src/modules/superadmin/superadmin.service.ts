@@ -548,6 +548,8 @@ export class SuperAdminService {
         twoStepSaleEnabled: b.twoStepSaleEnabled,
         twoStepTicketTtlHours: b.twoStepTicketTtlHours,
         distributorFeaturesEnabled: Boolean((b as any).distributorFeaturesEnabled),
+        warrantiesEnabled: Boolean((b as any).warrantiesEnabled),
+        warrantyReplacementPolicy: (b as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
         deliveryChannelEnabled: b.deliveryChannelEnabled,
         pedidosYaChannelEnabled: b.pedidosYaChannelEnabled,
         twoStepMinVersion: twoStepMinVersion || null,
@@ -1724,6 +1726,8 @@ export class SuperAdminService {
       twoStepSaleEnabled: business.twoStepSaleEnabled,
       twoStepTicketTtlHours: business.twoStepTicketTtlHours,
       distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
+      warrantiesEnabled: Boolean((business as any).warrantiesEnabled),
+      warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       deliveryChannelEnabled: business.deliveryChannelEnabled,
       pedidosYaChannelEnabled: business.pedidosYaChannelEnabled,
       twoStepMinVersion: (await this.clientVersionService.getTwoStepMinVersion()) || null,
@@ -2199,6 +2203,10 @@ export class SuperAdminService {
               dto.distributorFeaturesEnabled !== undefined
                 ? dto.distributorFeaturesEnabled
                 : isDistributorIndustry,
+            warrantiesEnabled:
+              dto.warrantiesEnabled !== undefined ? dto.warrantiesEnabled : false,
+            warrantyReplacementPolicy:
+              dto.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
             deliveryChannelEnabled: dto.deliveryChannelEnabled !== undefined ? dto.deliveryChannelEnabled : false,
             pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled !== undefined ? dto.pedidosYaChannelEnabled : false,
             businessType: dto.businessType || BusinessType.NEGOCIO,
@@ -3367,6 +3375,12 @@ export class SuperAdminService {
         ...(dto.twoStepTicketTtlHours !== undefined && { twoStepTicketTtlHours: dto.twoStepTicketTtlHours }),
         ...(dto.distributorFeaturesEnabled !== undefined && {
           distributorFeaturesEnabled: dto.distributorFeaturesEnabled,
+        }),
+        ...(dto.warrantiesEnabled !== undefined && {
+          warrantiesEnabled: dto.warrantiesEnabled,
+        }),
+        ...(dto.warrantyReplacementPolicy !== undefined && {
+          warrantyReplacementPolicy: dto.warrantyReplacementPolicy,
         }),
         ...(dto.deliveryChannelEnabled !== undefined && { deliveryChannelEnabled: dto.deliveryChannelEnabled }),
         ...(dto.pedidosYaChannelEnabled !== undefined && { pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled }),

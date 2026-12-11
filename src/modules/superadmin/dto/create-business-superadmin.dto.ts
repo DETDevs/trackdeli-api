@@ -326,6 +326,14 @@ export class CreateBusinessSuperAdminDto {
   distributorFeaturesEnabled?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  warrantiesEnabled?: boolean;
+
+  @IsOptional()
+  @IsIn(['CONTINUE_ORIGINAL', 'RESTART'])
+  warrantyReplacementPolicy?: 'CONTINUE_ORIGINAL' | 'RESTART';
+
+  @IsOptional()
   @IsNumber()
   @Min(1)
   twoStepTicketTtlHours?: number;

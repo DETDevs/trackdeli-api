@@ -33,6 +33,7 @@ import {
   parsePresaleReservedComponents,
   RecipeBreakdownEntry,
 } from "../../../common/utils/recipe.util";
+import { resolveEffectiveWarranty } from "../../../common/utils/warranty.util";
 
 @Injectable()
 export class OfflineService {
@@ -1448,6 +1449,8 @@ export class OfflineService {
           twoStepSaleEnabled: true,
           twoStepTicketTtlHours: true,
           distributorFeaturesEnabled: true,
+          warrantiesEnabled: true,
+          warrantyReplacementPolicy: true,
           organization: { select: { sharedCatalogEnabled: true } },
         },
       }),
@@ -1762,6 +1765,10 @@ export class OfflineService {
         twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
         distributor_features_enabled: Boolean((business as any)?.distributorFeaturesEnabled),
         distributorFeaturesEnabled: Boolean((business as any)?.distributorFeaturesEnabled),
+        warranties_enabled: Boolean((business as any)?.warrantiesEnabled),
+        warrantiesEnabled: Boolean((business as any)?.warrantiesEnabled),
+        warranty_replacement_policy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+        warrantyReplacementPolicy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       };
     }
 
@@ -1789,6 +1796,10 @@ export class OfflineService {
       twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
       distributor_features_enabled: Boolean((business as any)?.distributorFeaturesEnabled),
       distributorFeaturesEnabled: Boolean((business as any)?.distributorFeaturesEnabled),
+      warranties_enabled: Boolean((business as any)?.warrantiesEnabled),
+      warrantiesEnabled: Boolean((business as any)?.warrantiesEnabled),
+      warranty_replacement_policy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warrantyReplacementPolicy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       categories,
       ...(hasCartera
         ? {
@@ -1846,6 +1857,12 @@ export class OfflineService {
           sharedProductId: (p as any).sharedProductId ?? null,
           priceOverridden: Boolean((p as any).priceOverridden),
           isShared: Boolean((p as any).sharedProductId),
+          warrantyEnabled: (p as any).warrantyEnabled ?? null,
+          warrantyDuration: (p as any).warrantyDuration ?? null,
+          warrantyUnit: (p as any).warrantyUnit ?? null,
+          warrantyTerms: (p as any).warrantyTerms ?? null,
+          warrantyRequiresSerial: (p as any).warrantyRequiresSerial ?? null,
+          effectiveWarranty: resolveEffectiveWarranty(p as any, p.category as any),
           soldQty30d: soldMap.get(p.id) ?? 0,
           ...(business?.tracksBatches
             ? {

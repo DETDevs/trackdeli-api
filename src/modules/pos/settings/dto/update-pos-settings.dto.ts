@@ -1,5 +1,6 @@
-import { IsNumber, Min, Max, IsOptional, IsString, MaxLength, Length, IsEnum, IsInt } from 'class-validator';
+import { IsNumber, Min, Max, IsOptional, IsString, MaxLength, Length, IsEnum, IsInt, IsIn } from 'class-validator';
 import { PosVertical } from '@prisma/client';
+import { WARRANTY_REPLACEMENT_POLICIES } from '../../../../common/utils/warranty.util';
 
 export class UpdatePosSettingsDto {
   @IsOptional()
@@ -55,6 +56,12 @@ export class UpdatePosSettingsDto {
   @IsString()
   @MaxLength(200)
   posFooter?: string;
+
+  @IsOptional()
+  @IsIn(WARRANTY_REPLACEMENT_POLICIES, {
+    message: 'La política de reemplazo de garantía debe ser CONTINUE_ORIGINAL o RESTART.',
+  })
+  warrantyReplacementPolicy?: 'CONTINUE_ORIGINAL' | 'RESTART';
 
   /**
    * DEPRECATED: Configuración de estación (impresora)

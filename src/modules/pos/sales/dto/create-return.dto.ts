@@ -15,6 +15,17 @@ export class ReturnItemInputDto {
   @IsOptional()
   @IsBoolean()
   restock?: boolean;
+
+  // 358a: Opcional — identificar garantías o series puntuales al devolver parcialmente
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  warrantyIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  serialNumbers?: string[];
 }
 
 export class CreateReturnDto {

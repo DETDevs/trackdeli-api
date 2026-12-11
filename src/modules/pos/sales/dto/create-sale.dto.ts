@@ -66,6 +66,12 @@ export class CreateSaleItemDto {
   @IsOptional()
   @IsString()
   priceTier?: string;
+
+  // 358a: Números de serie para ítems con garantía (uno por unidad física baseQty)
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  serialNumbers?: string[];
 }
 
 export class PaymentDto {
@@ -222,6 +228,12 @@ export class CreateSaleDto {
   @IsOptional()
   @IsString()
   customerRuc?: string;
+
+  // 358a: Cédula / identificación opcional del cliente para certificado de garantía
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  customerIdNumber?: string;
 
   // Legacy fallback fields for backward compatibility
   @IsOptional()

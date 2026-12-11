@@ -8,6 +8,7 @@ import { AuditModule } from "../audit/audit.module";
 import { ExchangeRateModule } from "../exchange-rate/exchange-rate.module";
 import { PosDevicesModule } from "../devices/pos-devices.module";
 import { SharedCatalogModule } from "../shared-catalog/shared-catalog.module";
+import { WarrantiesModule } from "../warranties/warranties.module";
 import { OfflineController } from "./offline.controller";
 import { OfflineService } from "./offline.service";
 import { OfflineBatchService } from "./offline-batch.service";
@@ -23,6 +24,7 @@ import { OfflineBatchService } from "./offline-batch.service";
     ExchangeRateModule,
     PosDevicesModule,
     SharedCatalogModule,
+    WarrantiesModule,
   ],
   controllers: [OfflineController],
   providers: [OfflineService, OfflineBatchService],
