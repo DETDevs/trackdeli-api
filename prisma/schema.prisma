@@ -2942,9 +2942,10 @@ model Specialist {
 model Industry {
   id            String                  @id @default(uuid())
   code          String                  @unique @db.VarChar(50)
-  name          String                  @db.VarChar(100)
-  posVertical   PosVertical             @default(RETAIL)
-  usesVariants  Boolean                 @default(false)
+  name           String                  @db.VarChar(100)
+  posVertical    PosVertical             @default(RETAIL)
+  defaultProduct String?                 @db.VarChar(20)
+  usesVariants   Boolean                 @default(false)
   tracksBatches Boolean                 @default(false)
   isActive      Boolean                 @default(true)
   order         Int                     @default(0)

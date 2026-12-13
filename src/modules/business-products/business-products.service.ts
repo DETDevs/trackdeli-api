@@ -683,7 +683,7 @@ export class BusinessProductsService {
       maxRouteSellers?: number;
       cobrosMonthlyFee?: number;
       cobrosVertical?: string;
-      maxDevices?: number;
+      maxDevices?: number | null;
       offlineLoginEnabled?: boolean;
       maxOfflineDays?: number;
     },

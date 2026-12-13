@@ -1,4 +1,4 @@
-import { IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, Min, ValidateIf } from 'class-validator';
 import { BusinessProductType } from '@prisma/client';
 import { COBROS_VERTICALS, CobrosVertical } from '../../../common/utils/cobros.util';
 
@@ -50,9 +50,10 @@ export class AddProductDto {
   cobrosMonthlyFee?: number;
 
   @IsOptional()
+  @ValidateIf((_, v) => v !== null)
   @IsInt()
   @Min(1)
-  maxDevices?: number;
+  maxDevices?: number | null;
 
   @IsOptional()
   @IsBoolean()

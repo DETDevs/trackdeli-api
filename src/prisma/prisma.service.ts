@@ -2380,6 +2380,7 @@ WHERE a."customerId" = c."id"
       await this.ensureIndustriesAndFieldTemplatesSeeded();
 
       await this.ensureRepuestosMotosIndustrySeeded();
+      await this.ensureColegioIndustrySchema();
 
       await this.ensureBusinessesMigratedToIndustries();
       await this.ensureTaxConfigurationBackfilled();
@@ -8715,6 +8716,66 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 360a - Advertencia sincronizando esquema base de NEXOL Cobros: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 360e — Rubro Colegio y campo defaultProduct en industries.
+   * DDL y semilla aditivos e idempotentes dentro de una transacción con advisory lock 340015.
+   */
+  private async ensureColegioIndustrySchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340015);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "industries"
+              ADD COLUMN IF NOT EXISTS "defaultProduct" VARCHAR(20);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            INSERT INTO "industries" (
+              "id", "code", "name", "posVertical", "defaultProduct",
+              "usesVariants", "tracksBatches", "isActive", "order",
+              "createdAt", "updatedAt"
+            )
+            SELECT
+              gen_random_uuid()::text,
+              'colegio',
+              'Colegio / centro educativo',
+              'RETAIL'::"PosVertical",
+              'COBROS',
+              false,
+              false,
+              true,
+              COALESCE((SELECT MAX("order") FROM "industries"), 0) + 1,
+              NOW(),
+              NOW()
+            WHERE NOT EXISTS (
+              SELECT 1 FROM "industries" WHERE "code" = 'colegio'
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            UPDATE "industries"
+            SET "defaultProduct" = 'COBROS',
+                "updatedAt" = NOW()
+            WHERE "code" = 'colegio'
+              AND ("defaultProduct" IS NULL OR "defaultProduct" = '');
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 360e - Columna industries.defaultProduct y rubro Colegio sincronizados',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 360e - Advertencia sincronizando rubro Colegio: ${err?.message || err}`,
       );
       throw err;
     }
