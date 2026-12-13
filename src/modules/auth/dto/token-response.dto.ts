@@ -1,4 +1,4 @@
-import { UserRole } from '@prisma/client';
+import { BusinessProductType, UserRole } from '@prisma/client';
 
 export class TokenResponseDto {
   accessToken: string;
@@ -34,6 +34,9 @@ export class TokenResponseDto {
       distributorFeaturesEnabled?: boolean;
       warrantiesEnabled?: boolean;
       warrantyReplacementPolicy?: string;
+      activeProducts?: BusinessProductType[];
+      cobrosEnabled?: boolean;
+      cobrosVertical?: string | null;
     } | null;
     salonProfile?: string | null;
     salonLabels?: any;

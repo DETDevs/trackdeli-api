@@ -236,6 +236,7 @@ enum BusinessProductType {
   CARTERA_COBRO
   CITAS
   PREVENTA
+  COBROS
 }
 
 enum BusinessProductStatus {
@@ -409,6 +410,7 @@ model Business {
   warrantyClaimCounter       PosWarrantyClaimCounter?
   warrantyClaims             PosWarrantyClaim[]
   warrantyDamagedUnits       PosWarrantyDamagedUnit[]
+  cobrosSettings             CobrosSettings?
   presaleTickets        PresaleTicket[]
   presaleCounters       PresaleCounter[]
 
@@ -2469,6 +2471,9 @@ model BusinessProductSubscription {
   // PREVENTA (320a):
   preventaMonthlyFee      Decimal?               @default(30) @db.Decimal(10, 2)
   maxRouteSellers         Int?                   @default(4)
+  // COBROS (360a):
+  cobrosVertical          String?                @db.VarChar(20)
+  cobrosMonthlyFee        Decimal?               @db.Decimal(10, 2)
 
   // 328a - Modo de cobro por producto: WITH_MEMBERSHIP (default) | OWN_PERIOD
   billingMode             String                 @default("WITH_MEMBERSHIP") @db.VarChar(20)
@@ -4052,4 +4057,51 @@ model PosWarrantyDamagedUnit {
   @@index([businessId, createdAt])
   @@index([businessId, resolvedAt])
   @@map("pos_warranty_damaged_units")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 360a — NEXOL COBROS: POLÍTICAS POR NEGOCIO
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model CobrosSettings {
+  id                         String   @id @default(uuid())
+  businessId                 String   @unique
+  business                   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  // Mora (se lee y congela al GENERAR cada cargo en 360c; un cambio no es retroactivo)
+  lateFeeEnabled             Boolean  @default(true)
+  graceDays                  Int      @default(10)
+  lateFeeType                String   @default("FIXED") @db.VarChar(20)
+  lateFeeValue               Decimal  @default(50.00) @db.Decimal(12, 2)
+  lateFeeMode                String   @default("MONTHLY_ACCUMULATIVE") @db.VarChar(30)
+  lateFeeMaxAmount           Decimal? @db.Decimal(12, 2)
+  lateFeeAppliesTo           String   @default("TUITION_ONLY") @db.VarChar(30)
+  allowLateFeeWaiver         Boolean  @default(true)
+
+  // Abonos
+  allowPartialPayments       Boolean  @default(false)
+  partialPaymentOrder        String   @default("LATE_FEE_FIRST") @db.VarChar(20)
+  chargeSelection            String   @default("OLDEST_FIRST") @db.VarChar(20)
+
+  // Métodos de pago
+  acceptCashNio              Boolean  @default(true)
+  acceptCashUsd              Boolean  @default(true)
+  acceptTransfer             Boolean  @default(false)
+  allowMixedCurrency         Boolean  @default(true)
+
+  // Descuentos
+  discountsEnabled           Boolean  @default(false)
+  siblingDiscountEnabled     Boolean  @default(false)
+  siblingDiscountType        String   @default("PERCENT") @db.VarChar(20)
+  siblingDiscountValue       Decimal  @default(0) @db.Decimal(12, 2)
+  siblingDiscountAppliesFrom Int      @default(2)
+
+  // Recibo
+  receiptPrefix              String   @default("REC") @db.VarChar(10)
+  receiptFooter              String?  @db.Text
+
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
+
+  @@map("cobros_settings")
 }

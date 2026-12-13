@@ -838,6 +838,8 @@ export function getProductDisplayName(productType?: string | null): string {
       return 'Citas';
     case 'PREVENTA':
       return 'Preventa';
+    case 'COBROS':
+      return 'NEXOL Cobros';
     default:
       return productType || 'Producto';
   }
@@ -863,6 +865,10 @@ export function getProductMonthlyFee(sub: any): number {
       return sub.preventaMonthlyFee !== null && sub.preventaMonthlyFee !== undefined
         ? Number(sub.preventaMonthlyFee)
         : 30;
+    case 'COBROS':
+      return sub.cobrosMonthlyFee !== null && sub.cobrosMonthlyFee !== undefined
+        ? Number(sub.cobrosMonthlyFee)
+        : 0;
     default:
       return 0;
   }
@@ -950,6 +956,7 @@ export function computeOwnPeriodProductBilling(
     carteraMonthlyFee?: any;
     citasMonthlyFee?: any;
     preventaMonthlyFee?: any;
+    cobrosMonthlyFee?: any;
     webBillingEnabled?: boolean;
     webBillingMonthlyUsd?: any;
   } | null | undefined,

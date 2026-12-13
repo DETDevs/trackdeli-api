@@ -323,7 +323,7 @@ export class AuthService {
     return this.getUserBranches(user);
   }
 
-  private async buildBusinessData(businessId: string) {
+  private async buildBusinessData(businessId: string, effectiveRole?: UserRole) {
     const b = await this.prisma.business.findUnique({
       where: { id: businessId },
       include: {
@@ -358,6 +358,22 @@ export class AuthService {
       billing.is_active = coverage.isCovered;
       billing.is_in_grace = coverage.isInGrace;
     }
+
+    // 360a: Exponer productos activos y datos de NEXOL Cobros sin alterar campos existentes del POS
+    const productsInfo = await this.businessProductsService.getProducts(b.id).catch(() => null);
+    const productsMap = (productsInfo?.products || {}) as Record<string, any>;
+    const rawActiveProducts = (Object.values(BusinessProductType) as BusinessProductType[]).filter(
+      (pt) => productsMap[pt]?.status === BusinessProductStatus.ACTIVE,
+    );
+    const hideCobros = effectiveRole === UserRole.VENDEDOR;
+    const activeProducts = hideCobros
+      ? rawActiveProducts.filter((pt) => pt !== BusinessProductType.COBROS)
+      : rawActiveProducts;
+    const cobrosEnabled = activeProducts.includes(BusinessProductType.COBROS);
+    const cobrosVertical = cobrosEnabled
+      ? (productsMap.COBROS?.cobrosVertical ?? null)
+      : null;
+
     return {
       businessData: {
         id: b.id,
@@ -375,6 +391,9 @@ export class AuthService {
         distributorFeaturesEnabled: Boolean((b as any).distributorFeaturesEnabled),
         warrantiesEnabled: Boolean((b as any).warrantiesEnabled),
         warrantyReplacementPolicy: (b as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+        activeProducts,
+        cobrosEnabled,
+        cobrosVertical,
         taxId: b.taxId ?? null,
         billing_anchor_day: billing.billing_anchor_day,
         current_period_start: billing.current_period_start,
@@ -538,7 +557,7 @@ export class AuthService {
     let salonProfile = 'RESTAURANTE';
     let salonLabels = getSalonLabels('RESTAURANTE');
     if (activeBusinessId) {
-      const bRes = await this.buildBusinessData(activeBusinessId);
+      const bRes = await this.buildBusinessData(activeBusinessId, loginAccess.effectiveRole);
       if (bRes) {
         if (loginAccess.effectiveRole === UserRole.PREVENTISTA) {
           const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
@@ -746,25 +765,28 @@ export class AuthService {
       );
     }
 
-    const posSub = await this.prisma.businessProductSubscription.findUnique({
+    // 360a: Aceptar POS o COBROS (si hay POS activo, comportamiento idéntico a hoy)
+    const desktopSubs = await this.prisma.businessProductSubscription.findMany({
       where: {
-        businessId_productType: {
-          businessId: activeBusinessId,
-          productType: BusinessProductType.POS,
-        },
+        businessId: activeBusinessId,
+        productType: { in: [BusinessProductType.POS, BusinessProductType.COBROS] },
+        status: BusinessProductStatus.ACTIVE,
       },
     });
+    const posSub = desktopSubs.find((s) => s.productType === BusinessProductType.POS) || null;
+    const cobrosSub = desktopSubs.find((s) => s.productType === BusinessProductType.COBROS) || null;
+    const activeDesktopSub = posSub || cobrosSub;
 
-    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE) {
+    if (!activeDesktopSub) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
         code: 'MODULE_NOT_ENABLED',
-        message: 'El módulo POS no está habilitado para este negocio. Contacta a TrackDeli.',
+        message: 'El módulo POS o NEXOL Cobros no está habilitado para este negocio.',
       });
     }
 
-    if (posSub.offlineLoginEnabled === false) {
+    if (activeDesktopSub.offlineLoginEnabled === false) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
@@ -777,7 +799,7 @@ export class AuthService {
     let maxExpiresAt: Date | null = null;
     const isNonBilling = isNonBillingAccountType(business.accountType);
 
-    if (!isNonBilling && posSub.trialHours !== null && posSub.trialHours >= 1) {
+    if (!isNonBilling && posSub && posSub.trialHours !== null && posSub.trialHours >= 1) {
       const now = new Date();
       if (posSub.trialEndsAt && now >= posSub.trialEndsAt && !coverage.isCovered) {
         throw new ForbiddenException({
@@ -850,6 +872,14 @@ export class AuthService {
     });
 
     const pinAccess = await this.resolveBranchAccess(user, activeBusinessId);
+    if (!posSub && cobrosSub && pinAccess.effectiveRole === UserRole.VENDEDOR) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'COBROS_DISABLED',
+        message: 'Tu rol no tiene acceso a NEXOL Cobros.',
+      });
+    }
 
     this.logger.log(
       `[devicePinLogin] OK userId=${user.id} role=${pinAccess.effectiveRole} businessId=${activeBusinessId} deviceId=${matchedDevice.deviceId}`,
@@ -878,7 +908,7 @@ export class AuthService {
     let businessData: any = null;
     let salonProfile = 'RESTAURANTE';
     let salonLabels = getSalonLabels('RESTAURANTE');
-    const bRes = await this.buildBusinessData(activeBusinessId);
+    const bRes = await this.buildBusinessData(activeBusinessId, pinAccess.effectiveRole);
     if (bRes) {
       businessData = bRes.businessData;
       salonProfile = bRes.salonProfile;
@@ -1046,7 +1076,7 @@ export class AuthService {
     let businessData: any = null;
     let salonProfile = 'RESTAURANTE';
     let salonLabels = getSalonLabels('RESTAURANTE');
-    const bRes = await this.buildBusinessData(targetBusinessId);
+    const bRes = await this.buildBusinessData(targetBusinessId, access.effectiveRole);
     if (bRes) {
       businessData = bRes.businessData;
       salonProfile = bRes.salonProfile;
@@ -1404,7 +1434,7 @@ export class AuthService {
       let salonProfile = 'RESTAURANTE';
       let salonLabels = getSalonLabels('RESTAURANTE');
       if (activeBusinessId) {
-        const bRes = await this.buildBusinessData(activeBusinessId);
+        const bRes = await this.buildBusinessData(activeBusinessId, refreshAccess.effectiveRole);
         if (bRes) {
           if (refreshAccess.effectiveRole === UserRole.PREVENTISTA) {
             const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
@@ -1514,7 +1544,7 @@ export class AuthService {
     let salonLabels = getSalonLabels('RESTAURANTE');
 
     if (targetBid) {
-      const bRes = await this.buildBusinessData(targetBid);
+      const bRes = await this.buildBusinessData(targetBid, profileAccess.effectiveRole);
       if (bRes) {
         if (profileAccess.effectiveRole === UserRole.PREVENTISTA) {
           const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;

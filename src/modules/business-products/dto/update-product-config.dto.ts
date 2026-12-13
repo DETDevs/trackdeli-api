@@ -1,4 +1,5 @@
-import { IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { COBROS_VERTICALS, CobrosVertical } from '../../../common/utils/cobros.util';
 
 export class UpdateProductConfigDto {
   @IsOptional()
@@ -35,4 +36,29 @@ export class UpdateProductConfigDto {
   @IsOptional()
   @IsString()
   reason?: string;
+
+  // 360a: NEXOL Cobros
+  @IsOptional()
+  @IsIn(COBROS_VERTICALS, { message: 'La vertical de Cobros debe ser COLEGIO, AGUA o GENERICO.' })
+  cobrosVertical?: CobrosVertical;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  cobrosMonthlyFee?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  maxDevices?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  offlineLoginEnabled?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  maxOfflineDays?: number;
 }
