@@ -27,6 +27,7 @@ import { SharedCatalogService } from '../pos/shared-catalog/shared-catalog.servi
 import { UpdateDeviceDto } from '../pos/devices/dto/update-device.dto';
 import { UpdatePosSubscriptionDto } from '../pos/devices/dto/update-pos-subscription.dto';
 import { getSalonLabels } from '../pos/salon/salon-profile.util';
+import { normalizeCobrosVertical } from '../../common/utils/cobros.util';
 import {
   normalizeOfflineCapabilities,
   normalizeSeriesPrefix,
@@ -1925,6 +1926,34 @@ export class SuperAdminService {
     const hasPOS = dto.hasPOS ?? false;
     const hasCarteraCobro = dto.hasCarteraCobro ?? false;
     const hasCitas = dto.hasCitas ?? false;
+    const hasCobros = dto.hasCobros ?? false;
+
+    const productConfigTypes = new Set(
+      Array.isArray(dto.productConfigs)
+        ? dto.productConfigs.map((pc) => pc?.productType).filter(Boolean)
+        : [],
+    );
+    const hasCobrosEffective = hasCobros || productConfigTypes.has(BusinessProductType.COBROS);
+    const resolvedCobrosVertical = hasCobrosEffective
+      ? normalizeCobrosVertical(dto.cobrosVertical)
+      : null;
+    if (hasCobrosEffective && !resolvedCobrosVertical) {
+      throw new BadRequestException(
+        'Debés indicar una vertical válida para NEXOL Cobros (COLEGIO, AGUA o GENERICO).',
+      );
+    }
+    const isCobrosOnly =
+      hasCobrosEffective &&
+      !hasDelivery &&
+      !productConfigTypes.has(BusinessProductType.DELIVERY) &&
+      !hasPOS &&
+      !productConfigTypes.has(BusinessProductType.POS) &&
+      !hasCarteraCobro &&
+      !productConfigTypes.has(BusinessProductType.CARTERA_COBRO) &&
+      !hasCitas &&
+      !productConfigTypes.has(BusinessProductType.CITAS) &&
+      !Boolean(dto.hasPreventa) &&
+      !productConfigTypes.has(BusinessProductType.PREVENTA);
 
     const webAdminEnabled = dto.webAdminEnabled !== undefined ? dto.webAdminEnabled : true;
     let webBillingEnabled = dto.webBillingEnabled !== undefined ? dto.webBillingEnabled : false;
@@ -2226,43 +2255,45 @@ export class SuperAdminService {
           },
         });
 
-      if (targetIndustry?.fieldTemplates && targetIndustry.fieldTemplates.length > 0) {
-        for (const tmpl of targetIndustry.fieldTemplates) {
-          await tx.productFieldDefinition.create({
-            data: {
-              businessId: business.id,
-              key: tmpl.key,
-              label: tmpl.label,
-              dataType: tmpl.dataType,
-              required: tmpl.required,
-              options: tmpl.options as any,
-              helpText: tmpl.helpText ?? null,
-              order: tmpl.order,
-              searchable: tmpl.searchable,
-              showInPos: tmpl.showInPos,
-              allowCreateInline: tmpl.allowCreateInline ?? true,
-              isActive: true,
-            },
-          });
+      if (!isCobrosOnly) {
+        if (targetIndustry?.fieldTemplates && targetIndustry.fieldTemplates.length > 0) {
+          for (const tmpl of targetIndustry.fieldTemplates) {
+            await tx.productFieldDefinition.create({
+              data: {
+                businessId: business.id,
+                key: tmpl.key,
+                label: tmpl.label,
+                dataType: tmpl.dataType,
+                required: tmpl.required,
+                options: tmpl.options as any,
+                helpText: tmpl.helpText ?? null,
+                order: tmpl.order,
+                searchable: tmpl.searchable,
+                showInPos: tmpl.showInPos,
+                allowCreateInline: tmpl.allowCreateInline ?? true,
+                isActive: true,
+              },
+            });
+          }
         }
-      }
 
-      // 294a: Sembrar las 10 unidades de medida por defecto del sistema para el nuevo negocio
-      await tx.posUnit.createMany({
-        data: [
-          { businessId: business.id, code: 'UND', name: 'Unidad', allowsDecimals: false, isSystem: true, isActive: true, sortOrder: 1 },
-          { businessId: business.id, code: 'LB', name: 'Libra', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 2 },
-          { businessId: business.id, code: 'KG', name: 'Kilo', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 3 },
-          { businessId: business.id, code: 'ONZ', name: 'Onza', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 4 },
-          { businessId: business.id, code: 'GR', name: 'Gramo', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 5 },
-          { businessId: business.id, code: 'LT', name: 'Litro', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 6 },
-          { businessId: business.id, code: 'ML', name: 'Mililitro', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 7 },
-          { businessId: business.id, code: 'GAL', name: 'Galón', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 8 },
-          { businessId: business.id, code: 'MT', name: 'Metro', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 9 },
-          { businessId: business.id, code: 'YD', name: 'Yarda', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 10 },
-        ],
-        skipDuplicates: true,
-      });
+        // 294a: Sembrar las 10 unidades de medida por defecto del sistema para el nuevo negocio
+        await tx.posUnit.createMany({
+          data: [
+            { businessId: business.id, code: 'UND', name: 'Unidad', allowsDecimals: false, isSystem: true, isActive: true, sortOrder: 1 },
+            { businessId: business.id, code: 'LB', name: 'Libra', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 2 },
+            { businessId: business.id, code: 'KG', name: 'Kilo', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 3 },
+            { businessId: business.id, code: 'ONZ', name: 'Onza', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 4 },
+            { businessId: business.id, code: 'GR', name: 'Gramo', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 5 },
+            { businessId: business.id, code: 'LT', name: 'Litro', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 6 },
+            { businessId: business.id, code: 'ML', name: 'Mililitro', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 7 },
+            { businessId: business.id, code: 'GAL', name: 'Galón', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 8 },
+            { businessId: business.id, code: 'MT', name: 'Metro', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 9 },
+            { businessId: business.id, code: 'YD', name: 'Yarda', allowsDecimals: true, isSystem: true, isActive: true, sortOrder: 10 },
+          ],
+          skipDuplicates: true,
+        });
+      }
 
       const encargado = shouldCreateEncargado
         ? await tx.user.create({
@@ -2870,6 +2901,67 @@ export class SuperAdminService {
             productType: BusinessProductType.PREVENTA,
           });
         }
+      }
+
+      // F) COBROS (360e): solo se crea fila cuando hasCobros es true (negocios POS quedan idénticos)
+      if (hasCobrosEffective) {
+        const cobrosCfg = productConfigMap.get(BusinessProductType.COBROS);
+        const cobrosFee =
+          cobrosCfg?.monthlyPrice !== undefined
+            ? Number(cobrosCfg.monthlyPrice)
+            : dto.cobrosMonthlyFee !== undefined && dto.cobrosMonthlyFee !== null
+              ? Number(dto.cobrosMonthlyFee)
+              : null;
+        const cobrosMaxDevices = dto.maxDevices !== undefined ? dto.maxDevices : 1;
+        const cobrosOfflineLoginEnabled =
+          dto.cobrosOfflineLoginEnabled !== undefined ? dto.cobrosOfflineLoginEnabled : true;
+        const cobrosMaxOfflineDays =
+          dto.cobrosMaxOfflineDays !== undefined ? dto.cobrosMaxOfflineDays : 3;
+
+        const cobrosSub = await tx.businessProductSubscription.create({
+          data: {
+            businessId: business.id,
+            productType: BusinessProductType.COBROS,
+            status: BusinessProductStatus.ACTIVE,
+            cobrosVertical: resolvedCobrosVertical,
+            cobrosMonthlyFee: cobrosFee !== null ? new Prisma.Decimal(cobrosFee) : null,
+            maxDevices: cobrosMaxDevices,
+            offlineLoginEnabled: cobrosOfflineLoginEnabled,
+            maxOfflineDays: cobrosMaxOfflineDays,
+            firstActivatedAt: now,
+            activatedAt: now,
+            activatedBy: createdBy,
+          } as any,
+        });
+
+        await tx.cobrosSettings.upsert({
+          where: { businessId: business.id },
+          create: { businessId: business.id },
+          update: {},
+        });
+
+        await tx.businessProductAuditLog.create({
+          data: {
+            businessId: business.id,
+            productType: BusinessProductType.COBROS,
+            action: BusinessProductAction.ACTIVATED,
+            performedBy: createdBy,
+            reason: 'Activación inicial al crear negocio',
+            metadata: {
+              cobrosVertical: resolvedCobrosVertical,
+              cobrosMonthlyFee: cobrosFee,
+              maxDevices: cobrosMaxDevices,
+              offlineLoginEnabled: cobrosOfflineLoginEnabled,
+              maxOfflineDays: cobrosMaxOfflineDays,
+            },
+          },
+        });
+
+        membershipPaymentProducts.push({
+          businessProductSubscriptionId: cobrosSub.id,
+          amountAttributed: cobrosFee ?? 0,
+          productType: BusinessProductType.COBROS,
+        });
       }
 
       // Asegurar que existan los registros de suscripción para el negocio (INACTIVE si no se seleccionaron)

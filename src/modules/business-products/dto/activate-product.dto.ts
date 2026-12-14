@@ -1,5 +1,6 @@
-import { IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, Min, ValidateIf } from 'class-validator';
 import { PosVertical } from '@prisma/client';
+import { COBROS_VERTICALS, CobrosVertical } from '../../../common/utils/cobros.util';
 
 export class ActivateProductDto {
 
@@ -78,6 +79,32 @@ export class ActivateProductDto {
   @IsOptional()
   @IsString()
   startsAt?: string;
+
+  // 360a: NEXOL Cobros
+  @IsOptional()
+  @IsIn(COBROS_VERTICALS, { message: 'La vertical de Cobros debe ser COLEGIO, AGUA o GENERICO.' })
+  cobrosVertical?: CobrosVertical;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  cobrosMonthlyFee?: number;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsInt()
+  @Min(1)
+  maxDevices?: number | null;
+
+  @IsOptional()
+  @IsBoolean()
+  offlineLoginEnabled?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  maxOfflineDays?: number;
 
   @IsOptional()
   @IsString()

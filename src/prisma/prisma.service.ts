@@ -2363,6 +2363,7 @@ WHERE a."customerId" = c."id"
       await this.ensureDistributorFeaturesSchema();
       await this.ensureWarrantiesSchema();
       await this.ensureWarrantiesClaimsSchema();
+      await this.ensureCobrosBaseSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -2379,6 +2380,7 @@ WHERE a."customerId" = c."id"
       await this.ensureIndustriesAndFieldTemplatesSeeded();
 
       await this.ensureRepuestosMotosIndustrySeeded();
+      await this.ensureColegioIndustrySchema();
 
       await this.ensureBusinessesMigratedToIndustries();
       await this.ensureTaxConfigurationBackfilled();
@@ -8634,6 +8636,146 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 358b - Advertencia sincronizando esquema de Reclamos de Garantías: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 360a — NEXOL Cobros: producto COBROS, vertical y tabla de Políticas (cobros_settings).
+   * DDL aditivo e idempotente con advisory lock 340014.
+   */
+  private async ensureCobrosBaseSchema(): Promise<void> {
+    try {
+      // 1) Enum fuera de transacción con advisory lock de sesión (PostgreSQL)
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340014);`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TYPE "BusinessProductType" ADD VALUE IF NOT EXISTS 'COBROS';
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340014);`);
+      }
+
+      // 2) Columnas y tabla dentro de transacción con advisory lock transaccional 340014
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340014);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "business_product_subscriptions"
+              ADD COLUMN IF NOT EXISTS "cobrosVertical" VARCHAR(20),
+              ADD COLUMN IF NOT EXISTS "cobrosMonthlyFee" DECIMAL(10, 2);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_settings" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "lateFeeEnabled" BOOLEAN NOT NULL DEFAULT true,
+              "graceDays" INTEGER NOT NULL DEFAULT 10,
+              "lateFeeType" VARCHAR(20) NOT NULL DEFAULT 'FIXED',
+              "lateFeeValue" DECIMAL(12, 2) NOT NULL DEFAULT 50.00,
+              "lateFeeMode" VARCHAR(30) NOT NULL DEFAULT 'MONTHLY_ACCUMULATIVE',
+              "lateFeeMaxAmount" DECIMAL(12, 2),
+              "lateFeeAppliesTo" VARCHAR(30) NOT NULL DEFAULT 'TUITION_ONLY',
+              "allowLateFeeWaiver" BOOLEAN NOT NULL DEFAULT true,
+              "allowPartialPayments" BOOLEAN NOT NULL DEFAULT false,
+              "partialPaymentOrder" VARCHAR(20) NOT NULL DEFAULT 'LATE_FEE_FIRST',
+              "chargeSelection" VARCHAR(20) NOT NULL DEFAULT 'OLDEST_FIRST',
+              "acceptCashNio" BOOLEAN NOT NULL DEFAULT true,
+              "acceptCashUsd" BOOLEAN NOT NULL DEFAULT true,
+              "acceptTransfer" BOOLEAN NOT NULL DEFAULT false,
+              "allowMixedCurrency" BOOLEAN NOT NULL DEFAULT true,
+              "discountsEnabled" BOOLEAN NOT NULL DEFAULT false,
+              "siblingDiscountEnabled" BOOLEAN NOT NULL DEFAULT false,
+              "siblingDiscountType" VARCHAR(20) NOT NULL DEFAULT 'PERCENT',
+              "siblingDiscountValue" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+              "siblingDiscountAppliesFrom" INTEGER NOT NULL DEFAULT 2,
+              "receiptPrefix" VARCHAR(10) NOT NULL DEFAULT 'REC',
+              "receiptFooter" TEXT,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_settings_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_settings_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_settings_businessId_key"
+            ON "cobros_settings"("businessId");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 360a - Esquema base de NEXOL Cobros (enum COBROS, cobrosVertical y cobros_settings) sincronizado',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 360a - Advertencia sincronizando esquema base de NEXOL Cobros: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 360e — Rubro Colegio y campo defaultProduct en industries.
+   * DDL y semilla aditivos e idempotentes dentro de una transacción con advisory lock 340015.
+   */
+  private async ensureColegioIndustrySchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340015);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "industries"
+              ADD COLUMN IF NOT EXISTS "defaultProduct" VARCHAR(20);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            INSERT INTO "industries" (
+              "id", "code", "name", "posVertical", "defaultProduct",
+              "usesVariants", "tracksBatches", "isActive", "order",
+              "createdAt", "updatedAt"
+            )
+            SELECT
+              gen_random_uuid()::text,
+              'colegio',
+              'Colegio / centro educativo',
+              'RETAIL'::"PosVertical",
+              'COBROS',
+              false,
+              false,
+              true,
+              COALESCE((SELECT MAX("order") FROM "industries"), 0) + 1,
+              NOW(),
+              NOW()
+            WHERE NOT EXISTS (
+              SELECT 1 FROM "industries" WHERE "code" = 'colegio'
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            UPDATE "industries"
+            SET "defaultProduct" = 'COBROS',
+                "updatedAt" = NOW()
+            WHERE "code" = 'colegio'
+              AND ("defaultProduct" IS NULL OR "defaultProduct" = '');
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 360e - Columna industries.defaultProduct y rubro Colegio sincronizados',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 360e - Advertencia sincronizando rubro Colegio: ${err?.message || err}`,
       );
       throw err;
     }

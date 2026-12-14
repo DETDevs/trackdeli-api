@@ -237,6 +237,9 @@ export class BusinessProductsService {
     const preventaSub = business.productSubscriptions.find(
       (s) => s.productType === BusinessProductType.PREVENTA,
     );
+    const cobrosSub = business.productSubscriptions.find(
+      (s) => s.productType === BusinessProductType.COBROS,
+    );
 
     const now = new Date();
     const coverages = await this.prisma.membershipPaymentProduct.findMany({
@@ -297,6 +300,7 @@ export class BusinessProductsService {
       coveredProductTypes.add(BusinessProductType.CARTERA_COBRO);
       coveredProductTypes.add(BusinessProductType.CITAS);
       coveredProductTypes.add(BusinessProductType.PREVENTA);
+      coveredProductTypes.add(BusinessProductType.COBROS);
     }
 
     const isBusinessOperationallyCovered = !coverage.isCommercialBlocked && coverage.isCovered;
@@ -337,6 +341,11 @@ export class BusinessProductsService {
     const isPreventaActive = isSubEffectivelyActive(
       preventaSub,
       BusinessProductType.PREVENTA,
+      true,
+    );
+    const isCobrosActive = isSubEffectivelyActive(
+      cobrosSub,
+      BusinessProductType.COBROS,
       true,
     );
 
@@ -603,6 +612,43 @@ export class BusinessProductsService {
               deactivatedAt: null,
               deactivatedBy: null,
             },
+        COBROS: cobrosSub
+          ? {
+              id: cobrosSub.id,
+              productType: cobrosSub.productType,
+              status: isCobrosActive ? BusinessProductStatus.ACTIVE : BusinessProductStatus.INACTIVE,
+              cobrosVertical: (cobrosSub as any).cobrosVertical ?? null,
+              cobrosMonthlyFee: (cobrosSub as any).cobrosMonthlyFee != null
+                ? Number((cobrosSub as any).cobrosMonthlyFee)
+                : null,
+              maxDevices: cobrosSub.maxDevices ?? null,
+              offlineLoginEnabled: cobrosSub.offlineLoginEnabled ?? true,
+              maxOfflineDays: cobrosSub.maxOfflineDays ?? 3,
+              autoRenew: (cobrosSub as any).autoRenew ?? true,
+              renewalCanceledAt: (cobrosSub as any).renewalCanceledAt ?? null,
+              activatedAt: cobrosSub.activatedAt,
+              activatedBy: cobrosSub.activatedBy,
+              deactivatedAt: cobrosSub.deactivatedAt,
+              deactivatedBy: cobrosSub.deactivatedBy,
+              createdAt: cobrosSub.createdAt,
+              updatedAt: cobrosSub.updatedAt,
+              ...buildOwnBillingFields(cobrosSub, isCobrosActive),
+            }
+          : {
+              productType: BusinessProductType.COBROS,
+              status: BusinessProductStatus.INACTIVE,
+              cobrosVertical: null,
+              cobrosMonthlyFee: null,
+              maxDevices: null,
+              offlineLoginEnabled: true,
+              maxOfflineDays: 3,
+              autoRenew: true,
+              renewalCanceledAt: null,
+              activatedAt: null,
+              activatedBy: null,
+              deactivatedAt: null,
+              deactivatedBy: null,
+            },
       },
     };
   }
@@ -635,8 +681,32 @@ export class BusinessProductsService {
       citasMonthlyFee?: number;
       preventaMonthlyFee?: number;
       maxRouteSellers?: number;
+      cobrosMonthlyFee?: number;
+      cobrosVertical?: string;
+      maxDevices?: number | null;
+      offlineLoginEnabled?: boolean;
+      maxOfflineDays?: number;
     },
   ): Record<string, any> {
+    if (productType === BusinessProductType.COBROS) {
+      const feeVal = overrides?.cobrosMonthlyFee ?? monthlyPrice;
+      return {
+        cobrosMonthlyFee:
+          feeVal !== undefined
+            ? new Prisma.Decimal(feeVal)
+            : ((existingSub as any)?.cobrosMonthlyFee ?? null),
+        ...(overrides?.cobrosVertical !== undefined
+          ? { cobrosVertical: overrides.cobrosVertical }
+          : {}),
+        ...(overrides?.maxDevices !== undefined ? { maxDevices: overrides.maxDevices } : {}),
+        ...(overrides?.offlineLoginEnabled !== undefined
+          ? { offlineLoginEnabled: overrides.offlineLoginEnabled }
+          : {}),
+        ...(overrides?.maxOfflineDays !== undefined
+          ? { maxOfflineDays: overrides.maxOfflineDays }
+          : {}),
+      };
+    }
     if (productType === BusinessProductType.PREVENTA) {
       const feeVal =
         overrides?.preventaMonthlyFee !== undefined
@@ -957,6 +1027,15 @@ export class BusinessProductsService {
             productType === BusinessProductType.PREVENTA
               ? (dto.maxRouteSellers ?? (existingSub as any)?.maxRouteSellers ?? 4)
               : undefined,
+          cobrosMonthlyFee:
+            productType === BusinessProductType.COBROS ? dto.cobrosMonthlyFee : undefined,
+          cobrosVertical:
+            productType === BusinessProductType.COBROS ? dto.cobrosVertical : undefined,
+          maxDevices: productType === BusinessProductType.COBROS ? dto.maxDevices : undefined,
+          offlineLoginEnabled:
+            productType === BusinessProductType.COBROS ? dto.offlineLoginEnabled : undefined,
+          maxOfflineDays:
+            productType === BusinessProductType.COBROS ? dto.maxOfflineDays : undefined,
         });
 
         const preservedFirstActivatedAt =
@@ -1219,6 +1298,15 @@ export class BusinessProductsService {
       preventaMonthlyFee: dto.preventaMonthlyFee,
       maxRouteSellers:
         productType === BusinessProductType.PREVENTA ? dto.maxRouteSellers : undefined,
+      cobrosMonthlyFee:
+        productType === BusinessProductType.COBROS ? dto.cobrosMonthlyFee : undefined,
+      cobrosVertical:
+        productType === BusinessProductType.COBROS ? dto.cobrosVertical : undefined,
+      maxDevices: productType === BusinessProductType.COBROS ? dto.maxDevices : undefined,
+      offlineLoginEnabled:
+        productType === BusinessProductType.COBROS ? dto.offlineLoginEnabled : undefined,
+      maxOfflineDays:
+        productType === BusinessProductType.COBROS ? dto.maxOfflineDays : undefined,
     });
 
     const previousMonthlyFee = getProductMonthlyFee(existingSub);
@@ -1297,6 +1385,8 @@ export class BusinessProductsService {
           ? (dto.carteraMonthlyFee ?? dto.carteraCobroMonthlyFee)
           : productType === BusinessProductType.CITAS
           ? dto.citasMonthlyFee
+          : productType === BusinessProductType.COBROS
+          ? dto.cobrosMonthlyFee
           : productType === BusinessProductType.DELIVERY
           ? dto.deliveryMonthlyFee
           : dto.posMonthlyFee);
@@ -1310,6 +1400,11 @@ export class BusinessProductsService {
           billingMode: dto.billingMode,
           startsAt: dto.startsAt,
           reason: dto.reason,
+          cobrosVertical: dto.cobrosVertical,
+          cobrosMonthlyFee: dto.cobrosMonthlyFee,
+          maxDevices: dto.maxDevices,
+          offlineLoginEnabled: dto.offlineLoginEnabled,
+          maxOfflineDays: dto.maxOfflineDays,
         },
         superAdminId,
       );
@@ -1451,6 +1546,27 @@ export class BusinessProductsService {
               }
             : {};
 
+        const cobrosConfig =
+          productType === BusinessProductType.COBROS
+            ? {
+                cobrosVertical:
+                  dto.cobrosVertical !== undefined
+                    ? dto.cobrosVertical
+                    : ((existingSub as any)?.cobrosVertical ?? null),
+                cobrosMonthlyFee:
+                  dto.cobrosMonthlyFee !== undefined
+                    ? new Prisma.Decimal(dto.cobrosMonthlyFee)
+                    : ((existingSub as any)?.cobrosMonthlyFee ?? null),
+                ...(dto.maxDevices !== undefined ? { maxDevices: dto.maxDevices } : {}),
+                ...(dto.offlineLoginEnabled !== undefined
+                  ? { offlineLoginEnabled: dto.offlineLoginEnabled }
+                  : {}),
+                ...(dto.maxOfflineDays !== undefined
+                  ? { maxOfflineDays: dto.maxOfflineDays }
+                  : {}),
+              }
+            : {};
+
         if (isAlreadyActive) {
 
           const updatedSub = await tx.businessProductSubscription.update({
@@ -1461,6 +1577,7 @@ export class BusinessProductsService {
               ...carteraConfig,
               ...citasConfig,
               ...preventaConfig,
+              ...cobrosConfig,
             },
           });
 
@@ -1543,6 +1660,7 @@ export class BusinessProductsService {
             ...carteraConfig,
             ...citasConfig,
             ...preventaConfig,
+            ...cobrosConfig,
           },
           create: {
             businessId,
@@ -1558,6 +1676,7 @@ export class BusinessProductsService {
             ...carteraConfig,
             ...citasConfig,
             ...preventaConfig,
+            ...cobrosConfig,
           },
         });
 

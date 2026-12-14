@@ -7,6 +7,7 @@ import {
   SaleModalityInput,
   UpsertCommercialAgreementDto,
 } from '../commercial/dto/upsert-commercial-agreement.dto';
+import { COBROS_VERTICALS, CobrosVertical } from '../../../common/utils/cobros.util';
 
 export class InitialProductConfigDto {
   @IsEnum(BusinessProductType)
@@ -293,6 +294,34 @@ export class CreateBusinessSuperAdminDto {
   @Min(1)
   @Max(30)
   deliveryTrialDays?: number;
+
+  // 360e: NEXOL Cobros en el alta de negocio
+  @IsOptional()
+  @IsBoolean()
+  hasCobros?: boolean;
+
+  @IsOptional()
+  @ValidateIf((o) => Boolean(o.hasCobros) || o.cobrosVertical !== undefined)
+  @IsIn(COBROS_VERTICALS, {
+    message: 'La vertical de NEXOL Cobros debe ser COLEGIO, AGUA o GENERICO.',
+  })
+  cobrosVertical?: CobrosVertical;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsNumber()
+  @Min(0)
+  cobrosMonthlyFee?: number | null;
+
+  @IsOptional()
+  @IsBoolean()
+  cobrosOfflineLoginEnabled?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1, { message: 'cobrosMaxOfflineDays debe estar entre 1 y 30.' })
+  @Max(30, { message: 'cobrosMaxOfflineDays debe estar entre 1 y 30.' })
+  cobrosMaxOfflineDays?: number;
 
   @IsOptional()
   @IsArray()

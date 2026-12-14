@@ -84,17 +84,22 @@ export class PosDevicesService {
       return;
     }
 
-    // 7. Solo para negocios con el tipo de producto POS
-    const posSub = await this.prisma.businessProductSubscription.findUnique({
+    // 7. Para negocios con POS o COBROS activo (si hay POS activo, se usa POS idéntico a hoy)
+    const desktopSubs = await this.prisma.businessProductSubscription.findMany({
       where: {
-        businessId_productType: {
-          businessId: user.businessId,
-          productType: BusinessProductType.POS,
-        },
+        businessId: user.businessId,
+        productType: { in: [BusinessProductType.POS, BusinessProductType.COBROS] },
+        status: BusinessProductStatus.ACTIVE,
       },
     });
+    const posSub =
+      desktopSubs.find((s) => s.productType === BusinessProductType.POS) ||
+      desktopSubs.find((s) => s.productType === BusinessProductType.COBROS);
 
-    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE) {
+    if (!posSub) {
+      return;
+    }
+    if (posSub.productType === BusinessProductType.COBROS && user.role === UserRole.VENDEDOR) {
       return;
     }
 
@@ -1858,28 +1863,33 @@ export class PosDevicesService {
       });
     }
 
-    const posSub = await this.prisma.businessProductSubscription.findUnique({
+    // 360a: Aceptar POS o COBROS (si POS está activo, comportamiento idéntico a hoy)
+    const desktopSubs = await this.prisma.businessProductSubscription.findMany({
       where: {
-        businessId_productType: {
-          businessId,
-          productType: BusinessProductType.POS,
-        },
+        businessId,
+        productType: { in: [BusinessProductType.POS, BusinessProductType.COBROS] },
+        status: BusinessProductStatus.ACTIVE,
       },
       select: {
         id: true,
+        productType: true,
         status: true,
         offlineLoginEnabled: true,
         maxOfflineDays: true,
         offlineCapabilities: true,
       },
     });
+    const hasPosActive = desktopSubs.some((s) => s.productType === BusinessProductType.POS);
+    const posSub =
+      desktopSubs.find((s) => s.productType === BusinessProductType.POS) ||
+      desktopSubs.find((s) => s.productType === BusinessProductType.COBROS);
 
-    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE) {
+    if (!posSub) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
         code: 'MODULE_NOT_ENABLED',
-        message: 'El módulo POS no está habilitado para este negocio.',
+        message: 'El módulo POS o NEXOL Cobros no está habilitado para este negocio.',
       });
     }
 
@@ -2002,11 +2012,9 @@ export class PosDevicesService {
       });
     }
 
-    const desktopRoles: UserRole[] = [
-      UserRole.ENCARGADO,
-      UserRole.CAJERO,
-      UserRole.VENDEDOR,
-    ];
+    const desktopRoles: UserRole[] = hasPosActive
+      ? [UserRole.ENCARGADO, UserRole.CAJERO, UserRole.VENDEDOR]
+      : [UserRole.ENCARGADO, UserRole.CAJERO];
 
     const [authorizedUsers, policies] = await Promise.all([
       getBranchAuthorizedUsers(this.prisma, businessId, {
