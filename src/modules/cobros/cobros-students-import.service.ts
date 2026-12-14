@@ -6,12 +6,15 @@ import {
 } from '@nestjs/common';
 import { Prisma, UserRole } from '@prisma/client';
 import { randomUUID } from 'crypto';
+import * as exceljs from 'exceljs';
+import { parse as parseCsv } from 'csv-parse/sync';
 import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
 import {
   COBROS_IMPORT_MAX_ROWS,
   COBROS_STUDENTS_EXPORT_HEADERS,
+  COBROS_STUDENTS_TEMPLATE_HEADERS,
   escapeLikePattern,
   formatStudentCode,
   normalizeCobrosPhone,
@@ -29,8 +32,222 @@ import { buildUtf8BomCsv } from './cobros-csv.util';
 import { CobrosChargesService } from './cobros-charges.service';
 import {
   ExportCobrosStudentsQueryDto,
+  ImportCobrosFileQueryDto,
+  ImportCobrosStudentRowDto,
   ImportCobrosStudentsDto,
 } from './dto/cobros-students-import.dto';
+
+type ImportFieldKey =
+  | 'code'
+  | 'fullName'
+  | 'groupName'
+  | 'section'
+  | 'tutorName'
+  | 'tutorPhone'
+  | 'tutorIdNumber'
+  | 'enrolledAt'
+  | 'notes';
+
+interface HeaderColumnSpec {
+  field: ImportFieldKey;
+  label: string;
+  required: boolean;
+}
+
+interface RawImportRowValues {
+  code: string;
+  fullName: string;
+  groupName: string;
+  section: string;
+  tutorName: string;
+  tutorPhone: string;
+  tutorIdNumber: string;
+  enrolledAt: string;
+  notes: string;
+}
+
+const IMPORT_HEADER_SPECS: Record<string, HeaderColumnSpec> = {
+  [normalizeCobrosText('Código')]: { field: 'code', label: 'Código', required: false },
+  [normalizeCobrosText('Nombre completo')]: {
+    field: 'fullName',
+    label: 'Nombre completo',
+    required: true,
+  },
+  [normalizeCobrosText('Grado')]: { field: 'groupName', label: 'Grado', required: true },
+  [normalizeCobrosText('Sección')]: { field: 'section', label: 'Sección', required: false },
+  [normalizeCobrosText('Nombre del tutor')]: {
+    field: 'tutorName',
+    label: 'Nombre del tutor',
+    required: true,
+  },
+  [normalizeCobrosText('Teléfono del tutor')]: {
+    field: 'tutorPhone',
+    label: 'Teléfono del tutor',
+    required: true,
+  },
+  [normalizeCobrosText('Cédula del tutor')]: {
+    field: 'tutorIdNumber',
+    label: 'Cédula del tutor',
+    required: false,
+  },
+  [normalizeCobrosText('Fecha de ingreso')]: {
+    field: 'enrolledAt',
+    label: 'Fecha de ingreso',
+    required: false,
+  },
+  [normalizeCobrosText('Notas')]: { field: 'notes', label: 'Notas', required: false },
+};
+
+const REQUIRED_IMPORT_FIELDS: HeaderColumnSpec[] = Object.values(IMPORT_HEADER_SPECS).filter(
+  (spec) => spec.required,
+);
+
+const BAD_FILE_MESSAGE =
+  'No se pudo leer el archivo. Guardalo como Excel (.xlsx) y volvé a intentarlo.';
+
+function neutralizeExcelFormula(value: string): string {
+  if (!value) return '';
+  if (/^[\t\r\n]*[=+\-@\t\r]/.test(value)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
+function unwrapExcelCellValue(val: any): any {
+  if (val === null || val === undefined || val instanceof Date) return val;
+  if (typeof val === 'object') {
+    if ('result' in val) {
+      const res = (val as any).result;
+      if (res && typeof res === 'object' && 'error' in res) return '';
+      return res ?? '';
+    }
+    if (Array.isArray((val as any).richText)) {
+      return (val as any).richText.map((r: any) => r?.text ?? '').join('');
+    }
+    if ('text' in val) {
+      return unwrapExcelCellValue((val as any).text);
+    }
+  }
+  return val;
+}
+
+function formatUtcDateToYmd(d: Date): string {
+  const yyyy = String(d.getUTCFullYear()).padStart(4, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function ymdToExcelUtcDate(ymd: string): Date {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d));
+}
+
+function cellValueToCleanString(val: any, isCodeOrPhone = false): string {
+  const unwrapped = unwrapExcelCellValue(val);
+  if (unwrapped === null || unwrapped === undefined) return '';
+  if (typeof unwrapped === 'number') {
+    if (!Number.isFinite(unwrapped)) return '';
+    if (isCodeOrPhone && Number.isInteger(unwrapped)) {
+      return unwrapped.toFixed(0);
+    }
+    return String(unwrapped).trim();
+  }
+  if (unwrapped instanceof Date) {
+    if (Number.isNaN(unwrapped.getTime())) return '';
+    return formatUtcDateToYmd(unwrapped);
+  }
+  if (typeof unwrapped === 'boolean') {
+    return unwrapped ? 'SI' : 'NO';
+  }
+  return String(unwrapped).trim();
+}
+
+function parseDateCellToYmd(val: any): { ymd?: string; rawDisplay: string } {
+  const unwrapped = unwrapExcelCellValue(val);
+  if (unwrapped === null || unwrapped === undefined) {
+    return { ymd: undefined, rawDisplay: '' };
+  }
+
+  if (unwrapped instanceof Date) {
+    if (Number.isNaN(unwrapped.getTime())) {
+      return { ymd: 'fecha inválida', rawDisplay: '' };
+    }
+    const ymd = formatUtcDateToYmd(unwrapped);
+    const [yyyy, mm, dd] = ymd.split('-');
+    return { ymd, rawDisplay: `${dd}/${mm}/${yyyy}` };
+  }
+
+  if (typeof unwrapped === 'number') {
+    if (!Number.isFinite(unwrapped)) {
+      return { ymd: String(unwrapped), rawDisplay: String(unwrapped) };
+    }
+    // Serial de Excel: 1 = 1900-01-01; desde 61 el epoch UTC exacto es 1899-12-30
+    if (unwrapped >= 1 && unwrapped <= 2958465) {
+      const wholeDays = Math.floor(unwrapped);
+      const epochMs =
+        wholeDays < 60
+          ? Date.UTC(1899, 11, 31) + wholeDays * 86_400_000
+          : Date.UTC(1899, 11, 30) + wholeDays * 86_400_000;
+      const d = new Date(epochMs);
+      const ymd = formatUtcDateToYmd(d);
+      const [yyyy, mm, dd] = ymd.split('-');
+      return { ymd, rawDisplay: `${dd}/${mm}/${yyyy}` };
+    }
+    const rawStr = String(unwrapped);
+    return { ymd: rawStr, rawDisplay: rawStr };
+  }
+
+  const trimmed = String(unwrapped).trim();
+  if (!trimmed) {
+    return { ymd: undefined, rawDisplay: '' };
+  }
+
+  // YYYY-MM-DD o YYYY/MM/DD (con o sin ceros a la izquierda)
+  const isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(trimmed);
+  if (isoMatch) {
+    const yyyy = isoMatch[1];
+    const mm = isoMatch[2].padStart(2, '0');
+    const dd = isoMatch[3].padStart(2, '0');
+    return { ymd: `${yyyy}-${mm}-${dd}`, rawDisplay: trimmed };
+  }
+
+  // DD/MM/YYYY, D/M/YYYY, DD-MM-YYYY, D-M-YYYY
+  const dmyMatch = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(trimmed);
+  if (dmyMatch) {
+    const dd = dmyMatch[1].padStart(2, '0');
+    const mm = dmyMatch[2].padStart(2, '0');
+    const yyyy = dmyMatch[3];
+    return { ymd: `${yyyy}-${mm}-${dd}`, rawDisplay: trimmed };
+  }
+
+  // Texto no reconocido: se deja pasar tal cual para que 365a marque el error en esa fila
+  return { ymd: trimmed, rawDisplay: trimmed };
+}
+
+function detectCsvDelimiter(content: string): ',' | ';' {
+  const withoutBom = content.replace(/^\uFEFF/, '');
+  const firstLine = withoutBom
+    .split(/\r?\n/)
+    .find((line) => line.trim().length > 0) ?? '';
+  let inQuotes = false;
+  let commas = 0;
+  let semicolons = 0;
+  for (let i = 0; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (ch === '"') {
+      if (inQuotes && firstLine[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes) {
+      if (ch === ',') commas++;
+      else if (ch === ';') semicolons++;
+    }
+  }
+  return semicolons > commas ? ';' : ',';
+}
 
 function cleanText(val: any): string {
   if (val === null || val === undefined) return '';
@@ -587,11 +804,476 @@ export class CobrosStudentsImportService {
     }
   }
 
+  private async normalizeXlsxBuffer(fileBuffer: Buffer): Promise<Buffer> {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const JSZip = require('jszip');
+    const zip = await JSZip.loadAsync(fileBuffer);
+    let modified = false;
+    for (const [name, entry] of Object.entries<any>(zip.files)) {
+      if (!entry.dir && (name.endsWith('.xml') || name.endsWith('.rels'))) {
+        const content: string = await entry.async('string');
+        const cleaned = content
+          .replace(/^\uFEFF/, '')
+          .replace(/<x:/g, '<')
+          .replace(/<\/x:/g, '</')
+          .replace(/\s+xmlns:x=/g, ' xmlns=');
+        if (cleaned !== content) {
+          zip.file(name, cleaned);
+          modified = true;
+        }
+      }
+    }
+    return modified ? await zip.generateAsync({ type: 'nodebuffer' }) : fileBuffer;
+  }
+
+  private async loadExcelWorkbook(fileBuffer: Buffer): Promise<exceljs.Workbook> {
+    const workbook = new exceljs.Workbook();
+    try {
+      await workbook.xlsx.load(fileBuffer as any);
+      if (workbook.worksheets.length > 0) {
+        return workbook;
+      }
+    } catch {
+      // Fallback para archivos OpenXML con prefijo explícito `x:` o BOM en XML internos
+    }
+    const normalizedBuffer = await this.normalizeXlsxBuffer(fileBuffer);
+    const fallbackWorkbook = new exceljs.Workbook();
+    await fallbackWorkbook.xlsx.load(normalizedBuffer as any);
+    if (fallbackWorkbook.worksheets.length === 0) {
+      throw new Error('Libro sin hojas');
+    }
+    return fallbackWorkbook;
+  }
+
+  private throwBadFile(): never {
+    throw new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'COBROS_IMPORT_BAD_FILE',
+      message: BAD_FILE_MESSAGE,
+    });
+  }
+
   /**
-   * 365a — Exportación completa de alumnos a CSV (sin paginar) con BOM UTF-8,
-   * neutralización de fórmulas y encabezados idénticos a la plantilla de importación + 3 columnas de estado.
+   * 365c — Lee un archivo .xlsx o .csv y lo traduce al formato exacto de 365a
+   * preservando el número real de fila de Excel y los valores originales para `errors-file`.
    */
-  async exportStudentsCsv(
+  private async parseUploadedFileToImportRows(
+    file: Express.Multer.File | undefined,
+  ): Promise<{
+    rows: ImportCobrosStudentRowDto[];
+    rawByRowNumber: Map<number, RawImportRowValues>;
+  }> {
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      this.throwBadFile();
+    }
+
+    const lowerName = (file.originalname || '').toLowerCase().trim();
+    const lowerMime = (file.mimetype || '').toLowerCase().trim();
+
+    if (lowerName.endsWith('.xls') && !lowerName.endsWith('.xlsx')) {
+      this.throwBadFile();
+    }
+
+    const isXlsx =
+      lowerName.endsWith('.xlsx') ||
+      lowerMime.includes('spreadsheetml');
+    const isCsv =
+      !isXlsx &&
+      (lowerName.endsWith('.csv') || lowerMime.includes('csv'));
+
+    if (!isXlsx && !isCsv) {
+      this.throwBadFile();
+    }
+
+    let headerCells: any[] = [];
+    const dataEntries: Array<{ rowNumber: number; cells: any[] }> = [];
+
+    if (isXlsx) {
+      try {
+        const workbook = await this.loadExcelWorkbook(file.buffer);
+        const ws =
+          workbook.worksheets.find(
+            (sheet) => normalizeCobrosText(sheet.name) === 'alumnos',
+          ) ?? workbook.worksheets[0];
+
+        if (!ws) {
+          this.throwBadFile();
+        }
+
+        const headerRow = ws.getRow(1);
+        const maxHeaderCol = Math.max(headerRow.cellCount, ws.columnCount, 0);
+        for (let col = 1; col <= maxHeaderCol; col++) {
+          headerCells.push(unwrapExcelCellValue(headerRow.getCell(col).value));
+        }
+
+        ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+          if (rowNumber === 1) return;
+          const maxCol = Math.max(maxHeaderCol, row.cellCount);
+          const cells: any[] = [];
+          for (let col = 1; col <= maxCol; col++) {
+            cells.push(unwrapExcelCellValue(row.getCell(col).value));
+          }
+          dataEntries.push({ rowNumber, cells });
+        });
+      } catch (err) {
+        if (err instanceof BadRequestException) throw err;
+        this.throwBadFile();
+      }
+    } else {
+      // Validación básica contra binarios renombrados a .csv (PDF, ZIP/XLSX, bytes NUL)
+      const head = file.buffer.subarray(0, 4);
+      if (
+        file.buffer.includes(0) ||
+        (head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04) ||
+        head.toString('ascii') === '%PDF'
+      ) {
+        this.throwBadFile();
+      }
+
+      try {
+        const text = file.buffer.toString('utf8');
+        const delimiter = detectCsvDelimiter(text);
+        const parsed: string[][] = parseCsv(text, {
+          bom: true,
+          delimiter,
+          relax_column_count: true,
+          skip_empty_lines: false,
+        });
+
+        if (!parsed.length) {
+          this.throwBadFile();
+        }
+
+        headerCells = parsed[0] ?? [];
+        for (let i = 1; i < parsed.length; i++) {
+          dataEntries.push({ rowNumber: i + 1, cells: parsed[i] ?? [] });
+        }
+      } catch (err) {
+        if (err instanceof BadRequestException) throw err;
+        this.throwBadFile();
+      }
+    }
+
+    // Mapear encabezados de la fila 1 (normalizados sin tildes/mayúsculas)
+    const fieldToColIndex = new Map<ImportFieldKey, number>();
+    const duplicatedLabels: string[] = [];
+
+    for (let idx = 0; idx < headerCells.length; idx++) {
+      const rawHeader = cellValueToCleanString(headerCells[idx]);
+      if (!rawHeader) continue;
+      const norm = normalizeCobrosText(rawHeader);
+      const spec = IMPORT_HEADER_SPECS[norm];
+      if (!spec) {
+        // Columnas no reconocidas (incluidas Estado, Estado de cuenta, Saldo vencido) se ignoran
+        continue;
+      }
+      if (fieldToColIndex.has(spec.field)) {
+        if (!duplicatedLabels.includes(spec.label)) {
+          duplicatedLabels.push(spec.label);
+        }
+      } else {
+        fieldToColIndex.set(spec.field, idx);
+      }
+    }
+
+    if (duplicatedLabels.length > 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_IMPORT_BAD_HEADERS',
+        message: `El archivo tiene columnas repetidas en el encabezado: ${duplicatedLabels.join(', ')}.`,
+        duplicatedHeaders: duplicatedLabels,
+      });
+    }
+
+    const missingLabels = REQUIRED_IMPORT_FIELDS.filter(
+      (spec) => !fieldToColIndex.has(spec.field),
+    ).map((spec) => spec.label);
+
+    if (missingLabels.length > 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_IMPORT_BAD_HEADERS',
+        message: `Faltan columnas obligatorias en el encabezado: ${missingLabels.join(', ')}.`,
+        missingHeaders: missingLabels,
+      });
+    }
+
+    const getCell = (cells: any[], field: ImportFieldKey): any => {
+      const idx = fieldToColIndex.get(field);
+      if (idx === undefined || idx >= cells.length) return undefined;
+      return cells[idx];
+    };
+
+    const rows: ImportCobrosStudentRowDto[] = [];
+    const rawByRowNumber = new Map<number, RawImportRowValues>();
+
+    for (const entry of dataEntries) {
+      const rawCode = cellValueToCleanString(getCell(entry.cells, 'code'), true);
+      const rawFullName = cellValueToCleanString(getCell(entry.cells, 'fullName'));
+      const rawGroupName = cellValueToCleanString(getCell(entry.cells, 'groupName'));
+      const rawSection = cellValueToCleanString(getCell(entry.cells, 'section'), true);
+      const rawTutorName = cellValueToCleanString(getCell(entry.cells, 'tutorName'));
+      const rawTutorPhone = cellValueToCleanString(
+        getCell(entry.cells, 'tutorPhone'),
+        true,
+      );
+      const rawTutorIdNumber = cellValueToCleanString(
+        getCell(entry.cells, 'tutorIdNumber'),
+        true,
+      );
+      const dateParsed = parseDateCellToYmd(getCell(entry.cells, 'enrolledAt'));
+      const rawNotes = cellValueToCleanString(getCell(entry.cells, 'notes'));
+
+      // Saltar filas completamente vacías en todas las columnas de importación
+      const isEmptyRow =
+        !rawCode &&
+        !rawFullName &&
+        !rawGroupName &&
+        !rawSection &&
+        !rawTutorName &&
+        !rawTutorPhone &&
+        !rawTutorIdNumber &&
+        !dateParsed.rawDisplay &&
+        !rawNotes;
+
+      if (isEmptyRow) continue;
+
+      if (rows.length >= COBROS_IMPORT_MAX_ROWS) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COBROS_IMPORT_TOO_MANY_ROWS',
+          message: `No podés importar más de ${COBROS_IMPORT_MAX_ROWS} alumnos por archivo. Dividilo en archivos de máximo ${COBROS_IMPORT_MAX_ROWS} filas.`,
+        });
+      }
+
+      rawByRowNumber.set(entry.rowNumber, {
+        code: rawCode,
+        fullName: rawFullName,
+        groupName: rawGroupName,
+        section: rawSection,
+        tutorName: rawTutorName,
+        tutorPhone: rawTutorPhone,
+        tutorIdNumber: rawTutorIdNumber,
+        enrolledAt: dateParsed.rawDisplay,
+        notes: rawNotes,
+      });
+
+      rows.push({
+        rowNumber: entry.rowNumber,
+        code: rawCode || undefined,
+        fullName: rawFullName || undefined,
+        groupName: rawGroupName || undefined,
+        section: rawSection || undefined,
+        tutorName: rawTutorName || undefined,
+        tutorPhone: rawTutorPhone || undefined,
+        tutorIdNumber: rawTutorIdNumber || undefined,
+        enrolledAt: dateParsed.ymd,
+        notes: rawNotes || undefined,
+      });
+    }
+
+    if (rows.length === 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_IMPORT_EMPTY',
+        message: 'El archivo no tiene filas de alumnos para importar.',
+      });
+    }
+
+    return { rows, rawByRowNumber };
+  }
+
+  /**
+   * 365c — Plantilla Excel (.xlsx) con hoja "Alumnos" (9 encabezados + 1 fila de ejemplo
+   * usando el primer grado activo del colegio) y hoja "Grados" (catálogo de grados activos).
+   */
+  async generateImportTemplate(
+    businessId: string,
+  ): Promise<{ buffer: Buffer; filename: string }> {
+    const activeGroups = await this.prisma.cobrosGroup.findMany({
+      where: { businessId, isActive: true },
+      select: { name: true, level: true },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+    });
+
+    if (activeGroups.length === 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_NO_GROUPS',
+        message: 'Primero creá los grados en Configuración → Grados y tarifas.',
+      });
+    }
+
+    const todayYmd = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+    const workbook = new exceljs.Workbook();
+    workbook.creator = 'NEXOL Cobros';
+    workbook.created = new Date();
+
+    // Hoja 1: Alumnos
+    const wsAlumnos = workbook.addWorksheet('Alumnos');
+    wsAlumnos.columns = [
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[1], key: 'fullName', width: 30 },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[2], key: 'groupName', width: 22 },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[3], key: 'section', width: 12, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[4], key: 'tutorName', width: 28 },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[5], key: 'tutorPhone', width: 20, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[6], key: 'tutorIdNumber', width: 22, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[7], key: 'enrolledAt', width: 18, style: { numFmt: 'dd/mm/yyyy' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[8], key: 'notes', width: 34 },
+    ];
+    wsAlumnos.getRow(1).font = { bold: true };
+
+    const sampleRow = wsAlumnos.addRow({
+      code: '',
+      fullName: 'María José López',
+      groupName: activeGroups[0].name,
+      section: 'A',
+      tutorName: 'Carlos López',
+      tutorPhone: '8822-3301',
+      tutorIdNumber: '001-120585-0001A',
+      enrolledAt: ymdToExcelUtcDate(todayYmd),
+      notes: 'Fila de ejemplo (podés reemplazarla o borrarla)',
+    });
+    sampleRow.getCell('code').numFmt = '@';
+    sampleRow.getCell('section').numFmt = '@';
+    sampleRow.getCell('tutorPhone').numFmt = '@';
+    sampleRow.getCell('tutorIdNumber').numFmt = '@';
+    sampleRow.getCell('enrolledAt').numFmt = 'dd/mm/yyyy';
+
+    // Hoja 2: Grados
+    const wsGrados = workbook.addWorksheet('Grados');
+    wsGrados.columns = [
+      { header: 'Grado', key: 'name', width: 28 },
+      { header: 'Nivel', key: 'level', width: 24 },
+    ];
+    wsGrados.getRow(1).font = { bold: true };
+    for (const g of activeGroups) {
+      wsGrados.addRow({ name: g.name, level: g.level });
+    }
+
+    const arrayBuf = await workbook.xlsx.writeBuffer();
+    return {
+      buffer: Buffer.from(arrayBuf),
+      filename: 'Plantilla alumnos.xlsx',
+    };
+  }
+
+  /**
+   * 365c — Importación desde archivo .xlsx o .csv delegando el 100% de las validaciones
+   * y la transacción atómica a `importStudents` (365a).
+   */
+  async importStudentsFromFile(
+    businessId: string,
+    file: Express.Multer.File | undefined,
+    query: ImportCobrosFileQueryDto,
+    actor: JwtPayload,
+  ) {
+    const { rows } = await this.parseUploadedFileToImportRows(file);
+    return this.importStudents(
+      businessId,
+      {
+        dryRun: query.dryRun ?? true,
+        generateCharges: query.generateCharges ?? false,
+        rows,
+      },
+      actor,
+    );
+  }
+
+  /**
+   * 365c — Valida el archivo en dryRun y genera un .xlsx con únicamente las filas con error
+   * (`Fila` + 9 columnas originales + `Error`). Si no hay errores responde 400 COBROS_IMPORT_NO_ERRORS.
+   */
+  async buildImportErrorsWorkbook(
+    businessId: string,
+    file: Express.Multer.File | undefined,
+    actor: JwtPayload,
+  ): Promise<{ buffer: Buffer; filename: string }> {
+    const { rows, rawByRowNumber } = await this.parseUploadedFileToImportRows(file);
+    const analysis = (await this.importStudents(
+      businessId,
+      {
+        dryRun: true,
+        generateCharges: false,
+        rows,
+      },
+      actor,
+    )) as {
+      rows: Array<{
+        rowNumber: number;
+        status: 'OK' | 'ERROR';
+        errors: string[];
+      }>;
+    };
+
+    const errorRows = analysis.rows.filter((r) => r.status === 'ERROR');
+    if (errorRows.length === 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_IMPORT_NO_ERRORS',
+        message: 'El archivo no tiene filas con errores.',
+      });
+    }
+
+    const todayYmd = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+    const workbook = new exceljs.Workbook();
+    workbook.creator = 'NEXOL Cobros';
+    workbook.created = new Date();
+
+    const ws = workbook.addWorksheet('Errores');
+    ws.columns = [
+      { header: 'Fila', key: 'rowNumber', width: 10 },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[1], key: 'fullName', width: 30 },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[2], key: 'groupName', width: 22 },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[3], key: 'section', width: 12, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[4], key: 'tutorName', width: 28 },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[5], key: 'tutorPhone', width: 20, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[6], key: 'tutorIdNumber', width: 22, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[7], key: 'enrolledAt', width: 18, style: { numFmt: '@' } },
+      { header: COBROS_STUDENTS_TEMPLATE_HEADERS[8], key: 'notes', width: 30 },
+      { header: 'Error', key: 'error', width: 55 },
+    ];
+    ws.getRow(1).font = { bold: true };
+
+    for (const errRow of errorRows) {
+      const raw = rawByRowNumber.get(errRow.rowNumber);
+      const added = ws.addRow({
+        rowNumber: errRow.rowNumber,
+        code: neutralizeExcelFormula(raw?.code ?? ''),
+        fullName: neutralizeExcelFormula(raw?.fullName ?? ''),
+        groupName: neutralizeExcelFormula(raw?.groupName ?? ''),
+        section: neutralizeExcelFormula(raw?.section ?? ''),
+        tutorName: neutralizeExcelFormula(raw?.tutorName ?? ''),
+        tutorPhone: neutralizeExcelFormula(raw?.tutorPhone ?? ''),
+        tutorIdNumber: neutralizeExcelFormula(raw?.tutorIdNumber ?? ''),
+        enrolledAt: neutralizeExcelFormula(raw?.enrolledAt ?? ''),
+        notes: neutralizeExcelFormula(raw?.notes ?? ''),
+        error: neutralizeExcelFormula(errRow.errors.join('; ')),
+      });
+      added.getCell('code').numFmt = '@';
+      added.getCell('section').numFmt = '@';
+      added.getCell('tutorPhone').numFmt = '@';
+      added.getCell('tutorIdNumber').numFmt = '@';
+      added.getCell('enrolledAt').numFmt = '@';
+    }
+
+    const arrayBuf = await workbook.xlsx.writeBuffer();
+    return {
+      buffer: Buffer.from(arrayBuf),
+      filename: `Errores importación alumnos ${todayYmd}.xlsx`,
+    };
+  }
+
+  private async fetchStudentsForExport(
     businessId: string,
     query: ExportCobrosStudentsQueryDto,
   ) {
@@ -685,6 +1367,86 @@ export class CobrosStudentsImportService {
         if (!query.accountStatus) return true;
         return (accountMap.get(s.id)?.accountStatus ?? 'AL_DIA') === query.accountStatus;
       });
+
+    return { todayYmd, ordered, accountMap };
+  }
+
+  /**
+   * 365a / 365c — Exportación completa de alumnos (sin paginar) en CSV (por defecto)
+   * o Excel real `.xlsx` (`format=xlsx`), con los 12 encabezados exactos y neutralización de fórmulas.
+   */
+  async exportStudents(
+    businessId: string,
+    query: ExportCobrosStudentsQueryDto,
+  ): Promise<
+    | { isCsv: true; isXlsx?: false; filename: string; csvData: string }
+    | { isXlsx: true; isCsv?: false; filename: string; buffer: Buffer }
+  > {
+    const { todayYmd, ordered, accountMap } = await this.fetchStudentsForExport(
+      businessId,
+      query,
+    );
+
+    if (query.format === 'xlsx') {
+      const workbook = new exceljs.Workbook();
+      workbook.creator = 'NEXOL Cobros';
+      workbook.created = new Date();
+
+      const ws = workbook.addWorksheet('Alumnos');
+      ws.columns = [
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[1], key: 'fullName', width: 30 },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[2], key: 'groupName', width: 22 },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[3], key: 'section', width: 12, style: { numFmt: '@' } },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[4], key: 'tutorName', width: 28 },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[5], key: 'tutorPhone', width: 20, style: { numFmt: '@' } },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[6], key: 'tutorIdNumber', width: 22, style: { numFmt: '@' } },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[7], key: 'enrolledAt', width: 18, style: { numFmt: 'dd/mm/yyyy' } },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[8], key: 'notes', width: 32 },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[9], key: 'status', width: 14 },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[10], key: 'accountStatus', width: 18 },
+        { header: COBROS_STUDENTS_EXPORT_HEADERS[11], key: 'overdueAmount', width: 18, style: { numFmt: '0.00' } },
+      ];
+      ws.getRow(1).font = { bold: true };
+
+      for (const s of ordered) {
+        const acc = accountMap.get(s.id) ?? {
+          accountStatus: 'AL_DIA',
+          overdueAmount: 0,
+        };
+        const enrolledYmd = formatDateInTimezone(
+          s.enrolledAt,
+          DEFAULT_BUSINESS_TIMEZONE,
+        );
+        const added = ws.addRow({
+          code: neutralizeExcelFormula(s.code),
+          fullName: neutralizeExcelFormula(s.fullName),
+          groupName: neutralizeExcelFormula(s.group?.name ?? ''),
+          section: neutralizeExcelFormula(s.section ?? ''),
+          tutorName: neutralizeExcelFormula(s.family?.tutorName ?? ''),
+          tutorPhone: neutralizeExcelFormula(s.family?.tutorPhone ?? ''),
+          tutorIdNumber: neutralizeExcelFormula(s.family?.tutorIdNumber ?? ''),
+          enrolledAt: ymdToExcelUtcDate(enrolledYmd),
+          notes: neutralizeExcelFormula(s.notes ?? ''),
+          status: s.status,
+          accountStatus: acc.accountStatus,
+          overdueAmount: acc.overdueAmount,
+        });
+        added.getCell('code').numFmt = '@';
+        added.getCell('section').numFmt = '@';
+        added.getCell('tutorPhone').numFmt = '@';
+        added.getCell('tutorIdNumber').numFmt = '@';
+        added.getCell('enrolledAt').numFmt = 'dd/mm/yyyy';
+        added.getCell('overdueAmount').numFmt = '0.00';
+      }
+
+      const arrayBuf = await workbook.xlsx.writeBuffer();
+      return {
+        isXlsx: true as const,
+        filename: `cobros-alumnos-${todayYmd}.xlsx`,
+        buffer: Buffer.from(arrayBuf),
+      };
+    }
 
     const rows = ordered.map((s) => {
       const acc = accountMap.get(s.id) ?? {

@@ -159,7 +159,7 @@ export const COBROS_MAX_REPORT_DAYS = 400;
 
 export const COBROS_IMPORT_MAX_ROWS = 1000;
 
-export const COBROS_STUDENTS_EXPORT_HEADERS = [
+export const COBROS_STUDENTS_TEMPLATE_HEADERS = [
   'Código',
   'Nombre completo',
   'Grado',
@@ -169,6 +169,10 @@ export const COBROS_STUDENTS_EXPORT_HEADERS = [
   'Cédula del tutor',
   'Fecha de ingreso',
   'Notas',
+] as const;
+
+export const COBROS_STUDENTS_EXPORT_HEADERS = [
+  ...COBROS_STUDENTS_TEMPLATE_HEADERS,
   'Estado',
   'Estado de cuenta',
   'Saldo vencido (C$)',

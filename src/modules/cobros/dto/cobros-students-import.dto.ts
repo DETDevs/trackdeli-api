@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -126,6 +126,33 @@ export class ExportCobrosStudentsQueryDto {
   familyId?: string;
 
   @IsOptional()
-  @IsIn(['csv'], { message: 'El formato de exportación soportado es csv.' })
-  format?: 'csv';
+  @IsIn(['csv', 'xlsx'], {
+    message: 'El formato de exportación debe ser csv o xlsx.',
+  })
+  format?: 'csv' | 'xlsx';
+}
+
+function parseOptionalQueryBoolean({ value }: { value: any }): any {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'boolean') return value;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  return value;
+}
+
+export class ImportCobrosFileQueryDto {
+  @IsOptional()
+  @IsString()
+  businessId?: string;
+
+  @IsOptional()
+  @Transform(parseOptionalQueryBoolean)
+  @IsBoolean({ message: 'dryRun debe ser verdadero o falso.' })
+  dryRun?: boolean;
+
+  @IsOptional()
+  @Transform(parseOptionalQueryBoolean)
+  @IsBoolean({ message: 'generateCharges debe ser verdadero o falso.' })
+  generateCharges?: boolean;
 }
