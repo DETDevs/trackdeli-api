@@ -1345,10 +1345,11 @@ model Sale {
   orderSubAccounts OrderSubAccount[]
   receiptLink      PosReceiptLink?
 
-  // Venta en dos pasos (213a)
+  // Venta en dos pasos (213a) y asignación posterior de vendedor (371a)
   sellerId        String?
   seller          User?            @relation("SellerSales", fields: [sellerId], references: [id])
   sellerName      String?          @db.VarChar(100)
+  sellerChangedAt DateTime?
   presaleTicketId String?          @unique
   presaleTicket   PresaleTicket?   @relation(fields: [presaleTicketId], references: [id])
   needsReview     Boolean          @default(false)
@@ -1393,6 +1394,7 @@ model Sale {
 
   @@index([workshopVehicleId])
   @@index([businessId, customerId])
+  @@index([businessId, sellerId])
   @@index([businessId, status, createdAt])
   @@index([businessId, channel])
   @@index([businessId, pedidosYaSettlementStatus])
@@ -2639,6 +2641,7 @@ model PosPreorder {
   @@unique([businessId, deliveryClientRequestId])
   @@index([businessId, deliveryDate, status])
   @@index([businessId, sellerId, createdAt])
+  @@index([businessId, saleId])
   @@map("pos_preorders")
 }
 

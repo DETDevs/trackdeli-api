@@ -2368,6 +2368,7 @@ WHERE a."customerId" = c."id"
       await this.ensureCobrosChargesSchema();
       await this.ensureCobrosCashAndPaymentsSchema();
       await this.ensureCobrosOperationsAndRolloverSchema();
+      await this.ensureSalesSellerTrackingSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -9419,6 +9420,44 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 364a - Advertencia sincronizando esquema avisos/gastos/reinscripción: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 371a — Seguimiento de cambio de vendedor en ventas (`sellerChangedAt`) e índices de consulta.
+   * DDL aditivo e idempotente dentro de una transacción con advisory lock 340022.
+   */
+  private async ensureSalesSellerTrackingSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340022);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_sales"
+            ADD COLUMN IF NOT EXISTS "sellerChangedAt" TIMESTAMP(3);
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_sales_businessId_sellerId_idx"
+            ON "pos_sales"("businessId", "sellerId");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_preorders_businessId_saleId_idx"
+            ON "pos_preorders"("businessId", "saleId")
+            WHERE "saleId" IS NOT NULL;
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 371a - Columna sellerChangedAt e índices de ventas por vendedor sincronizados',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 371a - Advertencia sincronizando esquema sellerChangedAt: ${err?.message || err}`,
       );
       throw err;
     }

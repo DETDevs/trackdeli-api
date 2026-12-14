@@ -25,6 +25,7 @@ import { UseInterceptors } from "@nestjs/common";
 import { VoidSaleDto } from "./dto/void-sale.dto";
 import { CreateReturnDto } from "./dto/create-return.dto";
 import { UpdateSaleTipDto } from "./dto/update-sale-tip.dto";
+import { UpdateSaleSellerDto } from "./dto/update-sale-seller.dto";
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, PosPermissionsGuard)
@@ -166,6 +167,24 @@ export class SalesController {
     @Query("businessId") qBid?: string,
   ) {
     return this.service.updateSaleTip(id, resolveBusinessId(user, qBid), user.sub, user.role, dto);
+  }
+
+  @Patch(":id/seller")
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @HttpCode(HttpStatus.OK)
+  updateSeller(
+    @Param("id") id: string,
+    @Body() dto: UpdateSaleSellerDto,
+    @CurrentUser() user: JwtPayload,
+    @Query("businessId") qBid?: string,
+  ) {
+    return this.service.updateSaleSeller(
+      id,
+      resolveBusinessId(user, qBid),
+      user.sub,
+      user.role,
+      dto,
+    );
   }
 
   @Get(":id/receipt")
