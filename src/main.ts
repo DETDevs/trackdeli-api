@@ -2,6 +2,7 @@ import './instrument';
 import * as Sentry from '@sentry/nestjs';
 
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { ValidationPipe, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -12,11 +13,12 @@ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import compression = require('compression');
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger: process.env.NODE_ENV === 'production'
       ? ['error', 'warn', 'log']
       : ['error', 'warn', 'log', 'debug', 'verbose'],
   });
+  app.useBodyParser('json', { limit: '2mb' });
 
   const configService = app.get(ConfigService);
 

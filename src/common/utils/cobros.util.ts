@@ -156,3 +156,46 @@ export const COBROS_DEFAULT_EXPENSE_CATEGORIES = [
 ] as const;
 
 export const COBROS_MAX_REPORT_DAYS = 400;
+
+export const COBROS_IMPORT_MAX_ROWS = 1000;
+
+export const COBROS_STUDENTS_EXPORT_HEADERS = [
+  'Código',
+  'Nombre completo',
+  'Grado',
+  'Sección',
+  'Nombre del tutor',
+  'Teléfono del tutor',
+  'Cédula del tutor',
+  'Fecha de ingreso',
+  'Notas',
+  'Estado',
+  'Estado de cuenta',
+  'Saldo vencido (C$)',
+] as const;
+
+/**
+ * Normaliza texto para comparación sin tildes, sin distinción de mayúsculas
+ * y colapsando espacios repetidos.
+ */
+export function normalizeCobrosText(raw?: string | null): string {
+  if (raw === null || raw === undefined) return '';
+  return String(raw)
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+/**
+ * Normaliza teléfono de tutor: conserva solo dígitos y, si queda con 11 dígitos
+ * empezando por 505, quita el prefijo 505 ("+505 8822-3301" === "8822-3301" === "88223301").
+ */
+export function normalizeCobrosPhone(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 11 && digits.startsWith('505')) {
+    return digits.slice(3);
+  }
+  return digits;
+}

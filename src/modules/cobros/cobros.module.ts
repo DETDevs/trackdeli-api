@@ -20,6 +20,7 @@ import { CobrosExpensesService } from './cobros-expenses.service';
 import { CobrosNoticesService } from './cobros-notices.service';
 import { CobrosReportsService } from './cobros-reports.service';
 import { CobrosRolloverService } from './cobros-rollover.service';
+import { CobrosStudentsImportService } from './cobros-students-import.service';
 
 @Module({
   imports: [
@@ -46,6 +47,7 @@ import { CobrosRolloverService } from './cobros-rollover.service';
     CobrosNoticesService,
     CobrosReportsService,
     CobrosRolloverService,
+    CobrosStudentsImportService,
   ],
   exports: [
     CobrosGuard,
@@ -63,6 +65,7 @@ import { CobrosRolloverService } from './cobros-rollover.service';
     CobrosNoticesService,
     CobrosReportsService,
     CobrosRolloverService,
+    CobrosStudentsImportService,
   ],
 })
 export class CobrosModule {}

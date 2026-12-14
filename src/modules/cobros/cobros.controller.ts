@@ -102,6 +102,11 @@ import {
   ApplySchoolYearRolloverDto,
   PreviewSchoolYearRolloverDto,
 } from './dto/cobros-rollover.dto';
+import { CobrosStudentsImportService } from './cobros-students-import.service';
+import {
+  ExportCobrosStudentsQueryDto,
+  ImportCobrosStudentsDto,
+} from './dto/cobros-students-import.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, CobrosGuard, RolesGuard)
@@ -124,6 +129,7 @@ export class CobrosController {
     private readonly noticesService: CobrosNoticesService,
     private readonly reportsService: CobrosReportsService,
     private readonly rolloverService: CobrosRolloverService,
+    private readonly studentsImportService: CobrosStudentsImportService,
   ) {}
 
   private sendJsonOrCsv(result: any, res: Response) {
@@ -341,6 +347,34 @@ export class CobrosController {
     return this.studentsService.findAll(
       resolveBusinessId(user, query.businessId),
       query,
+    );
+  }
+
+  @Get('students/export')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  async exportStudents(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ExportCobrosStudentsQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.studentsImportService.exportStudentsCsv(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+    return this.sendJsonOrCsv(result, res);
+  }
+
+  @Post('students/import')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  importStudents(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: ImportCobrosStudentsDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.studentsImportService.importStudents(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
     );
   }
 

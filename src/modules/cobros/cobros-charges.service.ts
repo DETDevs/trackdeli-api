@@ -363,16 +363,15 @@ export class CobrosChargesService {
   }
 
   /**
-   * 362a (Definición 4): Al crear un alumno ACTIVE, genera automáticamente:
-   * - Sus planes ENROLLMENT activos del año calendario actual en Managua.
-   * - Sus planes MONTHLY activos del año calendario actual cuyo `activeMonths` incluya el mes actual.
-   * Si la fecha de vencimiento calculada ya pasó al momento de crear al alumno,
-   * se ajusta `dueDate = hoy` y se deja nota por inscripción tardía.
+   * 362a (Definición 4) / 365a: Genera automáticamente los cargos iniciales del año/mes actual
+   * en Managua (matrícula + mensualidad del mes en curso) para un lote de alumnos ACTIVE,
+   * ajustando `dueDate = hoy` con nota si la fecha calculada ya pasó.
+   * Reutilizado tanto por el alta individual (`POST /cobros/students`) como por la importación masiva.
    */
-  async generateInitialChargesForNewStudent(
+  async generateInitialChargesForStudentsBatch(
     tx: Prisma.TransactionClient,
     businessId: string,
-    student: {
+    students: Array<{
       id: string;
       groupId: string;
       familyId: string;
@@ -380,11 +379,12 @@ export class CobrosChargesService {
       scholarshipType: string | null;
       scholarshipValue: any;
       scholarshipNote: string | null;
-    },
+    }>,
     actorId: string | null,
     referenceDate: Date = new Date(),
   ): Promise<{ created: number }> {
-    if (student.status !== 'ACTIVE') {
+    const activeStudents = students.filter((s) => s.status === 'ACTIVE');
+    if (activeStudents.length === 0) {
       return { created: 0 };
     }
 
@@ -406,91 +406,132 @@ export class CobrosChargesService {
         },
         orderBy: [{ category: 'asc' }, { name: 'asc' }],
       }),
-      this.computeSiblingOrderMap(businessId, [student.familyId], tx),
+      this.computeSiblingOrderMap(
+        businessId,
+        activeStudents.map((s) => s.familyId),
+        tx,
+      ),
     ]);
 
-    const siblingOrder = siblingOrderMap.get(student.id) ?? null;
-    let created = 0;
-
-    const matchingPlans = plans.filter(
-      (p) => p.groupIds.length === 0 || p.groupIds.includes(student.groupId),
-    );
-
-    // 1. Planes ENROLLMENT del año actual
-    for (const plan of matchingPlans.filter((p) => p.category === 'ENROLLMENT')) {
-      const periodKey = `${currentYear}-MAT`;
-      let dueDateYmd = plan.dueDate
-        ? toManaguaYmd(plan.dueDate)
-        : todayYmd;
-      let notes: string | null = null;
-
-      if (dueDateYmd < todayYmd) {
-        dueDateYmd = todayYmd;
-        notes = 'Vencimiento ajustado al día de matrícula por inscripción tardía.';
-      }
-
-      const inserted = await this.insertPlanChargeIdempotent(tx, {
-        businessId,
-        studentId: student.id,
-        planId: plan.id,
-        category: plan.category,
-        periodKey,
-        concept: buildEnrollmentConcept(plan, currentYear),
-        principalAmount: Number(plan.amount),
-        discountAmount: 0,
-        discountNote: null,
-        dueDateYmd,
-        graceDays: Number(settings.graceDays),
-        settings,
-        notes,
-        createdById: actorId,
-      });
-      if (inserted) created++;
+    if (plans.length === 0) {
+      return { created: 0 };
     }
 
-    // 2. Planes MONTHLY del año actual que incluyan el mes en curso
-    const monthlyPeriodKey = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
-    for (const plan of matchingPlans.filter(
+    const enrollmentPlans = plans.filter((p) => p.category === 'ENROLLMENT');
+    const monthlyPlans = plans.filter(
       (p) => p.frequency === 'MONTHLY' && p.activeMonths.includes(currentMonth),
-    )) {
-      const maxDay = getDaysInMonth(currentYear, currentMonth);
-      const day = Math.min(Math.max(1, Number(plan.dueDay ?? 1)), maxDay);
-      let dueDateYmd = formatYearMonthDay(currentYear, currentMonth, day);
-      let notes: string | null = null;
+    );
+    const monthlyPeriodKey = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
+    const maxDay = getDaysInMonth(currentYear, currentMonth);
 
-      if (dueDateYmd < todayYmd) {
-        dueDateYmd = todayYmd;
-        notes = 'Vencimiento ajustado al día de matrícula por inscripción tardía.';
+    let created = 0;
+
+    for (const student of activeStudents) {
+      const siblingOrder = siblingOrderMap.get(student.id) ?? null;
+
+      // 1. Planes ENROLLMENT del año actual
+      for (const plan of enrollmentPlans) {
+        if (plan.groupIds.length > 0 && !plan.groupIds.includes(student.groupId)) {
+          continue;
+        }
+        const periodKey = `${currentYear}-MAT`;
+        let dueDateYmd = plan.dueDate ? toManaguaYmd(plan.dueDate) : todayYmd;
+        let notes: string | null = null;
+
+        if (dueDateYmd < todayYmd) {
+          dueDateYmd = todayYmd;
+          notes = 'Vencimiento ajustado al día de matrícula por inscripción tardía.';
+        }
+
+        const inserted = await this.insertPlanChargeIdempotent(tx, {
+          businessId,
+          studentId: student.id,
+          planId: plan.id,
+          category: plan.category,
+          periodKey,
+          concept: buildEnrollmentConcept(plan, currentYear),
+          principalAmount: Number(plan.amount),
+          discountAmount: 0,
+          discountNote: null,
+          dueDateYmd,
+          graceDays: Number(settings.graceDays),
+          settings,
+          notes,
+          createdById: actorId,
+        });
+        if (inserted) created++;
       }
 
-      const { discountAmount, discountNote } = computeTuitionDiscounts({
-        category: plan.category,
-        principalAmount: Number(plan.amount),
-        settings,
-        student,
-        siblingOrder,
-      });
+      // 2. Planes MONTHLY del año actual que incluyan el mes en curso
+      for (const plan of monthlyPlans) {
+        if (plan.groupIds.length > 0 && !plan.groupIds.includes(student.groupId)) {
+          continue;
+        }
+        const day = Math.min(Math.max(1, Number(plan.dueDay ?? 1)), maxDay);
+        let dueDateYmd = formatYearMonthDay(currentYear, currentMonth, day);
+        let notes: string | null = null;
 
-      const inserted = await this.insertPlanChargeIdempotent(tx, {
-        businessId,
-        studentId: student.id,
-        planId: plan.id,
-        category: plan.category,
-        periodKey: monthlyPeriodKey,
-        concept: buildMonthlyConcept(plan, currentYear, currentMonth),
-        principalAmount: Number(plan.amount),
-        discountAmount,
-        discountNote,
-        dueDateYmd,
-        graceDays: Number(settings.graceDays),
-        settings,
-        notes,
-        createdById: actorId,
-      });
-      if (inserted) created++;
+        if (dueDateYmd < todayYmd) {
+          dueDateYmd = todayYmd;
+          notes = 'Vencimiento ajustado al día de matrícula por inscripción tardía.';
+        }
+
+        const { discountAmount, discountNote } = computeTuitionDiscounts({
+          category: plan.category,
+          principalAmount: Number(plan.amount),
+          settings,
+          student,
+          siblingOrder,
+        });
+
+        const inserted = await this.insertPlanChargeIdempotent(tx, {
+          businessId,
+          studentId: student.id,
+          planId: plan.id,
+          category: plan.category,
+          periodKey: monthlyPeriodKey,
+          concept: buildMonthlyConcept(plan, currentYear, currentMonth),
+          principalAmount: Number(plan.amount),
+          discountAmount,
+          discountNote,
+          dueDateYmd,
+          graceDays: Number(settings.graceDays),
+          settings,
+          notes,
+          createdById: actorId,
+        });
+        if (inserted) created++;
+      }
     }
 
     return { created };
+  }
+
+  /**
+   * 362a (Definición 4): Al crear un alumno ACTIVE, delega al generador compartido.
+   */
+  async generateInitialChargesForNewStudent(
+    tx: Prisma.TransactionClient,
+    businessId: string,
+    student: {
+      id: string;
+      groupId: string;
+      familyId: string;
+      status: string;
+      scholarshipType: string | null;
+      scholarshipValue: any;
+      scholarshipNote: string | null;
+    },
+    actorId: string | null,
+    referenceDate: Date = new Date(),
+  ): Promise<{ created: number }> {
+    return this.generateInitialChargesForStudentsBatch(
+      tx,
+      businessId,
+      [student],
+      actorId,
+      referenceDate,
+    );
   }
 
   /**
