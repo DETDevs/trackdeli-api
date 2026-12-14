@@ -1255,7 +1255,7 @@ export class CobrosChargesService {
       throw new NotFoundException('El alumno indicado no existe en este negocio.');
     }
 
-    const [charges, siblingOrderMap] = await Promise.all([
+    const [charges, siblingOrderMap, studentPayments] = await Promise.all([
       this.prisma.cobrosCharge.findMany({
         where: {
           businessId,
@@ -1265,6 +1265,21 @@ export class CobrosChargesService {
         orderBy: [{ dueDate: 'asc' }, { createdAt: 'asc' }],
       }),
       this.computeSiblingOrderMap(businessId, [student.familyId]),
+      this.prisma.cobrosPayment.findMany({
+        where: {
+          businessId,
+          studentId: student.id,
+        },
+        include: {
+          tenders: true,
+          allocations: {
+            include: {
+              charge: { select: { id: true, concept: true, periodKey: true, category: true } },
+            },
+          },
+        },
+        orderBy: [{ collectedAt: 'desc' }],
+      }),
     ]);
 
     const freezeDate = resolveStudentFreezeDate(student);
@@ -1343,8 +1358,38 @@ export class CobrosChargesService {
         overdueBalance: fromCents(overdueBalanceCents),
       },
       creditBalance,
-      // Listo para ticket 363a (pagos y recibos)
-      payments: [],
+      payments: studentPayments.map((p) => ({
+        id: p.id,
+        receiptNumber: p.receiptNumber,
+        collectedAt: p.collectedAt,
+        collectedDate: formatDateInTimezone(p.collectedAt, DEFAULT_BUSINESS_TIMEZONE),
+        status: p.status,
+        receivedById: p.receivedById,
+        receivedByName: p.receivedByName ?? null,
+        exchangeRate: Number(p.exchangeRate),
+        totalAppliedNio: fromCents(toCents(p.totalAppliedNio)),
+        creditBalanceUsedNio: fromCents(toCents(p.creditBalanceUsedNio)),
+        changeNio: fromCents(toCents(p.changeNio)),
+        toCreditBalanceNio: fromCents(toCents(p.toCreditBalanceNio)),
+        notes: p.notes ?? null,
+        voidReason: p.voidReason ?? null,
+        tenders: p.tenders.map((t) => ({
+          id: t.id,
+          method: t.method,
+          amount: fromCents(toCents(t.amount)),
+          amountNio: fromCents(toCents(t.amountNio)),
+          reference: t.reference ?? null,
+        })),
+        allocations: p.allocations.map((a) => ({
+          chargeId: a.chargeId,
+          concept: a.charge?.concept ?? null,
+          periodKey: a.charge?.periodKey ?? null,
+          category: a.charge?.category ?? null,
+          principalApplied: fromCents(toCents(a.principalApplied)),
+          lateFeeApplied: fromCents(toCents(a.lateFeeApplied)),
+          lateFeeQuoted: fromCents(toCents(a.lateFeeQuoted)),
+        })),
+      })),
     };
   }
 }

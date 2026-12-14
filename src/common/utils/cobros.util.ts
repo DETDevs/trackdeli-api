@@ -106,3 +106,27 @@ export const COBROS_MONTH_NAMES_ES = [
 ] as const;
 
 export const COBROS_DAILY_CHARGES_CRON_LOCK_ID = 340018;
+
+export const COBROS_CASH_MOVEMENT_TYPES = ['IN', 'OUT'] as const;
+export type CobrosCashMovementType = (typeof COBROS_CASH_MOVEMENT_TYPES)[number];
+
+export const COBROS_CURRENCIES = ['NIO', 'USD'] as const;
+export type CobrosCurrency = (typeof COBROS_CURRENCIES)[number];
+
+export const COBROS_PAYMENT_METHODS = ['CASH_NIO', 'CASH_USD', 'TRANSFER'] as const;
+export type CobrosPaymentMethod = (typeof COBROS_PAYMENT_METHODS)[number];
+
+export const COBROS_PAYMENT_STATUSES = ['COMPLETED', 'VOIDED'] as const;
+export type CobrosPaymentStatus = (typeof COBROS_PAYMENT_STATUSES)[number];
+
+export const COBROS_EXCESS_TARGETS = ['CHANGE', 'CREDIT'] as const;
+export type CobrosExcessTarget = (typeof COBROS_EXCESS_TARGETS)[number];
+
+export function formatCobrosReceiptNumber(prefix: string, num: number): string {
+  const cleanPrefix = (prefix || 'REC').trim().toUpperCase();
+  return `${cleanPrefix}-${String(num).padStart(6, '0')}`;
+}
+
+export function formatSolvencyNumber(num: number): string {
+  return `SOL-${String(num).padStart(4, '0')}`;
+}

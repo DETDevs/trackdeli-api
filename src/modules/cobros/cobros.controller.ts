@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -19,6 +20,8 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos/pos.utils';
 import { PosDevicesService } from '../pos/devices/pos-devices.service';
+import { ExchangeRateService } from '../pos/exchange-rate/exchange-rate.service';
+import { UpdateExchangeRateDto } from '../pos/exchange-rate/dto/update-exchange-rate.dto';
 import { CobrosSettingsService } from './cobros-settings.service';
 import { UpdateCobrosSettingsDto } from './dto/update-cobros-settings.dto';
 import { CobrosGroupsService } from './cobros-groups.service';
@@ -58,6 +61,25 @@ import {
   VoidChargeDto,
   WaiveLateFeeDto,
 } from './dto/cobros-charges.dto';
+import { CobrosCashService } from './cobros-cash.service';
+import {
+  CloseCobrosCashRegisterDto,
+  CreateCobrosCashMovementDto,
+  ListCobrosCashRegistersQueryDto,
+  OpenCobrosCashRegisterDto,
+} from './dto/cobros-cash.dto';
+import { CobrosPaymentsService } from './cobros-payments.service';
+import {
+  CreateCobrosPaymentDto,
+  ListCobrosPaymentsQueryDto,
+  VoidCobrosPaymentDto,
+} from './dto/cobros-payments.dto';
+import { CobrosSolvencyService } from './cobros-solvency.service';
+import {
+  CreateSolvencyCertificateDto,
+  ListSolvencyCertificatesQueryDto,
+  StudentSolvencyQueryDto,
+} from './dto/cobros-solvency.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, CobrosGuard, RolesGuard)
@@ -66,12 +88,16 @@ export class CobrosController {
   constructor(
     private readonly settingsService: CobrosSettingsService,
     private readonly posDevicesService: PosDevicesService,
+    private readonly exchangeRateService: ExchangeRateService,
     private readonly groupsService: CobrosGroupsService,
     private readonly plansService: CobrosPlansService,
     private readonly familiesService: CobrosFamiliesService,
     private readonly studentsService: CobrosStudentsService,
     private readonly chargesService: CobrosChargesService,
     private readonly chargesSchedulerService: CobrosChargesSchedulerService,
+    private readonly cashService: CobrosCashService,
+    private readonly paymentsService: CobrosPaymentsService,
+    private readonly solvencyService: CobrosSolvencyService,
   ) {}
 
   // ── Políticas de NEXOL Cobros ───────────────────────────────────────────
@@ -113,6 +139,42 @@ export class CobrosController {
       deviceId,
       deviceSecret,
     );
+  }
+
+  // ── Tasa de cambio (reutiliza ExchangeRateService sin PosGuard) ─────────
+
+  @Get('exchange-rate')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  async getExchangeRate(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    const rate = await this.exchangeRateService.getCurrentRate(
+      resolveBusinessId(user, qBid),
+    );
+    return {
+      ...rate,
+      isDefault: rate.source === 'OFICIAL' && !rate.setById,
+    };
+  }
+
+  @Put('exchange-rate')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async updateExchangeRate(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: UpdateExchangeRateDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    const updated = await this.exchangeRateService.updateRate(
+      resolveBusinessId(user, qBid),
+      dto,
+      user.sub,
+      user.role,
+    );
+    return {
+      ...updated,
+      isDefault: false,
+    };
   }
 
   // ── Grados (cobros_groups) ──────────────────────────────────────────────
@@ -230,7 +292,7 @@ export class CobrosController {
     return this.familiesService.update(resolveBusinessId(user, qBid), id, dto);
   }
 
-  // ── Alumnos (cobros_students) ───────────────────────────────────────────
+  // ── Alumnos (cobros_students) + estado de cuenta + solvencia ────────────
 
   @Get('students')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
@@ -255,6 +317,36 @@ export class CobrosController {
       resolveBusinessId(user, query.businessId),
       id,
       query.asOf,
+    );
+  }
+
+  @Get('students/:id/solvency')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getStudentSolvency(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query() query: StudentSolvencyQueryDto,
+  ) {
+    return this.solvencyService.getStudentSolvency(
+      resolveBusinessId(user, query.businessId),
+      id,
+      query.asOf,
+    );
+  }
+
+  @Post('students/:id/solvency-certificates')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  issueSolvencyCertificate(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: CreateSolvencyCertificateDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.solvencyService.issueCertificate(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
     );
   }
 
@@ -350,10 +442,6 @@ export class CobrosController {
     );
   }
 
-  /**
-   * Ejecución manual del cron diario de cargos: solo SUPERADMIN y exige `businessId`.
-   * Corre únicamente para ese negocio (nunca para todos) y deja registro en auditoría.
-   */
   @Post('charges/run-daily-cron')
   @Roles(UserRole.SUPERADMIN)
   runDailyCronForBusiness(
@@ -398,6 +486,146 @@ export class CobrosController {
       id,
       dto,
       user,
+    );
+  }
+
+  // ── Caja propia de NEXOL Cobros (/cobros/cash) ──────────────────────────
+
+  @Get('cash/current')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getCurrentCash(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.cashService.getCurrent(resolveBusinessId(user, qBid));
+  }
+
+  @Post('cash/open')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  openCash(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: OpenCobrosCashRegisterDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.cashService.open(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Post('cash/movements')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  addCashMovement(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosCashMovementDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.cashService.addMovement(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Post('cash/close')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  closeCash(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CloseCobrosCashRegisterDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.cashService.close(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Get('cash/registers')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listCashRegisters(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosCashRegistersQueryDto,
+  ) {
+    return this.cashService.listRegisters(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Get('cash/registers/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getCashRegisterDetail(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.cashService.getRegisterDetail(resolveBusinessId(user, qBid), id);
+  }
+
+  // ── Pagos y recibos (/cobros/payments) ──────────────────────────────────
+
+  @Post('payments')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  createPayment(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosPaymentDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.paymentsService.create(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Get('payments')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listPayments(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosPaymentsQueryDto,
+  ) {
+    return this.paymentsService.findAll(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('payments/:id/void')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  voidPayment(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: VoidCobrosPaymentDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.paymentsService.voidPayment(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+    );
+  }
+
+  @Get('payments/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getPayment(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.paymentsService.findOne(resolveBusinessId(user, qBid), id);
+  }
+
+  // ── Historial de constancias de solvencia ───────────────────────────────
+
+  @Get('solvency-certificates')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listSolvencyCertificates(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListSolvencyCertificatesQueryDto,
+  ) {
+    return this.solvencyService.listCertificates(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Get('solvency-certificates/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getSolvencyCertificate(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.solvencyService.getCertificateById(
+      resolveBusinessId(user, qBid),
+      id,
     );
   }
 }
