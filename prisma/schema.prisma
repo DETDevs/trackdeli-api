@@ -1139,6 +1139,8 @@ model Category {
   warrantyUnit           String?   @db.VarChar(10)
   warrantyTerms          String?   @db.Text
   warrantyRequiresSerial Boolean   @default(false)
+  // 373a - Farmacia: true propone MEDICINE, false propone SUPPLY al crear productos en esta categoría
+  isMedicineCategory     Boolean   @default(true)
   products         Product[]
   createdAt   DateTime  @default(now())
 
@@ -1217,6 +1219,9 @@ model Product {
   warrantyUnit           String?   @db.VarChar(10)
   warrantyTerms          String?   @db.Text
   warrantyRequiresSerial Boolean?
+
+  // 373a - Farmacia: 'MEDICINE' | 'SUPPLY' (null en rubros que no son farmacia)
+  pharmacyItemType       String?   @db.VarChar(20)
 
   parentProductId String?
   parentProduct   Product?  @relation("ProductVariants", fields: [parentProductId], references: [id], onDelete: Cascade)

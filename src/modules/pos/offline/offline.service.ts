@@ -1863,6 +1863,7 @@ export class OfflineService {
           warrantyTerms: (p as any).warrantyTerms ?? null,
           warrantyRequiresSerial: (p as any).warrantyRequiresSerial ?? null,
           effectiveWarranty: resolveEffectiveWarranty(p as any, p.category as any),
+          pharmacyItemType: (p as any).pharmacyItemType ?? null,
           soldQty30d: soldMap.get(p.id) ?? 0,
           ...(business?.tracksBatches
             ? {

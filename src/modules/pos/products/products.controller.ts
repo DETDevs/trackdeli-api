@@ -125,6 +125,7 @@ export class ProductsController {
     @Query("expiryMonth") expiryMonth?: string,
     @Query("sort") sort?: string,
     @Query("groupVariants") groupVariants?: string,
+    @Query("pharmacyItemType") pharmacyItemType?: string,
   ) {
     return this.service.findAll(
       resolveBusinessId(user, qBid),
@@ -140,6 +141,7 @@ export class ProductsController {
         expiryMonth,
         sort,
         groupVariants: groupVariants === "true" || groupVariants === "1",
+        pharmacyItemType,
       },
       user.role,
     );

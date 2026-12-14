@@ -14,6 +14,15 @@ import {
   parseAndValidateExpiryDate,
   validateExpiryDate,
 } from '../../../common/utils/expiry-date.util';
+import {
+  applySupplyAttributesSanitization,
+  inferIsMedicineCategoryFromName,
+  isPharmacyIndustry,
+  parsePharmacyItemType,
+  PHARMACY_CLINICAL_FIELD_KEYS,
+  PharmacyItemType,
+  resolvePharmacyItemTypeForCategory,
+} from './product-industry-rules.util';
 
 export interface ImportTarget {
   id: string;
@@ -301,7 +310,20 @@ export class ProductsImportService {
       t.id === 'unit' ? { ...t, options: activeUnitCodes } : t,
     );
 
-    return [...coreTargets, ...batchTargets, ...dynamicTargets];
+    const pharmacyTargets: ImportTarget[] = isPharmacy
+      ? [
+          {
+            id: 'pharmacyItemType',
+            label: 'Medicamento o insumo',
+            kind: 'core',
+            dataType: 'SELECT',
+            options: ['Medicamento', 'Insumo'],
+            required: false,
+          },
+        ]
+      : [];
+
+    return [...coreTargets, ...pharmacyTargets, ...batchTargets, ...dynamicTargets];
   }
 
   async analyzeFile(businessId: string, fileBuffer: Buffer, mimetype: string, originalname: string): Promise<AnalyzeResult> {
@@ -374,6 +396,13 @@ export class ProductsImportService {
 
     const aliases: Record<string, string[]> = {
       type: ['tipo de producto', 'tipo de item', 'producto o servicio', 'producto/servicio'],
+      pharmacyItemType: [
+        'medicamento o insumo',
+        'medicamento/insumo',
+        'tipo farmacia',
+        'tipo medicamento',
+        'tipo insumo',
+      ],
       sendToKitchen: ['enviar a cocina'],
       name: ['nombre', 'producto', 'articulo', 'item', 'descripcion corta'],
       price: ['precio', 'p. venta', 'pvp', 'precio venta', 'price'],
@@ -633,6 +662,13 @@ export class ProductsImportService {
               rowError = `Columna '${h}': usá PRODUCTO o SERVICIO.`;
               break;
             }
+          } else if (tgt.id === 'pharmacyItemType') {
+            const parsed = parsePharmacyItemType(valStr);
+            if (!parsed.valid) {
+              rowError = `Columna '${h}': usá Medicamento o Insumo.`;
+              break;
+            }
+            parsedVal = parsed.value;
           } else if (tgt.dataType === 'NUMBER') {
             parsedVal = this.parseTolerantNumber(valStr);
             if (isNaN(parsedVal)) {
@@ -900,14 +936,25 @@ export class ProductsImportService {
         }
       }
 
+      const isPharmacyBiz = isPharmacyIndustry(business?.industry?.code);
+      let resolvedCategory: { id?: string; isMedicineCategory?: boolean | null } | null = null;
       if (payload.core.categoryId && typeof payload.core.categoryId === 'string') {
         const catName = payload.core.categoryId.trim();
         const catNorm = this.normalizeStr(catName);
         let cat = categoryByName.get(catNorm);
         if (!cat && !dryRun) {
-          cat = await this.prisma.category.create({ data: { businessId, name: catName } });
+          cat = await this.prisma.category.create({
+            data: {
+              businessId,
+              name: catName,
+              ...(isPharmacyBiz ? { isMedicineCategory: inferIsMedicineCategoryFromName(catName) } : {}),
+            },
+          });
           categoryByName.set(catNorm, cat);
         }
+        resolvedCategory = cat
+          ? (cat as any)
+          : { isMedicineCategory: isPharmacyBiz ? inferIsMedicineCategoryFromName(catName) : true };
         payload.core.categoryId = cat?.id || null;
       }
 
@@ -952,9 +999,88 @@ export class ProductsImportService {
 
       try {
         const existingAttrs = existing ? (typeof existing.attributes === 'object' ? existing.attributes : {}) : {};
-        const mergedAttrs = this.productsService.validateAttributesSync(payload.dynamic, existingAttrs, activeFieldMap, inactiveFieldMap);
+        const effectiveRowProductType = (payload.core.type || existing?.type || 'PRODUCT').trim().toUpperCase();
+
+        // 373a: Resolver tipo de producto de farmacia (MEDICINE | SUPPLY); ignorar en otros rubros
+        let rowPharmacyType: PharmacyItemType | null = null;
+        if (isPharmacyBiz && effectiveRowProductType === 'PRODUCT') {
+          const explicitRowType = (payload.core.pharmacyItemType as PharmacyItemType | null | undefined) ?? null;
+          if (existing) {
+            const existingCat = existing.categoryId
+              ? Array.from(categoryByName.values()).find((c: any) => c.id === existing.categoryId) || null
+              : null;
+            rowPharmacyType =
+              explicitRowType ??
+              ((existing as any).pharmacyItemType as PharmacyItemType | null) ??
+              resolvePharmacyItemTypeForCategory(resolvedCategory || existingCat);
+            if (payload.core.pharmacyItemType !== undefined) {
+              payload.core.pharmacyItemType = rowPharmacyType;
+            }
+          } else {
+            rowPharmacyType = explicitRowType ?? resolvePharmacyItemTypeForCategory(resolvedCategory);
+            payload.core.pharmacyItemType = rowPharmacyType;
+          }
+        } else {
+          delete payload.core.pharmacyItemType;
+        }
+
+        const isRowSupply = isPharmacyBiz && effectiveRowProductType === 'PRODUCT' && rowPharmacyType === 'SUPPLY';
+        const dynamicInput = isRowSupply
+          ? applySupplyAttributesSanitization({
+              ...(existingAttrs as Record<string, any>),
+              ...payload.dynamic,
+            })
+          : payload.dynamic;
+        const rowExemptKeys =
+          isPharmacyBiz && effectiveRowProductType === 'PRODUCT'
+            ? PHARMACY_CLINICAL_FIELD_KEYS
+            : undefined;
+        const mergedAttrs = this.productsService.validateAttributesSync(
+          dynamicInput,
+          existingAttrs,
+          activeFieldMap,
+          inactiveFieldMap,
+          rowExemptKeys,
+        );
 
         if (existing) {
+          if (
+            isPharmacyBiz &&
+            effectiveRowProductType === 'PRODUCT' &&
+            rowPharmacyType === 'MEDICINE'
+          ) {
+            const switchedToMed = (existing as any).pharmacyItemType !== 'MEDICINE';
+            const missingInUpdate: { column: string; label: string }[] = [];
+            if (
+              (switchedToMed || payload.dynamic.laboratorio !== undefined) &&
+              (!mergedAttrs?.laboratorio || !String(mergedAttrs.laboratorio).trim())
+            ) {
+              missingInUpdate.push({ column: 'laboratorio', label: 'Laboratorio' });
+            }
+            if (
+              (switchedToMed || payload.dynamic.presentacion !== undefined) &&
+              (!mergedAttrs?.presentacion || !String(mergedAttrs.presentacion).trim())
+            ) {
+              missingInUpdate.push({ column: 'presentacion', label: 'Presentación' });
+            }
+            if (
+              (switchedToMed || payload.dynamic.principio_activo !== undefined) &&
+              (!mergedAttrs?.principio_activo || !String(mergedAttrs.principio_activo).trim())
+            ) {
+              missingInUpdate.push({ column: 'principio_activo', label: 'Principio activo' });
+            }
+            if (missingInUpdate.length > 0) {
+              for (const m of missingInUpdate) {
+                result.errors.push({
+                  row: rowNum,
+                  column: m.column,
+                  message: `El campo '${m.label}' es obligatorio para medicamentos.`,
+                });
+              }
+              continue;
+            }
+          }
+
           const coreUpdate = { ...payload.core };
           // Check stock diff
           let stockDiff = 0;
@@ -980,24 +1106,26 @@ export class ProductsImportService {
             toUpdate.push({ id: existing.id, rowNum, data: { ...coreUpdate, attributes: mergedAttrs }, stockDiff, oldStock: currentStockNum, lotNumber, expiryDate });
           }
         } else {
-          if (business?.industry?.code === 'farmacia') {
+          if (isPharmacyBiz) {
             if (!payload.core.unit) {
               payload.core.unit = 'UND';
             }
-            const productType = (payload.core.type || 'PRODUCT').trim().toUpperCase();
+            const productType = effectiveRowProductType;
             if (productType === 'PRODUCT') {
-              const missingInRow: { column: string; label: string }[] = [];
+              const missingInRow: { column: string; label: string; clinical?: boolean }[] = [];
               if (!payload.core.name || !String(payload.core.name).trim()) {
                 missingInRow.push({ column: 'name', label: 'Nombre' });
               }
-              if (!mergedAttrs?.laboratorio || !String(mergedAttrs.laboratorio).trim()) {
-                missingInRow.push({ column: 'laboratorio', label: 'Laboratorio' });
-              }
-              if (!mergedAttrs?.presentacion || !String(mergedAttrs.presentacion).trim()) {
-                missingInRow.push({ column: 'presentacion', label: 'Presentación' });
-              }
-              if (!mergedAttrs?.principio_activo || !String(mergedAttrs.principio_activo).trim()) {
-                missingInRow.push({ column: 'principio_activo', label: 'Principio activo' });
+              if (rowPharmacyType !== 'SUPPLY') {
+                if (!mergedAttrs?.laboratorio || !String(mergedAttrs.laboratorio).trim()) {
+                  missingInRow.push({ column: 'laboratorio', label: 'Laboratorio', clinical: true });
+                }
+                if (!mergedAttrs?.presentacion || !String(mergedAttrs.presentacion).trim()) {
+                  missingInRow.push({ column: 'presentacion', label: 'Presentación', clinical: true });
+                }
+                if (!mergedAttrs?.principio_activo || !String(mergedAttrs.principio_activo).trim()) {
+                  missingInRow.push({ column: 'principio_activo', label: 'Principio activo', clinical: true });
+                }
               }
               if (
                 business?.useListPrice &&
@@ -1026,7 +1154,9 @@ export class ProductsImportService {
                   result.errors.push({
                     row: rowNum,
                     column: m.column,
-                    message: `El campo '${m.label}' es obligatorio para el rubro farmacia`,
+                    message: m.clinical
+                      ? `El campo '${m.label}' es obligatorio para medicamentos.`
+                      : `El campo '${m.label}' es obligatorio para el rubro farmacia.`,
                   });
                 }
                 continue;
@@ -1266,12 +1396,24 @@ export class ProductsImportService {
           { id: 'expiryDate', label: 'Fecha de Vencimiento', kind: 'core', dataType: 'DATE', required: false },
         ]
         : [];
+      const pharmacyTargets: ImportTarget[] = ind.code === 'farmacia'
+        ? [
+          {
+            id: 'pharmacyItemType',
+            label: 'Medicamento o insumo',
+            kind: 'core',
+            dataType: 'SELECT',
+            options: ['Medicamento', 'Insumo'],
+            required: false,
+          },
+        ]
+        : [];
       targets = [...filterCoreTargets({
         isPharmacy: ind.code === 'farmacia',
         isRestaurant: ind.posVertical === 'RESTAURANTE',
         useListPrice: false,
         wholesaleEnabled: false,
-      }), ...batchTargets, ...ind.fieldTemplates.map(f => ({
+      }), ...pharmacyTargets, ...batchTargets, ...ind.fieldTemplates.map(f => ({
         id: f.key, label: f.label, kind: 'dynamic' as const, dataType: f.dataType, required: f.required, options: f.options as string[]
       }))];
     } else {
@@ -1281,11 +1423,15 @@ export class ProductsImportService {
     // Set columns
     ws.columns = targets.map(t => ({ header: t.label, key: t.id, width: 20 }));
 
-    // Add sample row
+    const isPharmacyTemplate = targets.some((t) => t.id === 'pharmacyItemType');
+
+    // Add sample row(s)
     const sampleRow: any = {};
     for (const t of targets) {
-      if (t.id === 'name') sampleRow[t.id] = 'Producto de ejemplo';
+      if (t.id === 'name') sampleRow[t.id] = isPharmacyTemplate ? 'Amoxicilina 500 mg' : 'Producto de ejemplo';
       else if (t.id === 'type') sampleRow[t.id] = 'PRODUCTO';
+      else if (t.id === 'pharmacyItemType') sampleRow[t.id] = 'Medicamento';
+      else if (t.id === 'categoryId' && isPharmacyTemplate) sampleRow[t.id] = 'Antibióticos';
       else if (t.id === 'unit') sampleRow[t.id] = 'UND';
       else if (t.id === 'minStock') sampleRow[t.id] = 5;
       else if (t.id === 'sku') sampleRow[t.id] = "'10001"; // Prefix with quote to avoid number format
@@ -1301,6 +1447,10 @@ export class ProductsImportService {
       else if (t.id === 'stock') sampleRow[t.id] = 10;
       else if (t.id === 'lotNumber') sampleRow[t.id] = 'LT-2026-001';
       else if (t.id === 'expiryDate') sampleRow[t.id] = '2026-12-31';
+      else if (isPharmacyTemplate && t.id === 'laboratorio') sampleRow[t.id] = 'Bayer';
+      else if (isPharmacyTemplate && t.id === 'principio_activo') sampleRow[t.id] = 'Amoxicilina';
+      else if (isPharmacyTemplate && t.id === 'presentacion') sampleRow[t.id] = 'Caja x 10 cápsulas';
+      else if (isPharmacyTemplate && t.id === 'requiere_receta') sampleRow[t.id] = 'SI';
       else if (t.dataType === 'BOOLEAN') sampleRow[t.id] = 'SI';
       else if (t.dataType === 'NUMBER') sampleRow[t.id] = 1;
       else if (t.dataType === 'DATE') sampleRow[t.id] = '2026-10-01';
@@ -1308,6 +1458,33 @@ export class ProductsImportService {
       else if (t.dataType === 'TEXT') sampleRow[t.id] = 'Texto de ejemplo';
     }
     ws.addRow(sampleRow);
+
+    if (isPharmacyTemplate) {
+      const supplyRow: any = {};
+      for (const t of targets) {
+        if (t.id === 'name') supplyRow[t.id] = 'Jeringa 5 ml';
+        else if (t.id === 'type') supplyRow[t.id] = 'PRODUCTO';
+        else if (t.id === 'pharmacyItemType') supplyRow[t.id] = 'Insumo';
+        else if (t.id === 'categoryId') supplyRow[t.id] = 'Insumos médicos';
+        else if (t.id === 'unit') supplyRow[t.id] = 'UND';
+        else if (t.id === 'minStock') supplyRow[t.id] = 10;
+        else if (t.id === 'sku') supplyRow[t.id] = "'10002";
+        else if (t.id === 'barcode') supplyRow[t.id] = "'123456789013";
+        else if (t.id === 'price') supplyRow[t.id] = 15.00;
+        else if (t.id === 'cost') supplyRow[t.id] = 8.00;
+        else if (t.id === 'listPrice') supplyRow[t.id] = 18.00;
+        else if (t.id === 'taxable') supplyRow[t.id] = 'NO';
+        else if (t.id === 'trackStock' || t.id === 'taxIncluded' || t.id === 'isActive') supplyRow[t.id] = 'SI';
+        else if (t.id === 'stock') supplyRow[t.id] = 50;
+        else if (t.id === 'lotNumber') supplyRow[t.id] = 'LT-2026-002';
+        else if (t.id === 'expiryDate') supplyRow[t.id] = '2028-06-30';
+        else if (t.id === 'laboratorio') supplyRow[t.id] = '';
+        else if (t.id === 'principio_activo') supplyRow[t.id] = '';
+        else if (t.id === 'presentacion') supplyRow[t.id] = '';
+        else if (t.id === 'requiere_receta') supplyRow[t.id] = 'NO';
+      }
+      ws.addRow(supplyRow);
+    }
 
     // Help Sheet
     wsHelp.columns = [
@@ -1327,6 +1504,7 @@ export class ProductsImportService {
       else if (t.id === 'markupPct') desc = 'Margen de ganancia sobre costo en % (opcional, ej. 25).';
       else if (t.id === 'taxable') desc = 'Aplica 15% de IVA sobre precio de venta (SI o NO, defecto NO).';
       else if (t.id === 'type') desc = 'PRODUCTO (controla inventario) o SERVICIO (no controla inventario). Defecto PRODUCTO.';
+      else if (t.id === 'pharmacyItemType') desc = 'Medicamento (laboratorio, principio activo y presentación obligatorios) o Insumo (opcionales, venta libre). Si queda vacía, se asigna según la categoría.';
       else if (t.id === 'sendToKitchen') desc = 'Si el producto se manda a cocina al pedirlo (SI o NO, defecto SI).';
       else if (t.id === 'lotNumber') desc = 'Número o código de lote (opcional). Si se omite y hay existencias, se asignará al lote INICIAL.';
       else if (t.id === 'expiryDate') desc = 'Fecha de vencimiento en formato AAAA-MM-DD o serial de Excel (opcional).';
@@ -1383,6 +1561,7 @@ export class ProductsImportService {
             row[t.id] = exp ? (exp instanceof Date ? exp.toISOString().split('T')[0] : String(exp).split('T')[0]) : '';
           }
           else if (t.id === 'type') row[t.id] = (p as any).type === 'SERVICE' ? 'SERVICIO' : 'PRODUCTO';
+          else if (t.id === 'pharmacyItemType') row[t.id] = (p as any).pharmacyItemType === 'SUPPLY' ? 'Insumo' : (p as any).pharmacyItemType === 'MEDICINE' ? 'Medicamento' : '';
           else if (t.id === 'trackStock' || t.id === 'taxIncluded' || t.id === 'isActive' || t.id === 'taxable' || t.id === 'sendToKitchen') {
             row[t.id] = (p as any)[t.id] ? 'SI' : 'NO';
           } else if (t.id === 'stock' || t.id === 'minStock' || t.id === 'maxStock' || t.id === 'wholesalePrice' || t.id === 'wholesaleMinQty') {

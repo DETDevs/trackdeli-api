@@ -1,5 +1,108 @@
 import { BadRequestException } from '@nestjs/common';
 
+export type PharmacyItemType = 'MEDICINE' | 'SUPPLY';
+export const PHARMACY_ITEM_TYPES: readonly PharmacyItemType[] = ['MEDICINE', 'SUPPLY'] as const;
+
+export const PHARMACY_CLINICAL_FIELD_KEYS = new Set<string>([
+  'laboratorio',
+  'principio_activo',
+  'presentacion',
+]);
+
+export const NON_MEDICINE_CATEGORY_KEYWORDS = [
+  'insumo',
+  'material',
+  'curacion',
+  'higiene',
+  'cuidado personal',
+  'cosmetico',
+  'bebe',
+  'panal',
+  'equipo',
+  'accesorio',
+] as const;
+
+export function isPharmacyIndustry(industryCode: string | undefined | null): boolean {
+  return (industryCode || '').trim().toLowerCase() === 'farmacia';
+}
+
+export function normalizeTextForMatch(raw: string | undefined | null): string {
+  if (!raw) return '';
+  return String(raw)
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function inferIsMedicineCategoryFromName(name: string | undefined | null): boolean {
+  const norm = normalizeTextForMatch(name);
+  if (!norm) return true;
+  return !NON_MEDICINE_CATEGORY_KEYWORDS.some((kw) => norm.includes(kw));
+}
+
+export function resolvePharmacyItemTypeForCategory(
+  category?: { isMedicineCategory?: boolean | null } | null,
+): PharmacyItemType {
+  return category?.isMedicineCategory === false ? 'SUPPLY' : 'MEDICINE';
+}
+
+export function parsePharmacyItemType(
+  raw: unknown,
+): { provided: boolean; value: PharmacyItemType | null; valid: boolean } {
+  if (raw === undefined || raw === null) {
+    return { provided: false, value: null, valid: true };
+  }
+  const str = String(raw).trim();
+  if (!str) {
+    return { provided: false, value: null, valid: true };
+  }
+  const norm = normalizeTextForMatch(str);
+  if (norm === 'medicine' || norm === 'medicamento' || norm === 'medicamentos') {
+    return { provided: true, value: 'MEDICINE', valid: true };
+  }
+  if (
+    norm === 'supply' ||
+    norm === 'insumo' ||
+    norm === 'insumos' ||
+    norm === 'insumo o articulo' ||
+    norm === 'articulo' ||
+    norm === 'articulos'
+  ) {
+    return { provided: true, value: 'SUPPLY', valid: true };
+  }
+  return { provided: true, value: null, valid: false };
+}
+
+export function parsePharmacyItemTypeOrThrow(raw: unknown): PharmacyItemType | null {
+  const parsed = parsePharmacyItemType(raw);
+  if (!parsed.valid) {
+    throw new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'INVALID_PHARMACY_ITEM_TYPE',
+      message: 'El tipo de producto de farmacia debe ser MEDICINE (Medicamento) o SUPPLY (Insumo).',
+    });
+  }
+  return parsed.value;
+}
+
+/**
+ * Para insumos de farmacia (SUPPLY): principio_activo se guarda vacío y requiere_receta siempre en false.
+ * No toca laboratorio ni presentacion (son opcionales).
+ */
+export function applySupplyAttributesSanitization(
+  attrs: Record<string, any> | undefined | null,
+): Record<string, any> {
+  const next: Record<string, any> =
+    attrs && typeof attrs === 'object' && !Array.isArray(attrs) ? { ...attrs } : {};
+  next.principio_activo = '';
+  next.requiere_receta = false;
+  delete next.activeIngredient;
+  delete next.active_ingredient;
+  return next;
+}
+
 export interface RequiredFieldDef {
   key: string;
   aliases?: string[];
@@ -115,6 +218,9 @@ export function isFieldValueValid(val: any, rule: RequiredFieldDef, supplierVali
 
 export interface IndustryValidationOptions {
   useListPrice?: boolean;
+  pharmacyItemType?: PharmacyItemType | null;
+  existingProduct?: any;
+  switchedToMedicine?: boolean;
 }
 
 /**
@@ -141,25 +247,35 @@ export function validateProductCreationForIndustry(
   normalizePharmacyAttributes(dto);
 
   const useListPrice = Boolean(options?.useListPrice);
+  const isSupply = normIndustry === 'farmacia' && options?.pharmacyItemType === 'SUPPLY';
   const missingFields: string[] = [];
+  const missingLabels: string[] = [];
 
   for (const rule of rules) {
     if (rule.key === 'listPrice' && !useListPrice) {
+      continue;
+    }
+    if (isSupply && PHARMACY_CLINICAL_FIELD_KEYS.has(rule.key)) {
       continue;
     }
     const val = getFieldValue(dto, rule);
     const isValid = isFieldValueValid(val, rule, supplierValid);
     if (!isValid) {
       missingFields.push(rule.key);
+      missingLabels.push(rule.label);
     }
   }
 
   if (missingFields.length > 0) {
+    const scopeLabel =
+      normIndustry === 'farmacia' && !isSupply
+        ? 'medicamentos'
+        : `el rubro ${normIndustry}`;
     throw new BadRequestException({
       statusCode: 400,
       error: 'Bad Request',
       code: 'PRODUCT_REQUIRED_FIELDS',
-      message: `Faltan campos obligatorios para el rubro ${normIndustry}`,
+      message: `Faltan campos obligatorios para ${scopeLabel}: ${missingLabels.join(', ')}.`,
       fields: missingFields,
     });
   }
@@ -167,7 +283,9 @@ export function validateProductCreationForIndustry(
 
 /**
  * Valida edición de producto según rubro de negocio.
- * Solo valida los campos que vienen en la petición (no permite dejar vacío un campo obligatorio).
+ * - En farmacia SUPPLY: relaja laboratorio, presentacion y principio_activo.
+ * - En farmacia MEDICINE: valida campos enviados y, si cambia a MEDICINE (o edita atributos),
+ *   valida que el estado resultante tenga los 3 campos clínicos completos.
  */
 export function validateProductUpdateForIndustry(
   industryCode: string | undefined | null,
@@ -186,12 +304,27 @@ export function validateProductUpdateForIndustry(
   normalizePharmacyAttributes(dto);
 
   const useListPrice = Boolean(options?.useListPrice);
+  const isSupply = normIndustry === 'farmacia' && options?.pharmacyItemType === 'SUPPLY';
+  const isMedicine = normIndustry === 'farmacia' && !isSupply;
+  const switchedToMedicine = Boolean(options?.switchedToMedicine);
+  const existingAttrs =
+    options?.existingProduct?.attributes &&
+    typeof options.existingProduct.attributes === 'object' &&
+    !Array.isArray(options.existingProduct.attributes)
+      ? options.existingProduct.attributes
+      : {};
+
   const invalidFields: string[] = [];
+  const invalidLabels: string[] = [];
 
   for (const rule of rules) {
     if (rule.key === 'listPrice' && !useListPrice) {
       continue;
     }
+    if (isSupply && PHARMACY_CLINICAL_FIELD_KEYS.has(rule.key)) {
+      continue;
+    }
+
     // Verificar si el campo fue enviado en la petición
     let isProvided = false;
     let val: any = undefined;
@@ -246,16 +379,30 @@ export function validateProductUpdateForIndustry(
       const isValid = isFieldValueValid(val, rule, supplierValid);
       if (!isValid) {
         invalidFields.push(rule.key);
+        invalidLabels.push(rule.label);
+      }
+    } else if (
+      isMedicine &&
+      switchedToMedicine &&
+      PHARMACY_CLINICAL_FIELD_KEYS.has(rule.key)
+    ) {
+      // Al pasar de SUPPLY a MEDICINE, validar el estado resultante combinando con atributos existentes
+      const existingVal = getFieldValue({ attributes: existingAttrs }, rule);
+      const isValid = isFieldValueValid(existingVal, rule, supplierValid);
+      if (!isValid) {
+        invalidFields.push(rule.key);
+        invalidLabels.push(rule.label);
       }
     }
   }
 
   if (invalidFields.length > 0) {
+    const scopeLabel = isMedicine ? 'medicamentos' : `el rubro ${normIndustry}`;
     throw new BadRequestException({
       statusCode: 400,
       error: 'Bad Request',
       code: 'PRODUCT_REQUIRED_FIELDS',
-      message: `Los siguientes campos obligatorios para el rubro ${normIndustry} no pueden dejarse vacíos o con valores no válidos: ${invalidFields.join(', ')}`,
+      message: `Faltan o no son válidos campos obligatorios para ${scopeLabel}: ${invalidLabels.join(', ')}.`,
       fields: invalidFields,
     });
   }

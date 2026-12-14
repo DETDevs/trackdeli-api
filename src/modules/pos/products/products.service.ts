@@ -39,6 +39,12 @@ import {
 } from '../../../common/utils/warranty.util';
 import { resolveChannelUnitPrice } from '../sales/utils/pricing.util';
 import {
+  applySupplyAttributesSanitization,
+  isPharmacyIndustry,
+  parsePharmacyItemTypeOrThrow,
+  PHARMACY_CLINICAL_FIELD_KEYS,
+  PharmacyItemType,
+  resolvePharmacyItemTypeForCategory,
   validateProductCreationForIndustry,
   validateProductUpdateForIndustry,
   normalizePharmacyAttributes,
@@ -61,6 +67,7 @@ export class ProductsService {
       { key: 'laboratorio', label: 'Laboratorio', dataType: ProductFieldDataType.LIST, allowCreateInline: true, order: 1 },
       { key: 'principio_activo', label: 'Principio activo', dataType: ProductFieldDataType.TEXT, searchable: true, order: 2 },
       { key: 'presentacion', label: 'Presentación', dataType: ProductFieldDataType.LIST, allowCreateInline: true, order: 3 },
+      { key: 'requiere_receta', label: 'Requiere receta', dataType: ProductFieldDataType.BOOLEAN, showInPos: true, order: 4 },
     ];
     for (const f of defaultFields) {
       const existing = await this.prisma.productFieldDefinition.findUnique({
@@ -74,6 +81,7 @@ export class ProductsService {
             label: f.label,
             dataType: f.dataType,
             searchable: (f as any).searchable ?? false,
+            showInPos: (f as any).showInPos ?? false,
             allowCreateInline: (f as any).allowCreateInline ?? false,
             order: f.order,
             isActive: true,
@@ -219,6 +227,7 @@ export class ProductsService {
       allow_discount: product.allowDiscount !== false,
       promoDiscountPct: product.promoDiscountPct != null ? Number(product.promoDiscountPct) : null,
       promo_discount_pct: product.promoDiscountPct != null ? Number(product.promoDiscountPct) : null,
+      pharmacyItemType: (product as any).pharmacyItemType ?? null,
     };
 
     if (businessChannelConfig?.pedidosYaChannelEnabled) {
@@ -256,6 +265,7 @@ export class ProductsService {
     businessId: string,
     incomingAttributes: Record<string, any> | undefined,
     existingAttributes?: Record<string, any>,
+    exemptRequiredKeys?: Set<string>,
   ): Promise<Record<string, any>> {
     if (incomingAttributes === undefined) {
       return existingAttributes || {};
@@ -321,7 +331,13 @@ export class ProductsService {
       }
     }
 
-    return this.validateAttributesSync(incomingAttributes, existingAttributes, activeMap, inactiveMap);
+    return this.validateAttributesSync(
+      incomingAttributes,
+      existingAttributes,
+      activeMap,
+      inactiveMap,
+      exemptRequiredKeys,
+    );
   }
 
   public validateAttributesSync(
@@ -329,6 +345,7 @@ export class ProductsService {
     existingAttributes: Record<string, any> | undefined,
     activeMap: Map<string, any>,
     inactiveMap: Map<string, any>,
+    exemptRequiredKeys?: Set<string>,
   ): Record<string, any> {
     // 1. Claves desconocidas
     for (const key of Object.keys(incomingAttributes)) {
@@ -358,9 +375,9 @@ export class ProductsService {
       }
     }
 
-    // 2. Campos requeridos (solo para campos activos)
+    // 2. Campos requeridos (solo para campos activos; los exentos para SUPPLY en farmacia no exigen valor)
     for (const field of activeMap.values()) {
-      if (field.required) {
+      if (field.required && !exemptRequiredKeys?.has(field.key)) {
         const value =
           incomingAttributes[field.key] !== undefined
             ? incomingAttributes[field.key]
@@ -499,6 +516,7 @@ export class ProductsService {
       expiryMonth?: string;
       sort?: string;
       groupVariants?: boolean;
+      pharmacyItemType?: string;
     },
     userRole?: string,
   ) {
@@ -519,6 +537,12 @@ export class ProductsService {
     if (filters?.categoryId) where.categoryId = filters.categoryId;
     if (filters?.taxable !== undefined) where.taxable = filters.taxable;
     if (filters?.type) where.type = filters.type;
+    if (filters?.pharmacyItemType) {
+      const parsedFilterType = parsePharmacyItemTypeOrThrow(filters.pharmacyItemType);
+      if (parsedFilterType) {
+        where.pharmacyItemType = parsedFilterType;
+      }
+    }
 
     const activeFields = await this.prisma.productFieldDefinition.findMany({
       where: { businessId, isActive: true },
@@ -1065,7 +1089,9 @@ export class ProductsService {
       },
     });
     const industryCode = business?.industry?.code;
+    const isPharmacy = isPharmacyIndustry(industryCode);
     const useListPrice = Boolean(business?.useListPrice);
+    const createType: 'PRODUCT' | 'SERVICE' = dto.type ?? 'PRODUCT';
 
     // Normalizar atributos y alias en dto
     normalizePharmacyAttributes(dto);
@@ -1079,6 +1105,24 @@ export class ProductsService {
       dto.supplierId = (dto as any).supplier_id;
     }
 
+    // 373a: Resolver tipo de producto en farmacia (MEDICINE | SUPPLY); en otros rubros queda null
+    let resolvedPharmacyItemType: PharmacyItemType | null = null;
+    if (isPharmacy && createType === 'PRODUCT') {
+      const rawPharmacyType =
+        dto.pharmacyItemType !== undefined
+          ? dto.pharmacyItemType
+          : (dto as any).pharmacy_item_type;
+      const explicitType = parsePharmacyItemTypeOrThrow(rawPharmacyType);
+      resolvedPharmacyItemType = explicitType ?? resolvePharmacyItemTypeForCategory(category as any);
+
+      if (resolvedPharmacyItemType === 'SUPPLY') {
+        dto.attributes = applySupplyAttributesSanitization(dto.attributes);
+        delete (dto as any).principio_activo;
+        delete (dto as any).activeIngredient;
+        delete (dto as any).active_ingredient;
+      }
+    }
+
     const supplierId = dto.supplierId;
     let supplierBelongsToBiz = false;
     if (supplierId) {
@@ -1086,22 +1130,23 @@ export class ProductsService {
         where: { id: supplierId, businessId, isActive: true },
       });
       supplierBelongsToBiz = Boolean(supplier);
-      if (!supplierBelongsToBiz && industryCode !== 'farmacia') {
+      if (!supplierBelongsToBiz && !isPharmacy) {
         throw new BadRequestException("El proveedor especificado no existe o no pertenece a este negocio");
       }
     }
 
-    validateProductCreationForIndustry(industryCode, dto.type, dto, supplierBelongsToBiz, {
+    validateProductCreationForIndustry(industryCode, createType, dto, supplierBelongsToBiz, {
       useListPrice,
+      pharmacyItemType: resolvedPharmacyItemType,
     });
 
-    if (industryCode === 'farmacia') {
+    if (isPharmacy) {
       await this.ensurePharmacyFieldDefinitions(businessId);
     }
 
     let trackStock = dto.trackStock ?? dto.trackInventory;
     // 160d: tipo explícito; si no viene, PRODUCT (compatibilidad con desktop viejo)
-    const type: 'PRODUCT' | 'SERVICE' = dto.type ?? 'PRODUCT';
+    const type: 'PRODUCT' | 'SERVICE' = createType;
     if (type === 'SERVICE') {
       trackStock = false;
     }
@@ -1114,7 +1159,16 @@ export class ProductsService {
       trackStock = vertical === PosVertical.RESTAURANTE ? false : true;
     }
 
-    const validatedAttributes = await this.validateAttributes(businessId, dto.attributes);
+    const createExemptRequiredKeys =
+      isPharmacy && resolvedPharmacyItemType === 'SUPPLY'
+        ? PHARMACY_CLINICAL_FIELD_KEYS
+        : undefined;
+    const validatedAttributes = await this.validateAttributes(
+      businessId,
+      dto.attributes,
+      undefined,
+      createExemptRequiredKeys,
+    );
 
     const unit = ((industryCode === 'farmacia' && !dto.unit) ? 'UND' : (dto.unit || 'UND')).trim().toUpperCase();
     const unitDef = await this.unitsService.findByCode(businessId, unit);
@@ -1199,8 +1253,16 @@ export class ProductsService {
       supplier_id,
       priceOverridden: rawPriceOverriddenCamel,
       price_overridden: rawPriceOverriddenSnake,
+      pharmacyItemType: _rawPharmacyItemTypeCamel,
+      pharmacy_item_type: _rawPharmacyItemTypeSnake,
       ...productData
     } = dto as any;
+
+    if (isPharmacy && type === 'PRODUCT') {
+      productData.pharmacyItemType = resolvedPharmacyItemType;
+    } else {
+      productData.pharmacyItemType = null;
+    }
 
     const requestedPriceOverridden =
       rawPriceOverriddenCamel !== undefined
@@ -1401,6 +1463,7 @@ export class ProductsService {
       },
     });
     const industryCode = business?.industry?.code;
+    const isPharmacy = isPharmacyIndustry(industryCode);
     const useListPrice = Boolean(business?.useListPrice);
 
     // Normalizar atributos y alias en dto
@@ -1415,6 +1478,20 @@ export class ProductsService {
       dto.supplierId = (dto as any).supplier_id;
     }
 
+    let targetCategory: any = product.category;
+    if (dto.categoryId !== undefined) {
+      if (!dto.categoryId) {
+        throw new BadRequestException("La categoría no puede estar vacía");
+      }
+      const category = await this.prisma.category.findFirst({
+        where: { id: dto.categoryId, businessId, isActive: true },
+      });
+      if (!category) {
+        throw new BadRequestException("La categoría especificada no existe o no pertenece a este negocio");
+      }
+      targetCategory = category;
+    }
+
     const supplierId = dto.supplierId;
     let supplierBelongsToBiz = false;
     if (supplierId) {
@@ -1422,17 +1499,52 @@ export class ProductsService {
         where: { id: supplierId, businessId, isActive: true },
       });
       supplierBelongsToBiz = Boolean(supplier);
-      if (!supplierBelongsToBiz && industryCode !== 'farmacia') {
+      if (!supplierBelongsToBiz && !isPharmacy) {
         throw new BadRequestException("El proveedor especificado no existe o no pertenece a este negocio");
       }
     }
 
     const effectiveType = dto.type ?? (product as any).type ?? 'PRODUCT';
+    const existingAttrsForPharmacy =
+      product.attributes && typeof product.attributes === 'object' && !Array.isArray(product.attributes)
+        ? (product.attributes as Record<string, any>)
+        : {};
+
+    // 373a: Resolver tipo de producto de farmacia al editar (MEDICINE | SUPPLY)
+    let nextPharmacyItemType: PharmacyItemType | null = null;
+    let switchedToMedicine = false;
+    let shouldSanitizeSupplyAttrs = false;
+    if (isPharmacy && effectiveType === 'PRODUCT') {
+      const rawPharmacyType =
+        dto.pharmacyItemType !== undefined
+          ? dto.pharmacyItemType
+          : (dto as any).pharmacy_item_type;
+      const explicitType = parsePharmacyItemTypeOrThrow(rawPharmacyType);
+      const currentType = ((product as any).pharmacyItemType as PharmacyItemType | null) ?? null;
+      nextPharmacyItemType =
+        explicitType ?? currentType ?? resolvePharmacyItemTypeForCategory(targetCategory);
+      switchedToMedicine = currentType !== 'MEDICINE' && nextPharmacyItemType === 'MEDICINE';
+
+      if (nextPharmacyItemType === 'SUPPLY') {
+        shouldSanitizeSupplyAttrs = true;
+        dto.attributes = applySupplyAttributesSanitization({
+          ...existingAttrsForPharmacy,
+          ...(dto.attributes && typeof dto.attributes === 'object' ? dto.attributes : {}),
+        });
+        delete (dto as any).principio_activo;
+        delete (dto as any).activeIngredient;
+        delete (dto as any).active_ingredient;
+      }
+    }
+
     validateProductUpdateForIndustry(industryCode, effectiveType, dto, supplierBelongsToBiz, {
       useListPrice,
+      pharmacyItemType: nextPharmacyItemType,
+      existingProduct: product,
+      switchedToMedicine,
     });
 
-    if (industryCode === 'farmacia') {
+    if (isPharmacy) {
       await this.ensurePharmacyFieldDefinitions(businessId);
     }
 
@@ -1457,20 +1569,6 @@ export class ProductsService {
         });
       }
       dto.barcode = trimmedBarcode;
-    }
-
-    let targetCategory: any = product.category;
-    if (dto.categoryId !== undefined) {
-      if (!dto.categoryId) {
-        throw new BadRequestException("La categoría no puede estar vacía");
-      }
-      const category = await this.prisma.category.findFirst({
-        where: { id: dto.categoryId, businessId, isActive: true },
-      });
-      if (!category) {
-        throw new BadRequestException("La categoría especificada no existe o no pertenece a este negocio");
-      }
-      targetCategory = category;
     }
 
     let trackStock = dto.trackStock ?? dto.trackInventory;
@@ -1544,8 +1642,20 @@ export class ProductsService {
       stockAdjustmentReason: rawStockAdjustmentReason,
       priceOverridden: rawPriceOverriddenCamel,
       price_overridden: rawPriceOverriddenSnake,
+      pharmacyItemType: _rawUpdatePharmacyTypeCamel,
+      pharmacy_item_type: _rawUpdatePharmacyTypeSnake,
       ...updateData
     } = dto as any;
+
+    if (isPharmacy && effectiveType === 'PRODUCT') {
+      if (
+        dto.pharmacyItemType !== undefined ||
+        (dto as any).pharmacy_item_type !== undefined ||
+        (product as any).pharmacyItemType == null
+      ) {
+        (updateData as any).pharmacyItemType = nextPharmacyItemType;
+      }
+    }
 
     const requestedPriceOverridden =
       rawPriceOverriddenCamel !== undefined
@@ -1724,16 +1834,29 @@ export class ProductsService {
     }
 
     const effectiveAttributes = dto.attributes !== undefined ? dto.attributes : incomingAttributes;
-    if (effectiveAttributes !== undefined) {
+    if (effectiveAttributes !== undefined || shouldSanitizeSupplyAttrs) {
       const existingAttrs =
         product.attributes && typeof product.attributes === 'object' && !Array.isArray(product.attributes)
           ? (product.attributes as Record<string, any>)
           : {};
 
+      const attrsToValidate = shouldSanitizeSupplyAttrs
+        ? applySupplyAttributesSanitization({
+            ...existingAttrs,
+            ...(effectiveAttributes && typeof effectiveAttributes === 'object' ? effectiveAttributes : {}),
+          })
+        : effectiveAttributes;
+
+      const updateExemptRequiredKeys =
+        isPharmacy && nextPharmacyItemType === 'SUPPLY'
+          ? PHARMACY_CLINICAL_FIELD_KEYS
+          : undefined;
+
       const validatedAttributes = await this.validateAttributes(
         businessId,
-        effectiveAttributes,
+        attrsToValidate,
         existingAttrs,
+        updateExemptRequiredKeys,
       );
       (updateData as any).attributes = validatedAttributes;
     }
@@ -1905,6 +2028,12 @@ export class ProductsService {
         if (dto.warrantyTerms !== undefined) childSharedUpdate.warrantyTerms = saved.warrantyTerms;
         if (dto.warrantyRequiresSerial !== undefined) {
           childSharedUpdate.warrantyRequiresSerial = saved.warrantyRequiresSerial;
+        }
+        if (
+          isPharmacy &&
+          (dto.pharmacyItemType !== undefined || (dto as any).pharmacy_item_type !== undefined)
+        ) {
+          (childSharedUpdate as any).pharmacyItemType = (saved as any).pharmacyItemType ?? null;
         }
         if (dto.isActive === false) {
           childSharedUpdate.isActive = false;

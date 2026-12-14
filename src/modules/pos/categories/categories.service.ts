@@ -13,6 +13,10 @@ import {
   normalizeWarrantyUnit,
   validateWarrantyConfig,
 } from '../../../common/utils/warranty.util';
+import {
+  inferIsMedicineCategoryFromName,
+  isPharmacyIndustry,
+} from '../products/product-industry-rules.util';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 
@@ -101,6 +105,7 @@ export class CategoriesService {
         warrantyUnit: (cat as any).warrantyUnit ?? null,
         warrantyTerms: (cat as any).warrantyTerms ?? null,
         warrantyRequiresSerial: Boolean((cat as any).warrantyRequiresSerial),
+        isMedicineCategory: (cat as any).isMedicineCategory !== false,
         activeProducts,
         inactiveProducts,
         totalProducts: activeProducts + inactiveProducts,
@@ -123,6 +128,7 @@ export class CategoriesService {
       warrantyUnit: null,
       warrantyTerms: null,
       warrantyRequiresSerial: false,
+      isMedicineCategory: true,
       activeProducts: uncatAgg.activeProducts,
       inactiveProducts: uncatAgg.inactiveProducts,
       totalProducts: uncatAgg.activeProducts + uncatAgg.inactiveProducts,
@@ -154,6 +160,19 @@ export class CategoriesService {
       `La garantía de la categoría "${dto.name}"`,
     );
 
+    let isMedicineCategory = true;
+    if (dto.isMedicineCategory !== undefined) {
+      isMedicineCategory = Boolean(dto.isMedicineCategory);
+    } else {
+      const biz = await this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { industry: { select: { code: true } } },
+      });
+      if (isPharmacyIndustry(biz?.industry?.code)) {
+        isMedicineCategory = inferIsMedicineCategoryFromName(dto.name);
+      }
+    }
+
     const created = await this.prisma.category.create({
       data: {
         name: dto.name,
@@ -166,6 +185,7 @@ export class CategoriesService {
         warrantyUnit,
         warrantyTerms,
         warrantyRequiresSerial,
+        isMedicineCategory,
         businessId,
       },
     });
@@ -239,6 +259,9 @@ export class CategoriesService {
         ...(dto.warrantyTerms !== undefined && { warrantyTerms: nextWarrantyTerms }),
         ...(dto.warrantyRequiresSerial !== undefined && {
           warrantyRequiresSerial: nextWarrantyRequiresSerial,
+        }),
+        ...(dto.isMedicineCategory !== undefined && {
+          isMedicineCategory: Boolean(dto.isMedicineCategory),
         }),
       },
     });
