@@ -37,3 +37,36 @@ export function normalizeCobrosVertical(raw?: string | null): CobrosVertical | n
   }
   return null;
 }
+
+export const COBROS_PLAN_CATEGORIES = ['ENROLLMENT', 'TUITION', 'OTHER'] as const;
+export type CobrosPlanCategory = (typeof COBROS_PLAN_CATEGORIES)[number];
+
+export const COBROS_PLAN_FREQUENCIES = ['MONTHLY', 'ONCE'] as const;
+export type CobrosPlanFrequency = (typeof COBROS_PLAN_FREQUENCIES)[number];
+
+export const COBROS_STUDENT_STATUSES = [
+  'ACTIVE',
+  'WITHDRAWN',
+  'GRADUATED',
+  'SUSPENDED',
+] as const;
+export type CobrosStudentStatus = (typeof COBROS_STUDENT_STATUSES)[number];
+
+export const COBROS_SCHOLARSHIP_TYPES = ['PERCENT', 'FIXED'] as const;
+export type CobrosScholarshipType = (typeof COBROS_SCHOLARSHIP_TYPES)[number];
+
+export const COBROS_STUDENT_CODE_PREFIX = 'A';
+
+export function formatStudentCode(num: number): string {
+  return `${COBROS_STUDENT_CODE_PREFIX}-${String(num).padStart(4, '0')}`;
+}
+
+/**
+ * Escapa comodines de LIKE (`\`, `%`, `_`) para búsquedas seguras parametrizadas con `ESCAPE '\'`.
+ */
+export function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export const PG_ACCENT_SRC = 'áéíóúüñÁÉÍÓÚÜÑàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛäëïöÄËÏÖ';
+export const PG_ACCENT_DST = 'aeiouunaeiouunaeiouaeiouaeiouaeiouaeioaeio';

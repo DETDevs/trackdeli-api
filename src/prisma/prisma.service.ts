@@ -2364,6 +2364,7 @@ WHERE a."customerId" = c."id"
       await this.ensureWarrantiesSchema();
       await this.ensureWarrantiesClaimsSchema();
       await this.ensureCobrosBaseSchema();
+      await this.ensureCobrosStructureSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -8776,6 +8777,167 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 360e - Advertencia sincronizando rubro Colegio: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 361a — NEXOL Cobros: grados, planes de cobro, familias, contador de códigos y alumnos.
+   * DDL aditivo e idempotente dentro de una transacción con advisory lock 340016.
+   */
+  private async ensureCobrosStructureSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340016);`);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_groups" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "name" VARCHAR(100) NOT NULL,
+              "level" VARCHAR(60) NOT NULL,
+              "sortOrder" INTEGER NOT NULL DEFAULT 0,
+              "isActive" BOOLEAN NOT NULL DEFAULT true,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_groups_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_groups_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_groups_businessId_name_key"
+            ON "cobros_groups"("businessId", "name");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_groups_businessId_isActive_sortOrder_idx"
+            ON "cobros_groups"("businessId", "isActive", "sortOrder");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_plans" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "name" VARCHAR(150) NOT NULL,
+              "academicYear" INTEGER NOT NULL,
+              "category" VARCHAR(20) NOT NULL,
+              "amount" DECIMAL(12, 2) NOT NULL,
+              "frequency" VARCHAR(20) NOT NULL,
+              "dueDay" INTEGER,
+              "activeMonths" INTEGER[] NOT NULL DEFAULT ARRAY[]::INTEGER[],
+              "dueDate" TIMESTAMP(3),
+              "groupIds" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+              "isActive" BOOLEAN NOT NULL DEFAULT true,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_plans_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_plans_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_plans_businessId_academicYear_isActive_idx"
+            ON "cobros_plans"("businessId", "academicYear", "isActive");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_plans_businessId_category_idx"
+            ON "cobros_plans"("businessId", "category");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_families" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "tutorName" VARCHAR(150) NOT NULL,
+              "tutorPhone" VARCHAR(40) NOT NULL,
+              "tutorIdNumber" VARCHAR(40),
+              "notes" TEXT,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_families_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_families_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_families_businessId_tutorPhone_idx"
+            ON "cobros_families"("businessId", "tutorPhone");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_families_businessId_tutorName_idx"
+            ON "cobros_families"("businessId", "tutorName");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_student_counters" (
+              "businessId" TEXT NOT NULL,
+              "lastNumber" INTEGER NOT NULL DEFAULT 0,
+              CONSTRAINT "cobros_student_counters_pkey" PRIMARY KEY ("businessId"),
+              CONSTRAINT "cobros_student_counters_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_students" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "code" VARCHAR(32) NOT NULL,
+              "fullName" VARCHAR(160) NOT NULL,
+              "groupId" TEXT NOT NULL,
+              "section" VARCHAR(20),
+              "familyId" TEXT NOT NULL,
+              "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+              "enrolledAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "withdrawnAt" TIMESTAMP(3),
+              "scholarshipType" VARCHAR(20),
+              "scholarshipValue" DECIMAL(12, 2),
+              "scholarshipNote" TEXT,
+              "creditBalance" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+              "notes" TEXT,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_students_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_students_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "cobros_students_groupId_fkey"
+                FOREIGN KEY ("groupId") REFERENCES "cobros_groups"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT "cobros_students_familyId_fkey"
+                FOREIGN KEY ("familyId") REFERENCES "cobros_families"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_students_businessId_code_key"
+            ON "cobros_students"("businessId", "code");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_students_businessId_fullName_idx"
+            ON "cobros_students"("businessId", "fullName");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_students_businessId_familyId_idx"
+            ON "cobros_students"("businessId", "familyId");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_students_businessId_groupId_status_idx"
+            ON "cobros_students"("businessId", "groupId", "status");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_students_businessId_status_idx"
+            ON "cobros_students"("businessId", "status");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 361a - Esquema de NEXOL Cobros (grados, planes, familias, contadores y alumnos) sincronizado',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 361a - Advertencia sincronizando esquema de estructura de NEXOL Cobros: ${err?.message || err}`,
       );
       throw err;
     }

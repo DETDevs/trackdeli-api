@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Headers, Patch, Query, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  Param,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CobrosGuard } from '../../common/guards/cobros.guard';
@@ -11,6 +21,31 @@ import { resolveBusinessId } from '../pos/pos.utils';
 import { PosDevicesService } from '../pos/devices/pos-devices.service';
 import { CobrosSettingsService } from './cobros-settings.service';
 import { UpdateCobrosSettingsDto } from './dto/update-cobros-settings.dto';
+import { CobrosGroupsService } from './cobros-groups.service';
+import {
+  CreateCobrosGroupDto,
+  ListCobrosGroupsQueryDto,
+  UpdateCobrosGroupDto,
+} from './dto/cobros-groups.dto';
+import { CobrosPlansService } from './cobros-plans.service';
+import {
+  CopyCobrosPlansYearDto,
+  CreateCobrosPlanDto,
+  ListCobrosPlansQueryDto,
+  UpdateCobrosPlanDto,
+} from './dto/cobros-plans.dto';
+import { CobrosFamiliesService } from './cobros-families.service';
+import {
+  CreateCobrosFamilyDto,
+  ListCobrosFamiliesQueryDto,
+  UpdateCobrosFamilyDto,
+} from './dto/cobros-families.dto';
+import { CobrosStudentsService } from './cobros-students.service';
+import {
+  CreateCobrosStudentDto,
+  ListCobrosStudentsQueryDto,
+  UpdateCobrosStudentDto,
+} from './dto/cobros-students.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, CobrosGuard, RolesGuard)
@@ -19,7 +54,13 @@ export class CobrosController {
   constructor(
     private readonly settingsService: CobrosSettingsService,
     private readonly posDevicesService: PosDevicesService,
+    private readonly groupsService: CobrosGroupsService,
+    private readonly plansService: CobrosPlansService,
+    private readonly familiesService: CobrosFamiliesService,
+    private readonly studentsService: CobrosStudentsService,
   ) {}
+
+  // ── Políticas de NEXOL Cobros ───────────────────────────────────────────
 
   @Get('settings')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
@@ -57,6 +98,171 @@ export class CobrosController {
       user,
       deviceId,
       deviceSecret,
+    );
+  }
+
+  // ── Grados (cobros_groups) ──────────────────────────────────────────────
+
+  @Get('groups')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listGroups(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosGroupsQueryDto,
+  ) {
+    return this.groupsService.findAll(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('groups')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createGroup(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosGroupDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.groupsService.create(resolveBusinessId(user, qBid), dto);
+  }
+
+  @Patch('groups/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  updateGroup(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: UpdateCobrosGroupDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.groupsService.update(resolveBusinessId(user, qBid), id, dto);
+  }
+
+  // ── Planes de cobro (cobros_plans) ──────────────────────────────────────
+
+  @Get('plans')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listPlans(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosPlansQueryDto,
+  ) {
+    return this.plansService.findAll(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('plans/copy-year')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  copyPlansYear(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CopyCobrosPlansYearDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.plansService.copyYear(resolveBusinessId(user, qBid), dto);
+  }
+
+  @Post('plans')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createPlan(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosPlanDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.plansService.create(resolveBusinessId(user, qBid), dto);
+  }
+
+  @Patch('plans/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  updatePlan(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: UpdateCobrosPlanDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.plansService.update(resolveBusinessId(user, qBid), id, dto);
+  }
+
+  // ── Familias (cobros_families) ──────────────────────────────────────────
+
+  @Get('families')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listFamilies(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosFamiliesQueryDto,
+  ) {
+    return this.familiesService.findAll(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('families')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  createFamily(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosFamilyDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.familiesService.create(resolveBusinessId(user, qBid), dto);
+  }
+
+  @Patch('families/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  updateFamily(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: UpdateCobrosFamilyDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.familiesService.update(resolveBusinessId(user, qBid), id, dto);
+  }
+
+  // ── Alumnos (cobros_students) ───────────────────────────────────────────
+
+  @Get('students')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listStudents(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosStudentsQueryDto,
+  ) {
+    return this.studentsService.findAll(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Get('students/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getStudent(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.studentsService.findOne(resolveBusinessId(user, qBid), id);
+  }
+
+  @Post('students')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  createStudent(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosStudentDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.studentsService.create(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Patch('students/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  updateStudent(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: UpdateCobrosStudentDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.studentsService.update(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
     );
   }
 }

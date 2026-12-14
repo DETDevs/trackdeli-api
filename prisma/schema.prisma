@@ -411,6 +411,11 @@ model Business {
   warrantyClaims             PosWarrantyClaim[]
   warrantyDamagedUnits       PosWarrantyDamagedUnit[]
   cobrosSettings             CobrosSettings?
+  cobrosGroups               CobrosGroup[]
+  cobrosPlans                CobrosPlan[]
+  cobrosFamilies             CobrosFamily[]
+  cobrosStudentCounter       CobrosStudentCounter?
+  cobrosStudents             CobrosStudent[]
   presaleTickets        PresaleTicket[]
   presaleCounters       PresaleCounter[]
 
@@ -4105,4 +4110,102 @@ model CobrosSettings {
   updatedAt                  DateTime @updatedAt
 
   @@map("cobros_settings")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 361a — NEXOL COBROS: GRADOS, PLANES DE COBRO, FAMILIAS Y ALUMNOS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model CobrosGroup {
+  id         String          @id @default(uuid())
+  businessId String
+  business   Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name       String          @db.VarChar(100)
+  level      String          @db.VarChar(60)
+  sortOrder  Int             @default(0)
+  isActive   Boolean         @default(true)
+  students   CobrosStudent[]
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  @@unique([businessId, name])
+  @@index([businessId, isActive, sortOrder])
+  @@map("cobros_groups")
+}
+
+model CobrosPlan {
+  id           String    @id @default(uuid())
+  businessId   String
+  business     Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name         String    @db.VarChar(150)
+  academicYear Int
+  category     String    @db.VarChar(20) // ENROLLMENT | TUITION | OTHER
+  amount       Decimal   @db.Decimal(12, 2)
+  frequency    String    @db.VarChar(20) // MONTHLY | ONCE
+  dueDay       Int?
+  activeMonths Int[]     @default([])
+  dueDate      DateTime?
+  groupIds     String[]  @default([])
+  isActive     Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([businessId, academicYear, isActive])
+  @@index([businessId, category])
+  @@map("cobros_plans")
+}
+
+model CobrosFamily {
+  id            String          @id @default(uuid())
+  businessId    String
+  business      Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  tutorName     String          @db.VarChar(150)
+  tutorPhone    String          @db.VarChar(40)
+  tutorIdNumber String?         @db.VarChar(40)
+  notes         String?         @db.Text
+  students      CobrosStudent[]
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([businessId, tutorPhone])
+  @@index([businessId, tutorName])
+  @@map("cobros_families")
+}
+
+model CobrosStudentCounter {
+  businessId String   @id
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  lastNumber Int      @default(0)
+
+  @@map("cobros_student_counters")
+}
+
+model CobrosStudent {
+  id               String       @id @default(uuid())
+  businessId       String
+  business         Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  code             String       @db.VarChar(32)
+  fullName         String       @db.VarChar(160)
+  groupId          String
+  group            CobrosGroup  @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  section          String?      @db.VarChar(20)
+  familyId         String
+  family           CobrosFamily @relation(fields: [familyId], references: [id], onDelete: Restrict)
+  status           String       @default("ACTIVE") @db.VarChar(20) // ACTIVE | WITHDRAWN | GRADUATED | SUSPENDED
+  enrolledAt       DateTime     @default(now())
+  withdrawnAt      DateTime?
+  scholarshipType  String?      @db.VarChar(20) // PERCENT | FIXED | null
+  scholarshipValue Decimal?     @db.Decimal(12, 2)
+  scholarshipNote  String?      @db.Text
+  creditBalance    Decimal      @default(0) @db.Decimal(12, 2)
+  notes            String?      @db.Text
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@unique([businessId, code])
+  @@index([businessId, fullName])
+  @@index([businessId, familyId])
+  @@index([businessId, groupId, status])
+  @@index([businessId, status])
+  @@map("cobros_students")
 }
