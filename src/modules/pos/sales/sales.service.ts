@@ -37,6 +37,8 @@ import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { PushCategory } from '../push/push.constants';
 import { buildRecipeBreakdown, RecipeBreakdownEntry } from '../../../common/utils/recipe.util';
 import { formatWarrantySummary, WarrantiesService, WarrantySaleItemInput } from '../warranties/warranties.service';
+import { resolveBranchAccess } from '../../../common/utils/branch-access.util';
+import { UpdateSaleSellerDto } from './dto/update-sale-seller.dto';
 
 @Injectable()
 export class SalesService {
@@ -124,6 +126,7 @@ export class SalesService {
       ...sale,
       sellerId: sale.sellerId || null,
       sellerName: sale.sellerName || sale.seller?.name || null,
+      sellerChangedAt: sale.sellerChangedAt ?? null,
       cashierName: sale.cashier?.name || null,
       refundTotal,
       netTotal,
@@ -3088,7 +3091,14 @@ export class SalesService {
       where.payments = { some: { bankId: filters.bankId } };
     }
     if (filters?.channel) where.channel = filters.channel.toUpperCase();
-    if (filters?.sellerId) where.sellerId = filters.sellerId;
+    if (filters?.sellerId) {
+      const trimmedSeller = filters.sellerId.trim();
+      if (trimmedSeller.toLowerCase() === 'none') {
+        where.sellerId = null;
+      } else {
+        where.sellerId = trimmedSeller;
+      }
+    }
     if (filters?.staffId) {
       where.AND = [
         ...(where.AND || []),
@@ -4994,5 +5004,183 @@ export class SalesService {
       pedidosYaOrderNumber: sale.pedidosYaOrderNumber || null,
       pedidosYaPaymentMode: sale.pedidosYaPaymentMode || null,
     };
+  }
+
+  /**
+   * 371a — Asigna o remueve el vendedor de una venta completada (sin alterar montos, caja, inventario ni recibo).
+   * Rechaza ventas anuladas (400 SALE_VOIDED), ventas originadas en una preventa/ruta (400 SALE_SELLER_FROM_PRESALE)
+   * y vendedores inexistentes o de otro negocio (404 SELLER_NOT_FOUND).
+   */
+  async updateSaleSeller(
+    saleId: string,
+    businessId: string,
+    actorId: string,
+    actorRole: UserRole,
+    dto: UpdateSaleSellerDto,
+  ) {
+    const ALLOWED_SELLER_ROLES: UserRole[] = [
+      UserRole.VENDEDOR,
+      UserRole.PREVENTISTA,
+      UserRole.CAJERO,
+      UserRole.ENCARGADO,
+      UserRole.SUPERADMIN,
+    ];
+
+    return this.prisma.$transaction(async (tx) => {
+      const sale = await tx.sale.findFirst({
+        where: { id: saleId, businessId },
+        include: {
+          seller: { select: { id: true, name: true, email: true } },
+        },
+      });
+
+      if (!sale) {
+        throw new NotFoundException({
+          statusCode: 404,
+          error: 'Not Found',
+          code: 'SALE_NOT_FOUND',
+          message: 'La venta indicada no existe en este negocio.',
+        });
+      }
+
+      if (
+        sale.status === 'CANCELLED' ||
+        sale.status === 'VOIDED' ||
+        sale.status === 'REFUNDED'
+      ) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'SALE_VOIDED',
+          message: 'No podés cambiar el vendedor de una venta anulada.',
+        });
+      }
+
+      // Verificar si la venta proviene de una preventa/ruta (pos_preorders.saleId)
+      const linkedPreorder = await tx.posPreorder.findFirst({
+        where: { businessId, saleId: sale.id },
+        select: { id: true, orderNumber: true },
+      });
+      if (linkedPreorder) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'SALE_SELLER_FROM_PRESALE',
+          message: 'Esta venta viene de una preventa; el vendedor es el de la ruta.',
+        });
+      }
+
+      const previousSellerId = sale.sellerId ?? null;
+      const previousSellerName = sale.sellerName || sale.seller?.name || null;
+
+      let newSellerId: string | null = null;
+      let newSellerName: string | null = null;
+
+      if (dto.sellerId !== null) {
+        const candidate = await tx.user.findUnique({
+          where: { id: dto.sellerId },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            businessId: true,
+            isActive: true,
+          },
+        });
+
+        if (!candidate) {
+          throw new NotFoundException({
+            statusCode: 404,
+            error: 'Not Found',
+            code: 'SELLER_NOT_FOUND',
+            message: 'El vendedor seleccionado no existe o no pertenece a este negocio.',
+          });
+        }
+
+        const access = await resolveBranchAccess(tx, candidate, businessId, {
+          ignoreInactiveUser: true,
+        });
+        if (!access.allowed) {
+          throw new NotFoundException({
+            statusCode: 404,
+            error: 'Not Found',
+            code: 'SELLER_NOT_FOUND',
+            message: 'El vendedor seleccionado no existe o no pertenece a este negocio.',
+          });
+        }
+
+        if (!candidate.isActive || !ALLOWED_SELLER_ROLES.includes(access.effectiveRole)) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'INVALID_SELLER',
+            message:
+              'El usuario seleccionado no está activo o no tiene un rol válido para ser vendedor.',
+          });
+        }
+
+        newSellerId = candidate.id;
+        newSellerName = candidate.name || candidate.email;
+      }
+
+      const changedAt = new Date();
+      const updated = await tx.sale.update({
+        where: { id: sale.id },
+        data: {
+          sellerId: newSellerId,
+          sellerName: newSellerName,
+          sellerChangedAt: changedAt,
+        },
+        select: {
+          id: true,
+          invoiceNumber: true,
+          status: true,
+          sellerId: true,
+          sellerName: true,
+          sellerChangedAt: true,
+        },
+      });
+
+      const cleanReason =
+        dto.reason?.trim() ||
+        (newSellerId
+          ? `Asignación de vendedor (${newSellerName})`
+          : 'Remoción de vendedor asignado');
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: actorId,
+          userRole: actorRole,
+          action: 'SALE_SELLER_UPDATED',
+          entityType: 'Sale',
+          entityId: sale.id,
+          before: {
+            sellerId: previousSellerId,
+            sellerName: previousSellerName,
+          },
+          after: {
+            sellerId: newSellerId,
+            sellerName: newSellerName,
+            invoiceNumber: sale.invoiceNumber,
+            sellerChangedAt: changedAt.toISOString(),
+          },
+          reason: cleanReason,
+        },
+        tx,
+      );
+
+      return {
+        id: updated.id,
+        invoiceNumber: updated.invoiceNumber,
+        status: updated.status,
+        sellerId: updated.sellerId ?? null,
+        sellerName: updated.sellerName ?? null,
+        sellerChangedAt: updated.sellerChangedAt ?? null,
+        previousSellerId,
+        previousSellerName,
+      };
+    });
   }
 }

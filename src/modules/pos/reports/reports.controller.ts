@@ -71,6 +71,84 @@ export class ReportsController {
     return this.service.getTopProducts(resolveBusinessId(user, qBid), period, from, to, limit ? +limit : 10, channel);
   }
 
+  /**
+   * 371a — Reporte de productos vendidos (ENCARGADO y SUPERADMIN).
+   * Soporta from/to (máx. 400 días, Managua), categoryId, sellerId (o "none"),
+   * branchId, sortBy (quantity|revenue|name), groupBy (product|category) y format (json|csv|xlsx).
+   */
+  @Get("products-sold")
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async productsSold(
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+    @Query("period") period?: string,
+    @Query("from") from?: string,
+    @Query("to") to?: string,
+    @Query("categoryId") categoryId?: string,
+    @Query("sellerId") sellerId?: string,
+    @Query("branchId") branchId?: string,
+    @Query("sortBy") sortBy?: string,
+    @Query("groupBy") groupBy?: string,
+    @Query("format") format?: string,
+    @Query("businessId") qBid?: string,
+  ) {
+    const baseBusinessId = resolveBusinessId(user, qBid);
+    const targetBusinessId = await this.service.resolveProductsSoldBusinessId(
+      user,
+      baseBusinessId,
+      branchId,
+    );
+
+    const fmt = (format || "json").trim().toLowerCase();
+    if (fmt !== "json" && fmt !== "csv" && fmt !== "xlsx") {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: "Bad Request",
+        code: "INVALID_FORMAT",
+        message: "Formato no válido. Usá json, csv o xlsx.",
+      });
+    }
+
+    const queryParams = { period, from, to, categoryId, sellerId, sortBy, groupBy };
+
+    const buildContentDisposition = (fname: string) => {
+      const ascii = fname
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^\x20-\x7E]/g, "")
+        .replace(/["\\]/g, "_");
+      return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fname)}`;
+    };
+
+    if (fmt === "csv") {
+      const { filename, csvData } = await this.service.exportProductsSoldCsv(
+        targetBusinessId,
+        queryParams,
+      );
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", buildContentDisposition(filename));
+      res.send(csvData);
+      return;
+    }
+
+    if (fmt === "xlsx") {
+      const { filename, buffer } = await this.service.exportProductsSoldXlsx(
+        targetBusinessId,
+        queryParams,
+      );
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      );
+      res.setHeader("Content-Disposition", buildContentDisposition(filename));
+      res.send(buffer);
+      return;
+    }
+
+    const report = await this.service.getProductsSoldReport(targetBusinessId, queryParams);
+    res.json(report);
+  }
+
   @Get("daily")
   daily(@CurrentUser() user: JwtPayload, @Query("businessId") qBid?: string) {
     return this.service.getDaily(resolveBusinessId(user, qBid));

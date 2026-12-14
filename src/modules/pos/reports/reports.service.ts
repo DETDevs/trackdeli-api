@@ -12,7 +12,9 @@ import {
   getStartOfDayInTimezone,
   getEndOfDayInTimezone,
   formatDateInTimezone,
+  getDaysInMonth,
 } from "../../../common/utils/date.util";
+import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
 
 @Injectable()
 export class ReportsService {
@@ -3137,148 +3139,170 @@ export class ReportsService {
       orderBy: { name: 'asc' },
     });
 
-    const results = await Promise.all(
-      sellers.map(async (seller) => {
-        // Tickets del vendedor en el período
-        const tickets = await this.prisma.presaleTicket.findMany({
-          where: {
-            businessId,
-            sellerId: seller.id,
-            sentAt: { gte: fromDate, lte: toDate },
-          },
-          select: {
-            id: true,
-            status: true,
-            total: true,
-          },
-        });
+    if (sellers.length === 0) {
+      return {
+        period: {
+          from: formatDateInTimezone(fromDate, 'America/Managua'),
+          to: formatDateInTimezone(toDate, 'America/Managua'),
+        },
+        sellers: [],
+        _rawResults: [],
+      };
+    }
 
-        const ticketsSent = tickets.length;
-        const ticketsCharged = tickets.filter((t) => t.status === 'CHARGED').length;
-        const ticketsCancelled = tickets.filter((t) => t.status === 'CANCELLED').length;
-        const ticketsExpired = tickets.filter((t) => t.status === 'EXPIRED').length;
-        const conversionRate =
-          ticketsSent > 0 ? Math.round((ticketsCharged / ticketsSent) * 10000) / 100 : 0;
+    const sellerIds = sellers.map((s) => s.id);
+    const toCents = (v: any) => Math.round((Number(v) || 0) * 100);
+    const fromCents = (c: number) => Math.round(c) / 100;
+    const round3 = (v: any) => Math.round((Number(v) || 0) * 1000) / 1000;
 
-        // Ventas asociadas a este vendedor
-        const salesWhere: any = {
+    // 371d: Reusar la misma CTE de products-sold (estados válidos, neto pre-IVA descontando
+    // descuento global, devoluciones por quantity - returnedQty, sin línea de envío),
+    // aplicando filtro origin='SELLER' solo cuando la venta viene de un ticket de dos pasos.
+    const sellerLinesFilter = {
+      sellerIds,
+      channel: channel?.trim() || undefined,
+      respectPresaleOrigin: true,
+      includeCost: false,
+    };
+
+    const [allTickets, sellerSummaries, sellerProductRows] = await Promise.all([
+      this.prisma.presaleTicket.findMany({
+        where: {
           businessId,
-          sellerId: seller.id,
-          createdAt: { gte: fromDate, lte: toDate },
-          status: { not: 'CANCELLED' },
-        };
-        if (channel) {
-          salesWhere.channel = channel;
-        }
-
-        const sales = await this.prisma.sale.findMany({
-          where: salesWhere,
-          select: {
-            id: true,
-            items: {
-              select: {
-                productId: true,
-                productName: true,
-                quantity: true,
-                subtotal: true,
-                origin: true,
-              },
-            },
-          },
-        });
-
-        // Monto bruto: solo líneas SELLER
-        let grossSales = 0;
-        let unitsSold = 0;
-        const productStats = new Map<
-          string,
-          { productId: string; productName: string; quantity: number; subtotal: number }
-        >();
-
-        for (const sale of sales) {
-          for (const item of sale.items) {
-            if (item.origin === 'SELLER') {
-              const sub = Number(item.subtotal);
-              const qty = Number(item.quantity);
-              grossSales += sub;
-
-              // Excluir línea de envío de topProducts, productsCount y unitsSold
-              const isDeliveryItem =
-                !item.productId &&
-                (item.productName.toLowerCase().includes('envío') ||
-                  item.productName.toLowerCase().includes('envio') ||
-                  item.productName.toLowerCase().includes('domicilio'));
-
-              if (!isDeliveryItem) {
-                unitsSold += qty;
-
-                const key = item.productId || item.productName;
-                const existing = productStats.get(key) || {
-                  productId: item.productId || '',
-                  productName: item.productName,
-                  quantity: 0,
-                  subtotal: 0,
-                };
-                existing.quantity += qty;
-                existing.subtotal += sub;
-                productStats.set(key, existing);
-              }
-            }
-          }
-        }
-
-        // Devoluciones descontadas (incluye devoluciones posteriores asociadas a las ventas del período)
-        const saleIds = sales.map((s) => s.id);
-        let returnsAmount = 0;
-        if (saleIds.length > 0) {
-          const returns = await this.prisma.saleReturn.findMany({
-            where: {
-              businessId,
-              saleId: { in: saleIds },
-            },
-            select: { refundAmount: true },
-          });
-          returnsAmount = returns.reduce((sum, r) => sum + Number(r.refundAmount || 0), 0);
-        }
-
-        const netSales = Math.max(0, Math.round((grossSales - returnsAmount) * 100) / 100);
-        const salesCount = sales.length;
-        const chargedOrSalesCount = ticketsCharged > 0 ? ticketsCharged : salesCount;
-        const averageTicket =
-          chargedOrSalesCount > 0 ? Math.round((netSales / chargedOrSalesCount) * 100) / 100 : 0;
-
-        const allProductsSorted = Array.from(productStats.values())
-          .sort((a, b) => b.subtotal - a.subtotal)
-          .map((p) => ({
-            productId: p.productId,
-            productName: p.productName,
-            units: Math.round(p.quantity * 1000) / 1000,
-            revenue: Math.round(p.subtotal * 100) / 100,
-          }));
-
-        const productsCount = allProductsSorted.length;
-        const topProducts = allProductsSorted.slice(0, topLimit);
-
-        return {
-          sellerId: seller.id,
-          sellerName: seller.name || seller.email,
-          ticketsSent,
-          ticketsCharged,
-          ticketsCancelled,
-          ticketsExpired,
-          conversionRate,
-          grossSales: Math.round(grossSales * 100) / 100,
-          returnsDiscounted: Math.round(returnsAmount * 100) / 100,
-          netSales,
-          salesCount,
-          averageTicket,
-          unitsSold: Math.round(unitsSold * 1000) / 1000,
-          productsCount,
-          topProducts,
-          _allProducts: allProductsSorted,
-        };
+          sellerId: { in: sellerIds },
+          sentAt: { gte: fromDate, lte: toDate },
+        },
+        select: {
+          id: true,
+          sellerId: true,
+          status: true,
+          total: true,
+        },
       }),
-    );
+      this.prisma.$queryRaw<
+        Array<{
+          sellerId: string;
+          salesCount: number;
+          grossRevenue: number;
+          netRevenue: number;
+          unitsSold: number;
+        }>
+      >`
+        WITH ${this.getProductsSoldLinesSql(businessId, fromDate, toDate, sellerLinesFilter)}
+        SELECT
+          seller_id AS "sellerId",
+          COUNT(DISTINCT sale_id)::int AS "salesCount",
+          COALESCE(SUM(gross_line_revenue), 0)::float AS "grossRevenue",
+          COALESCE(SUM(line_revenue), 0)::float AS "netRevenue",
+          COALESCE(SUM(net_base_qty), 0)::float AS "unitsSold"
+        FROM ps_lines
+        GROUP BY seller_id;
+      `,
+      this.prisma.$queryRaw<
+        Array<{
+          sellerId: string;
+          groupKey: string;
+          productId: string | null;
+          productName: string | null;
+          units: number;
+          revenue: number;
+        }>
+      >`
+        WITH ${this.getProductsSoldLinesSql(businessId, fromDate, toDate, sellerLinesFilter)}
+        SELECT
+          seller_id AS "sellerId",
+          group_key AS "groupKey",
+          (ARRAY_AGG(product_id ORDER BY sale_created_at DESC))[1] AS "productId",
+          (ARRAY_AGG(product_name ORDER BY sale_created_at DESC))[1] AS "productName",
+          COALESCE(SUM(net_base_qty), 0)::float AS units,
+          COALESCE(SUM(line_revenue), 0)::float AS revenue
+        FROM ps_lines
+        WHERE net_pres_qty > 0
+        GROUP BY seller_id, group_key;
+      `,
+    ]);
+
+    const ticketsBySeller = new Map<string, typeof allTickets>();
+    for (const t of allTickets) {
+      const list = ticketsBySeller.get(t.sellerId) || [];
+      list.push(t);
+      ticketsBySeller.set(t.sellerId, list);
+    }
+
+    const summaryBySeller = new Map(sellerSummaries.map((row) => [row.sellerId, row]));
+
+    const productsBySeller = new Map<
+      string,
+      Array<{ productId: string; productName: string; units: number; revenue: number; _revenueCents: number }>
+    >();
+    for (const row of sellerProductRows) {
+      const list = productsBySeller.get(row.sellerId) || [];
+      const revCents = toCents(row.revenue);
+      list.push({
+        productId: row.productId || '',
+        productName: row.productName || 'Sin nombre',
+        units: round3(row.units),
+        revenue: fromCents(revCents),
+        _revenueCents: revCents,
+      });
+      productsBySeller.set(row.sellerId, list);
+    }
+
+    const results = sellers.map((seller) => {
+      const tickets = ticketsBySeller.get(seller.id) || [];
+      const ticketsSent = tickets.length;
+      const ticketsCharged = tickets.filter((t) => t.status === 'CHARGED').length;
+      const ticketsCancelled = tickets.filter((t) => t.status === 'CANCELLED').length;
+      const ticketsExpired = tickets.filter((t) => t.status === 'EXPIRED').length;
+      const conversionRate =
+        ticketsSent > 0 ? Math.round((ticketsCharged / ticketsSent) * 10000) / 100 : 0;
+
+      const summary = summaryBySeller.get(seller.id);
+      const rawProducts = (productsBySeller.get(seller.id) || []).sort(
+        (a, b) => b._revenueCents - a._revenueCents || b.units - a.units,
+      );
+
+      let netSalesCents = 0;
+      let unitsSoldSum = 0;
+      for (const p of rawProducts) {
+        netSalesCents += p._revenueCents;
+        unitsSoldSum += p.units;
+      }
+
+      const rawGrossCents = toCents(summary?.grossRevenue || 0);
+      const grossSalesCents = Math.max(netSalesCents, rawGrossCents);
+      const returnsCents = Math.max(0, grossSalesCents - netSalesCents);
+
+      const salesCount = Number(summary?.salesCount || 0);
+      const chargedOrSalesCount = ticketsCharged > 0 ? ticketsCharged : salesCount;
+      const averageTicket =
+        chargedOrSalesCount > 0
+          ? fromCents(Math.round(netSalesCents / chargedOrSalesCount))
+          : 0;
+
+      const allProductsSorted = rawProducts.map(({ _revenueCents, ...p }) => p);
+      const productsCount = allProductsSorted.length;
+      const topProducts = allProductsSorted.slice(0, topLimit);
+
+      return {
+        sellerId: seller.id,
+        sellerName: seller.name || seller.email,
+        ticketsSent,
+        ticketsCharged,
+        ticketsCancelled,
+        ticketsExpired,
+        conversionRate,
+        grossSales: fromCents(grossSalesCents),
+        returnsDiscounted: fromCents(returnsCents),
+        netSales: fromCents(netSalesCents),
+        salesCount,
+        averageTicket,
+        unitsSold: round3(unitsSoldSum),
+        productsCount,
+        topProducts,
+        _allProducts: allProductsSorted,
+      };
+    });
 
     return {
       period: {
@@ -4771,6 +4795,979 @@ export class ReportsService {
     const bizSlug = this.slugifyFilenamePart(businessNameSlugSource(report.business));
     const filename = `valor-inventario-${bizSlug}-${report.generatedDate}.xlsx`;
 
+    return { filename, buffer };
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 371a — REPORTE DE PRODUCTOS VENDIDOS (GET /pos/reports/products-sold)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  private validateProductsSoldYmd(raw: string, label: string): string {
+    const clean = String(raw || '').trim();
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+    if (!m) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_DATE',
+        message: `${label} debe tener formato YYYY-MM-DD.`,
+      });
+    }
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > getDaysInMonth(y, mo)) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_DATE',
+        message: `${label} ("${clean}") no es una fecha válida.`,
+      });
+    }
+    return clean;
+  }
+
+  private resolveProductsSoldRange(period?: string, from?: string, to?: string): {
+    fromYmd: string;
+    toYmd: string;
+    startDate: Date;
+    endDate: Date;
+  } {
+    let fromYmd: string;
+    let toYmd: string;
+
+    if (from?.trim() || to?.trim()) {
+      fromYmd = from?.trim()
+        ? this.validateProductsSoldYmd(from, 'La fecha inicial (from)')
+        : this.validateProductsSoldYmd(to!, 'La fecha final (to)');
+      toYmd = to?.trim()
+        ? this.validateProductsSoldYmd(to, 'La fecha final (to)')
+        : fromYmd;
+    } else {
+      const resolved = this.resolveDateRange(period || 'today');
+      fromYmd = formatDateInTimezone(resolved.current.from, DEFAULT_BUSINESS_TIMEZONE);
+      toYmd = formatDateInTimezone(resolved.current.to, DEFAULT_BUSINESS_TIMEZONE);
+    }
+
+    if (fromYmd > toYmd) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_DATE_RANGE',
+        message: 'La fecha inicial (from) no puede ser mayor que la fecha final (to).',
+      });
+    }
+
+    const [fy, fm, fd] = fromYmd.split('-').map(Number);
+    const [ty, tm, td] = toYmd.split('-').map(Number);
+    const spanDays =
+      Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(fy, fm - 1, fd)) / 86_400_000) + 1;
+    if (spanDays > 400) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'DATE_RANGE_TOO_LONG',
+        message: 'El rango de fechas no puede superar los 400 días.',
+      });
+    }
+
+    return {
+      fromYmd,
+      toYmd,
+      startDate: getStartOfDayInTimezone(fromYmd, DEFAULT_BUSINESS_TIMEZONE),
+      endDate: getEndOfDayInTimezone(toYmd, DEFAULT_BUSINESS_TIMEZONE),
+    };
+  }
+
+  async resolveProductsSoldBusinessId(
+    user: JwtPayload,
+    fallbackBusinessId: string,
+    branchId?: string,
+  ): Promise<string> {
+    const cleanBranch = branchId?.trim();
+    if (!cleanBranch || cleanBranch === fallbackBusinessId) {
+      return fallbackBusinessId;
+    }
+
+    if (user.role === UserRole.SUPERADMIN) {
+      const exists = await this.prisma.business.findUnique({
+        where: { id: cleanBranch },
+        select: { id: true },
+      });
+      if (!exists) {
+        throw new NotFoundException({
+          statusCode: 404,
+          error: 'Not Found',
+          code: 'BRANCH_NOT_FOUND',
+          message: 'La sucursal indicada no existe.',
+        });
+      }
+      return cleanBranch;
+    }
+
+    const access = await resolveBranchAccess(
+      this.prisma,
+      {
+        id: user.sub,
+        role: user.role,
+        businessId: user.businessId,
+        isActive: true,
+      },
+      cleanBranch,
+    );
+
+    if (!access.allowed) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'BRANCH_ACCESS_DENIED',
+        message: 'No tenés permiso para consultar reportes de esa sucursal.',
+      });
+    }
+
+    return cleanBranch;
+  }
+
+  private getProductsSoldLinesSql(
+    businessId: string,
+    fromDt: Date,
+    toDt: Date,
+    filters: {
+      categoryId?: string;
+      sellerId?: string;
+      sellerIds?: string[];
+      channel?: string;
+      respectPresaleOrigin?: boolean;
+      includeCost?: boolean;
+    },
+  ) {
+    const includeCost = filters.includeCost !== false;
+
+    let sellerFilterSql = Prisma.empty;
+    if (filters.sellerIds && filters.sellerIds.length > 0) {
+      sellerFilterSql = Prisma.sql`AND s."sellerId" IN (${Prisma.join(filters.sellerIds)})`;
+    } else if (filters.sellerId) {
+      const cleanSeller = filters.sellerId.trim();
+      if (cleanSeller.toLowerCase() === 'none') {
+        sellerFilterSql = Prisma.sql`AND s."sellerId" IS NULL`;
+      } else {
+        sellerFilterSql = Prisma.sql`AND s."sellerId" = ${cleanSeller}`;
+      }
+    }
+
+    const channelFilterSql = filters.channel
+      ? Prisma.sql`AND s."channel" = ${filters.channel}`
+      : Prisma.empty;
+
+    const presaleOriginFilterSql = filters.respectPresaleOrigin
+      ? Prisma.sql`AND (s."presaleTicketId" IS NULL OR i.origin = 'SELLER')`
+      : Prisma.empty;
+
+    let categoryFilterSql = Prisma.empty;
+    if (filters.categoryId) {
+      const cleanCat = filters.categoryId.trim();
+      if (
+        cleanCat.toLowerCase() === 'none' ||
+        cleanCat.toLowerCase() === 'uncategorized' ||
+        cleanCat.toLowerCase() === 'null'
+      ) {
+        categoryFilterSql = Prisma.sql`AND p."categoryId" IS NULL`;
+      } else {
+        categoryFilterSql = Prisma.sql`AND p."categoryId" = ${cleanCat}`;
+      }
+    }
+
+    const costColumnsSql = includeCost
+      ? Prisma.sql`,
+          CASE
+            WHEN i."cost_source" = 'LABOR' AND COALESCE(i."unit_cost", 0) = 0 AND pc.cost_source = 'RECIPE' AND pc.unit_cost IS NOT NULL THEN 'RECIPE'
+            WHEN i."cost_source" IS NOT NULL THEN
+              CASE WHEN i."cost_source" = 'NONE' THEN 'UNKNOWN' ELSE i."cost_source" END
+            ELSE COALESCE(pc.cost_source, 'UNKNOWN')
+          END AS resolved_cost_source,
+          CASE
+            WHEN i."cost_source" = 'LABOR' AND COALESCE(i."unit_cost", 0) = 0 AND pc.cost_source = 'RECIPE' AND pc.unit_cost IS NOT NULL
+              THEN (pc.unit_cost::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))
+            WHEN i."unit_cost" IS NOT NULL AND COALESCE(i."cost_source", '') <> 'NONE'
+              THEN (i."unit_cost"::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)))
+            WHEN pc.cost_source IS NOT NULL AND pc.cost_source <> 'UNKNOWN' AND pc.unit_cost IS NOT NULL
+              THEN (pc.unit_cost::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))
+            ELSE NULL
+          END::float AS line_cost`
+      : Prisma.empty;
+
+    const costJoinSql = includeCost
+      ? Prisma.sql`LEFT JOIN product_costs pc ON pc.product_id = i."productId"`
+      : Prisma.empty;
+
+    return Prisma.sql`
+      ps_lines AS (
+        SELECT
+          s."sellerId" AS seller_id,
+          COALESCE(i."productId", 'DELETED::' || i."productName") AS group_key,
+          i."productId" AS product_id,
+          COALESCE(p.name, i."productName") AS product_name,
+          COALESCE(NULLIF(TRIM(p.sku), ''), NULLIF(TRIM(p.barcode), ''), NULLIF(TRIM(i.barcode), '')) AS product_code,
+          (p.id IS NULL) AS is_deleted,
+          p."parentProductId" AS parent_product_id,
+          p."variantValues" AS variant_values,
+          p."categoryId" AS category_id,
+          COALESCE(cat.name, 'Sin categoría') AS category_name,
+          COALESCE(NULLIF(TRIM(p."base_unit_name"), ''), NULLIF(TRIM(p.unit), ''), NULLIF(TRIM(i.unit), ''), 'UND') AS base_unit,
+          i."presentationId" AS presentation_id,
+          i."presentationName" AS presentation_name,
+          COALESCE(i."conversionFactor", 1)::float AS conversion_factor,
+          GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0))::float AS net_pres_qty,
+          (GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))::float AS net_base_qty,
+          (
+            CASE
+              WHEN s."taxModel" = 'PER_LINE' THEN
+                GREATEST(0, i.subtotal - COALESCE(i."manualDiscountShare", 0))
+              ELSE
+                ((CASE WHEN i.quantity > 0 THEN i.subtotal / i.quantity ELSE i."unitPrice" END) * GREATEST(0, i.quantity))
+                * (CASE WHEN s.subtotal > 0 THEN (1 - (s."discountAmount" / s.subtotal)) ELSE 1 END)
+            END
+          )::float AS gross_line_revenue,
+          (
+            CASE
+              WHEN s."taxModel" = 'PER_LINE' THEN
+                GREATEST(0, i.subtotal - COALESCE(i."manualDiscountShare", 0))
+                * (CASE WHEN i.quantity > 0 THEN GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) / i.quantity ELSE 0 END)
+              ELSE
+                ((CASE WHEN i.quantity > 0 THEN i.subtotal / i.quantity ELSE i."unitPrice" END) * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)))
+                * (CASE WHEN s.subtotal > 0 THEN (1 - (s."discountAmount" / s.subtotal)) ELSE 1 END)
+            END
+          )::float AS line_revenue,
+          (
+            CASE
+              WHEN s."taxModel" = 'PER_LINE' THEN
+                COALESCE(i."taxAmount", 0)
+                * (CASE WHEN i.quantity > 0 THEN GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) / i.quantity ELSE 0 END)
+              WHEN s."taxEnabled" = true AND s."taxRate" > 0 AND s.subtotal > 0 THEN
+                (s."taxAmount" * (i.subtotal / s.subtotal))
+                * (CASE WHEN i.quantity > 0 THEN GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) / i.quantity ELSE 0 END)
+              ELSE 0
+            END
+          )::float AS line_tax,
+          (
+            CASE
+              WHEN s."taxModel" = 'PER_LINE' THEN
+                (COALESCE(i.discount, 0) + COALESCE(i."promoDiscount", 0) + COALESCE(i."manualDiscountShare", 0))
+                * (CASE WHEN i.quantity > 0 THEN GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) / i.quantity ELSE 0 END)
+              ELSE
+                (COALESCE(i.discount, 0) + COALESCE(i."promoDiscount", 0))
+                * (CASE WHEN i.quantity > 0 THEN GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) / i.quantity ELSE 0 END)
+                + ((CASE WHEN i.quantity > 0 THEN i.subtotal / i.quantity ELSE i."unitPrice" END) * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)))
+                  * (CASE WHEN s.subtotal > 0 THEN (s."discountAmount" / s.subtotal) ELSE 0 END)
+            END
+          )::float AS line_discount${costColumnsSql},
+          s.id AS sale_id,
+          s."createdAt" AS sale_created_at
+        FROM pos_sale_items i
+        JOIN pos_sales s ON s.id = i."saleId"
+        ${costJoinSql}
+        LEFT JOIN pos_products p ON p.id = i."productId"
+        LEFT JOIN pos_categories cat ON cat.id = p."categoryId"
+        WHERE s."businessId" = ${businessId}
+          AND s.status IN ('COMPLETED', 'PARTIALLY_RETURNED', 'RETURNED')
+          AND (s."createdAt" AT TIME ZONE 'UTC') >= ${fromDt}
+          AND (s."createdAt" AT TIME ZONE 'UTC') <= ${toDt}
+          ${sellerFilterSql}
+          ${channelFilterSql}
+          ${presaleOriginFilterSql}
+          ${categoryFilterSql}
+          AND NOT (
+            i."productId" IS NULL
+            AND (
+              LOWER(i."productName") LIKE '%envío%'
+              OR LOWER(i."productName") LIKE '%envio%'
+              OR LOWER(i."productName") LIKE '%domicilio%'
+            )
+          )
+      )
+    `;
+  }
+
+  private neutralizeReportCell(value: string): string {
+    if (!value) return '';
+    if (/^[\t\r\n]*[=+\-@\t\r]/.test(value)) {
+      return `'${value}`;
+    }
+    return value;
+  }
+
+  private formatCsvReportCell(value: string | number | null | undefined): string {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return '';
+      return String(value);
+    }
+    const safe = this.neutralizeReportCell(String(value));
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+
+  async getProductsSoldReport(
+    businessId: string,
+    query: {
+      period?: string;
+      from?: string;
+      to?: string;
+      categoryId?: string;
+      sellerId?: string;
+      sortBy?: string;
+      groupBy?: string;
+    },
+  ) {
+    const range = this.resolveProductsSoldRange(query.period, query.from, query.to);
+    const sortByRaw = (query.sortBy || 'revenue').trim().toLowerCase();
+    if (!['quantity', 'revenue', 'name'].includes(sortByRaw)) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_SORT_BY',
+        message: 'sortBy debe ser quantity, revenue o name.',
+      });
+    }
+    const sortBy = sortByRaw as 'quantity' | 'revenue' | 'name';
+
+    const groupByRaw = (query.groupBy || 'product').trim().toLowerCase();
+    if (!['product', 'category'].includes(groupByRaw)) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_GROUP_BY',
+        message: 'groupBy debe ser product o category.',
+      });
+    }
+    const groupBy = groupByRaw as 'product' | 'category';
+
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: { id: true, name: true, slug: true, currency: true },
+    });
+    if (!business) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'BUSINESS_NOT_FOUND',
+        message: 'Negocio no encontrado.',
+      });
+    }
+
+    const toCents = (v: any) => Math.round((Number(v) || 0) * 100);
+    const fromCents = (c: number) => Math.round(c) / 100;
+    const round3 = (v: any) => Math.round((Number(v) || 0) * 1000) / 1000;
+
+    const filterParams = {
+      categoryId: query.categoryId?.trim() || undefined,
+      sellerId: query.sellerId?.trim() || undefined,
+    };
+
+    const [productRows, presRows, totalSalesAgg] = await Promise.all([
+      this.prisma.$queryRaw<any[]>`
+        WITH RECURSIVE ${this.getCostResolutionSql(businessId)},
+        ${this.getProductsSoldLinesSql(businessId, range.startDate, range.endDate, filterParams)}
+        SELECT
+          group_key AS "groupKey",
+          (ARRAY_AGG(product_id ORDER BY sale_created_at DESC))[1] AS "productId",
+          (ARRAY_AGG(product_code ORDER BY sale_created_at DESC))[1] AS code,
+          (ARRAY_AGG(product_name ORDER BY sale_created_at DESC))[1] AS name,
+          BOOL_AND(is_deleted) AS "isDeleted",
+          (ARRAY_AGG(parent_product_id ORDER BY sale_created_at DESC))[1] AS "parentProductId",
+          (ARRAY_AGG(variant_values ORDER BY sale_created_at DESC))[1] AS "variantValues",
+          (ARRAY_AGG(category_id ORDER BY sale_created_at DESC))[1] AS "categoryId",
+          (ARRAY_AGG(category_name ORDER BY sale_created_at DESC))[1] AS "categoryName",
+          (ARRAY_AGG(base_unit ORDER BY sale_created_at DESC))[1] AS unit,
+          COALESCE(SUM(net_base_qty), 0)::float AS quantity,
+          COALESCE(SUM(line_revenue), 0)::float AS revenue,
+          COALESCE(SUM(line_tax), 0)::float AS tax,
+          COALESCE(SUM(line_discount), 0)::float AS discounts,
+          COUNT(DISTINCT sale_id)::int AS "salesCount",
+          BOOL_OR(resolved_cost_source <> 'UNKNOWN' AND line_cost IS NOT NULL) AS "hasCost",
+          SUM(CASE WHEN resolved_cost_source <> 'UNKNOWN' AND line_cost IS NOT NULL THEN line_cost ELSE 0 END)::float AS "costSum",
+          SUM(CASE WHEN resolved_cost_source <> 'UNKNOWN' AND line_cost IS NOT NULL THEN line_revenue ELSE 0 END)::float AS "coveredRevenueSum"
+        FROM ps_lines
+        WHERE net_pres_qty > 0
+        GROUP BY group_key;
+      `,
+      this.prisma.$queryRaw<any[]>`
+        WITH RECURSIVE ${this.getCostResolutionSql(businessId)},
+        ${this.getProductsSoldLinesSql(businessId, range.startDate, range.endDate, filterParams)}
+        SELECT
+          group_key AS "groupKey",
+          COALESCE(NULLIF(TRIM(presentation_name), ''), 'Presentación') AS name,
+          conversion_factor::float AS factor,
+          COALESCE(SUM(net_pres_qty), 0)::float AS quantity,
+          COALESCE(SUM(net_base_qty), 0)::float AS "baseQuantity"
+        FROM ps_lines
+        WHERE net_pres_qty > 0
+          AND (presentation_id IS NOT NULL OR conversion_factor <> 1)
+        GROUP BY group_key, COALESCE(NULLIF(TRIM(presentation_name), ''), 'Presentación'), conversion_factor
+        ORDER BY "baseQuantity" DESC;
+      `,
+      this.prisma.$queryRaw<Array<{ distinct_sales: number }>>`
+        WITH RECURSIVE ${this.getCostResolutionSql(businessId)},
+        ${this.getProductsSoldLinesSql(businessId, range.startDate, range.endDate, filterParams)}
+        SELECT COUNT(DISTINCT sale_id)::int AS distinct_sales
+        FROM ps_lines
+        WHERE net_pres_qty > 0;
+      `,
+    ]);
+
+    const presByGroupKey = new Map<
+      string,
+      Array<{ name: string; factor: number; quantity: number; baseQuantity: number }>
+    >();
+    for (const pr of presRows) {
+      const list = presByGroupKey.get(pr.groupKey) || [];
+      list.push({
+        name: pr.name,
+        factor: round3(pr.factor),
+        quantity: round3(pr.quantity),
+        baseQuantity: round3(pr.baseQuantity),
+      });
+      presByGroupKey.set(pr.groupKey, list);
+    }
+
+    const items = productRows.map((p) => {
+      const quantity = round3(p.quantity);
+      const revenueCents = toCents(p.revenue);
+      const taxCents = toCents(p.tax);
+      const totalWithTaxCents = revenueCents + taxCents;
+      const discountsCents = toCents(p.discounts);
+      const hasCost = Boolean(p.hasCost);
+      const costCents = hasCost ? toCents(p.costSum) : null;
+      const coveredRevCents = hasCost ? toCents(p.coveredRevenueSum) : 0;
+      const profitCents = hasCost && costCents !== null ? coveredRevCents - costCents : null;
+      const marginPercent =
+        hasCost && profitCents !== null && coveredRevCents > 0
+          ? Math.round((profitCents / coveredRevCents) * 10000) / 100
+          : hasCost && profitCents !== null
+            ? 0
+            : null;
+      const avgUnitPrice = quantity > 0 ? fromCents(Math.round(revenueCents / quantity)) : 0;
+
+      return {
+        productId: p.productId || null,
+        code: p.code || null,
+        name: p.name || 'Sin nombre',
+        isDeleted: Boolean(p.isDeleted),
+        parentProductId: p.parentProductId || null,
+        variantValues:
+          p.variantValues && typeof p.variantValues === 'object' ? p.variantValues : null,
+        categoryId: p.categoryId || null,
+        categoryName: p.categoryName || 'Sin categoría',
+        unit: p.unit || 'UND',
+        quantity,
+        presentations: presByGroupKey.get(p.groupKey) || [],
+        revenue: fromCents(revenueCents),
+        tax: fromCents(taxCents),
+        totalWithTax: fromCents(totalWithTaxCents),
+        discounts: fromCents(discountsCents),
+        cost: costCents !== null ? fromCents(costCents) : null,
+        profit: profitCents !== null ? fromCents(profitCents) : null,
+        marginPercent,
+        hasCost,
+        avgUnitPrice,
+        salesCount: Number(p.salesCount || 0),
+        _revenueCents: revenueCents,
+        _taxCents: taxCents,
+        _discountsCents: discountsCents,
+        _costCents: costCents,
+        _coveredRevCents: coveredRevCents,
+      };
+    });
+
+    items.sort((a, b) => {
+      if (sortBy === 'quantity') {
+        return b.quantity - a.quantity || b._revenueCents - a._revenueCents;
+      }
+      if (sortBy === 'name') {
+        return a.name.localeCompare(b.name, 'es', { sensitivity: 'base' });
+      }
+      return b._revenueCents - a._revenueCents || b.quantity - a.quantity;
+    });
+
+    // Totales en centavos exactos
+    let totalUnits = 0;
+    let totalRevenueCents = 0;
+    let totalTaxCents = 0;
+    let totalDiscountsCents = 0;
+    let totalCostCents = 0;
+    let totalCoveredRevCents = 0;
+    let hasAnyCost = false;
+
+    for (const it of items) {
+      totalUnits += it.quantity;
+      totalRevenueCents += it._revenueCents;
+      totalTaxCents += it._taxCents;
+      totalDiscountsCents += it._discountsCents;
+      if (it.hasCost && it._costCents !== null) {
+        hasAnyCost = true;
+        totalCostCents += it._costCents;
+        totalCoveredRevCents += it._coveredRevCents;
+      }
+    }
+
+    const totalProfitCents = hasAnyCost ? totalCoveredRevCents - totalCostCents : null;
+    const totalMarginPercent =
+      hasAnyCost && totalProfitCents !== null && totalCoveredRevCents > 0
+        ? Math.round((totalProfitCents / totalCoveredRevCents) * 10000) / 100
+        : hasAnyCost && totalProfitCents !== null
+          ? 0
+          : null;
+
+    const totals = {
+      distinctProducts: items.length,
+      unitsSold: round3(totalUnits),
+      salesCount: Number(totalSalesAgg[0]?.distinct_sales ?? 0),
+      revenue: fromCents(totalRevenueCents),
+      tax: fromCents(totalTaxCents),
+      totalWithTax: fromCents(totalRevenueCents + totalTaxCents),
+      discounts: fromCents(totalDiscountsCents),
+      coveredRevenue: fromCents(totalCoveredRevCents),
+      cost: hasAnyCost ? fromCents(totalCostCents) : null,
+      profit: totalProfitCents !== null ? fromCents(totalProfitCents) : null,
+      marginPercent: totalMarginPercent,
+      hasCostData: hasAnyCost,
+    };
+
+    // Agrupación opcional por categoría (con distinct sales SQL por categoría si groupBy=category)
+    let categories: Array<{
+      categoryId: string | null;
+      categoryName: string;
+      distinctProducts: number;
+      unitsSold: number;
+      salesCount: number;
+      revenue: number;
+      tax: number;
+      totalWithTax: number;
+      discounts: number;
+      cost: number | null;
+      profit: number | null;
+      marginPercent: number | null;
+      hasCost: boolean;
+    }> = [];
+
+    if (groupBy === 'category') {
+      const catSalesRows = await this.prisma.$queryRaw<
+        Array<{ cat_key: string; sales_count: number }>
+      >`
+        WITH RECURSIVE ${this.getCostResolutionSql(businessId)},
+        ${this.getProductsSoldLinesSql(businessId, range.startDate, range.endDate, filterParams)}
+        SELECT
+          COALESCE(category_id, 'UNCATEGORIZED') AS cat_key,
+          COUNT(DISTINCT sale_id)::int AS sales_count
+        FROM ps_lines
+        WHERE net_pres_qty > 0
+        GROUP BY COALESCE(category_id, 'UNCATEGORIZED');
+      `;
+      const catSalesMap = new Map(catSalesRows.map((r) => [r.cat_key, Number(r.sales_count || 0)]));
+
+      const catMap = new Map<
+        string,
+        {
+          categoryId: string | null;
+          categoryName: string;
+          distinctProducts: number;
+          unitsSold: number;
+          revenueCents: number;
+          taxCents: number;
+          discountsCents: number;
+          costCents: number;
+          coveredRevCents: number;
+          hasCost: boolean;
+        }
+      >();
+
+      for (const it of items) {
+        const key = it.categoryId || 'UNCATEGORIZED';
+        const cur = catMap.get(key) || {
+          categoryId: it.categoryId,
+          categoryName: it.categoryName,
+          distinctProducts: 0,
+          unitsSold: 0,
+          revenueCents: 0,
+          taxCents: 0,
+          discountsCents: 0,
+          costCents: 0,
+          coveredRevCents: 0,
+          hasCost: false,
+        };
+        cur.distinctProducts++;
+        cur.unitsSold += it.quantity;
+        cur.revenueCents += it._revenueCents;
+        cur.taxCents += it._taxCents;
+        cur.discountsCents += it._discountsCents;
+        if (it.hasCost && it._costCents !== null) {
+          cur.hasCost = true;
+          cur.costCents += it._costCents;
+          cur.coveredRevCents += it._coveredRevCents;
+        }
+        catMap.set(key, cur);
+      }
+
+      categories = Array.from(catMap.entries())
+        .map(([key, c]) => {
+          const profitCents = c.hasCost ? c.coveredRevCents - c.costCents : null;
+          const marginPercent =
+            c.hasCost && profitCents !== null && c.coveredRevCents > 0
+              ? Math.round((profitCents / c.coveredRevCents) * 10000) / 100
+              : c.hasCost && profitCents !== null
+                ? 0
+                : null;
+          return {
+            categoryId: c.categoryId,
+            categoryName: c.categoryName,
+            distinctProducts: c.distinctProducts,
+            unitsSold: round3(c.unitsSold),
+            salesCount: catSalesMap.get(key) ?? 0,
+            revenue: fromCents(c.revenueCents),
+            tax: fromCents(c.taxCents),
+            totalWithTax: fromCents(c.revenueCents + c.taxCents),
+            discounts: fromCents(c.discountsCents),
+            cost: c.hasCost ? fromCents(c.costCents) : null,
+            profit: profitCents !== null ? fromCents(profitCents) : null,
+            marginPercent,
+            hasCost: c.hasCost,
+          };
+        })
+        .sort((a, b) => {
+          if (sortBy === 'quantity') return b.unitsSold - a.unitsSold || b.revenue - a.revenue;
+          if (sortBy === 'name') {
+            return a.categoryName.localeCompare(b.categoryName, 'es', { sensitivity: 'base' });
+          }
+          return b.revenue - a.revenue || b.unitsSold - a.unitsSold;
+        });
+    }
+
+    const currency = (business.currency || 'NIO').trim().toUpperCase();
+    const currencySymbol = currency === 'USD' ? 'US$' : currency === 'NIO' ? 'C$' : currency;
+
+    return {
+      business: {
+        id: business.id,
+        name: business.name,
+        slug: business.slug,
+        currency,
+        currencySymbol,
+      },
+      period: {
+        from: range.fromYmd,
+        to: range.toYmd,
+      },
+      filters: {
+        categoryId: filterParams.categoryId || null,
+        sellerId: filterParams.sellerId || null,
+        sortBy,
+        groupBy,
+      },
+      totals,
+      items: items.map(
+        ({ _revenueCents, _taxCents, _discountsCents, _costCents, _coveredRevCents, ...clean }) =>
+          clean,
+      ),
+      ...(groupBy === 'category' ? { categories } : {}),
+    };
+  }
+
+  private formatPresentationsLabel(
+    presentations: Array<{ name: string; factor: number; quantity: number; baseQuantity: number }>,
+    unit: string,
+  ): string {
+    if (!presentations || presentations.length === 0) return '';
+    return presentations
+      .map((p) => `${p.quantity} ${p.name} (${p.baseQuantity} ${unit})`)
+      .join(' · ');
+  }
+
+  async exportProductsSoldCsv(
+    businessId: string,
+    query: {
+      period?: string;
+      from?: string;
+      to?: string;
+      categoryId?: string;
+      sellerId?: string;
+      sortBy?: string;
+      groupBy?: string;
+    },
+  ): Promise<{ filename: string; csvData: string }> {
+    const report = await this.getProductsSoldReport(businessId, query);
+    const isCat = report.filters.groupBy === 'category';
+    const showCost = report.totals.hasCostData;
+    const lines: string[] = [];
+
+    if (isCat) {
+      const headers = [
+        'Categoría',
+        'Productos distintos',
+        'Unidades vendidas',
+        'Ventas',
+        'Total vendido',
+        'Descuentos',
+        'Costo',
+        'Ganancia',
+      ];
+      lines.push(headers.map((h) => this.formatCsvReportCell(h)).join(','));
+      for (const c of report.categories || []) {
+        lines.push(
+          [
+            this.formatCsvReportCell(c.categoryName),
+            this.formatCsvReportCell(c.distinctProducts),
+            this.formatCsvReportCell(c.unitsSold),
+            this.formatCsvReportCell(c.salesCount),
+            this.formatCsvReportCell(c.revenue),
+            this.formatCsvReportCell(c.discounts),
+            this.formatCsvReportCell(showCost && c.hasCost ? c.cost : ''),
+            this.formatCsvReportCell(showCost && c.hasCost ? c.profit : ''),
+          ].join(','),
+        );
+      }
+      lines.push(
+        [
+          this.formatCsvReportCell('TOTAL'),
+          this.formatCsvReportCell(report.totals.distinctProducts),
+          this.formatCsvReportCell(report.totals.unitsSold),
+          this.formatCsvReportCell(report.totals.salesCount),
+          this.formatCsvReportCell(report.totals.revenue),
+          this.formatCsvReportCell(report.totals.discounts),
+          this.formatCsvReportCell(showCost ? report.totals.cost : ''),
+          this.formatCsvReportCell(showCost ? report.totals.profit : ''),
+        ].join(','),
+      );
+    } else {
+      const headers = [
+        'Código',
+        'Producto',
+        'Categoría',
+        'Unidad',
+        'Cantidad vendida',
+        'Presentaciones vendidas',
+        'Precio promedio',
+        'Total vendido',
+        'Descuentos',
+        'Costo',
+        'Ganancia',
+        'Número de ventas',
+      ];
+      lines.push(headers.map((h) => this.formatCsvReportCell(h)).join(','));
+      for (const it of report.items) {
+        lines.push(
+          [
+            this.formatCsvReportCell(it.code || ''),
+            this.formatCsvReportCell(it.name),
+            this.formatCsvReportCell(it.categoryName),
+            this.formatCsvReportCell(it.unit),
+            this.formatCsvReportCell(it.quantity),
+            this.formatCsvReportCell(this.formatPresentationsLabel(it.presentations, it.unit)),
+            this.formatCsvReportCell(it.avgUnitPrice),
+            this.formatCsvReportCell(it.revenue),
+            this.formatCsvReportCell(it.discounts),
+            this.formatCsvReportCell(showCost && it.hasCost ? it.cost : ''),
+            this.formatCsvReportCell(showCost && it.hasCost ? it.profit : ''),
+            this.formatCsvReportCell(it.salesCount),
+          ].join(','),
+        );
+      }
+      lines.push(
+        [
+          this.formatCsvReportCell('TOTAL'),
+          this.formatCsvReportCell(`${report.totals.distinctProducts} producto(s)`),
+          this.formatCsvReportCell(''),
+          this.formatCsvReportCell(''),
+          this.formatCsvReportCell(report.totals.unitsSold),
+          this.formatCsvReportCell(''),
+          this.formatCsvReportCell(''),
+          this.formatCsvReportCell(report.totals.revenue),
+          this.formatCsvReportCell(report.totals.discounts),
+          this.formatCsvReportCell(showCost ? report.totals.cost : ''),
+          this.formatCsvReportCell(showCost ? report.totals.profit : ''),
+          this.formatCsvReportCell(report.totals.salesCount),
+        ].join(','),
+      );
+    }
+
+    const bizSlug = this.slugifyFilenamePart(businessNameSlugSource(report.business));
+    const filename = `productos-vendidos-${bizSlug}-${report.period.from}-a-${report.period.to}.csv`;
+    return {
+      filename,
+      csvData: `\uFEFF${lines.join('\r\n')}\r\n`,
+    };
+  }
+
+  async exportProductsSoldXlsx(
+    businessId: string,
+    query: {
+      period?: string;
+      from?: string;
+      to?: string;
+      categoryId?: string;
+      sellerId?: string;
+      sortBy?: string;
+      groupBy?: string;
+    },
+  ): Promise<{ filename: string; buffer: Buffer }> {
+    const report = await this.getProductsSoldReport(businessId, query);
+    const isCat = report.filters.groupBy === 'category';
+    const showCost = report.totals.hasCostData;
+    const curFmt = `"${report.business.currencySymbol}"#,##0.00`;
+    const qtyFmt = '#,##0.###';
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'NEXOL POS';
+    wb.created = new Date();
+
+    const ws = wb.addWorksheet(isCat ? 'Por categoría' : 'Productos vendidos');
+
+    if (isCat) {
+      const header = ws.addRow([
+        'Categoría',
+        'Productos distintos',
+        'Unidades vendidas',
+        'Ventas',
+        'Total vendido',
+        'Descuentos',
+        'Costo',
+        'Ganancia',
+      ]);
+      header.font = { bold: true };
+
+      for (const c of report.categories || []) {
+        const row = ws.addRow([
+          this.neutralizeReportCell(c.categoryName),
+          c.distinctProducts,
+          c.unitsSold,
+          c.salesCount,
+          c.revenue,
+          c.discounts,
+          showCost && c.hasCost ? c.cost : null,
+          showCost && c.hasCost ? c.profit : null,
+        ]);
+        row.getCell(3).numFmt = qtyFmt;
+        row.getCell(5).numFmt = curFmt;
+        row.getCell(6).numFmt = curFmt;
+        if (showCost && c.hasCost) {
+          row.getCell(7).numFmt = curFmt;
+          row.getCell(8).numFmt = curFmt;
+        }
+      }
+
+      const totRow = ws.addRow([
+        'TOTAL',
+        report.totals.distinctProducts,
+        report.totals.unitsSold,
+        report.totals.salesCount,
+        report.totals.revenue,
+        report.totals.discounts,
+        showCost ? report.totals.cost : null,
+        showCost ? report.totals.profit : null,
+      ]);
+      totRow.font = { bold: true };
+      totRow.getCell(3).numFmt = qtyFmt;
+      totRow.getCell(5).numFmt = curFmt;
+      totRow.getCell(6).numFmt = curFmt;
+      if (showCost) {
+        totRow.getCell(7).numFmt = curFmt;
+        totRow.getCell(8).numFmt = curFmt;
+      }
+
+      ws.columns = [
+        { width: 28 },
+        { width: 20 },
+        { width: 18 },
+        { width: 12 },
+        { width: 18 },
+        { width: 16 },
+        { width: 18 },
+        { width: 18 },
+      ];
+    } else {
+      const header = ws.addRow([
+        'Código',
+        'Producto',
+        'Categoría',
+        'Unidad',
+        'Cantidad vendida',
+        'Presentaciones vendidas',
+        'Precio promedio',
+        'Total vendido',
+        'Descuentos',
+        'Costo',
+        'Ganancia',
+        'Número de ventas',
+      ]);
+      header.font = { bold: true };
+
+      for (const it of report.items) {
+        const row = ws.addRow([
+          this.neutralizeReportCell(it.code || ''),
+          this.neutralizeReportCell(it.name),
+          this.neutralizeReportCell(it.categoryName),
+          this.neutralizeReportCell(it.unit),
+          it.quantity,
+          this.neutralizeReportCell(this.formatPresentationsLabel(it.presentations, it.unit)),
+          it.avgUnitPrice,
+          it.revenue,
+          it.discounts,
+          showCost && it.hasCost ? it.cost : null,
+          showCost && it.hasCost ? it.profit : null,
+          it.salesCount,
+        ]);
+        row.getCell(1).numFmt = '@';
+        row.getCell(5).numFmt = qtyFmt;
+        row.getCell(7).numFmt = curFmt;
+        row.getCell(8).numFmt = curFmt;
+        row.getCell(9).numFmt = curFmt;
+        if (showCost && it.hasCost) {
+          row.getCell(10).numFmt = curFmt;
+          row.getCell(11).numFmt = curFmt;
+        }
+      }
+
+      const totRow = ws.addRow([
+        'TOTAL',
+        `${report.totals.distinctProducts} producto(s)`,
+        '',
+        '',
+        report.totals.unitsSold,
+        '',
+        null,
+        report.totals.revenue,
+        report.totals.discounts,
+        showCost ? report.totals.cost : null,
+        showCost ? report.totals.profit : null,
+        report.totals.salesCount,
+      ]);
+      totRow.font = { bold: true };
+      totRow.getCell(5).numFmt = qtyFmt;
+      totRow.getCell(8).numFmt = curFmt;
+      totRow.getCell(9).numFmt = curFmt;
+      if (showCost) {
+        totRow.getCell(10).numFmt = curFmt;
+        totRow.getCell(11).numFmt = curFmt;
+      }
+
+      ws.columns = [
+        { width: 16 },
+        { width: 34 },
+        { width: 22 },
+        { width: 12 },
+        { width: 18 },
+        { width: 30 },
+        { width: 16 },
+        { width: 18 },
+        { width: 16 },
+        { width: 18 },
+        { width: 18 },
+        { width: 18 },
+      ];
+    }
+
+    const arrayBuffer = await wb.xlsx.writeBuffer();
+    const buffer = Buffer.from(arrayBuffer as ArrayBuffer);
+    const bizSlug = this.slugifyFilenamePart(businessNameSlugSource(report.business));
+    const filename = `productos-vendidos-${bizSlug}-${report.period.from}-a-${report.period.to}.xlsx`;
     return { filename, buffer };
   }
 }
