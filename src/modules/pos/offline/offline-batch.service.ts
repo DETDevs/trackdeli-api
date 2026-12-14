@@ -1742,10 +1742,55 @@ export class OfflineBatchService {
         .filter(Boolean)
         .join(" · ") || null;
 
+    // 371d: Leer sellerId y sellerName del payload offline (misma validación que SalesService.create).
+    // Si el vendedor no existe, está inactivo o tiene rol inválido, nunca rechazar la venta:
+    // se guarda sin vendedor y se deja registro en auditoría.
+    const rawSellerId =
+      typeof payload.sellerId === "string" && payload.sellerId.trim()
+        ? payload.sellerId.trim()
+        : null;
+    const rawSellerName =
+      typeof payload.sellerName === "string" && payload.sellerName.trim()
+        ? payload.sellerName.trim()
+        : null;
+    let resolvedSellerId: string | null = null;
+    let resolvedSellerName: string | null = null;
+    let invalidOfflineSeller = false;
+
+    if (rawSellerId) {
+      const sellerUser = await tx.user.findFirst({
+        where: {
+          id: rawSellerId,
+          businessId,
+          role: {
+            in: [
+              UserRole.VENDEDOR,
+              UserRole.PREVENTISTA,
+              UserRole.CAJERO,
+              UserRole.ENCARGADO,
+              UserRole.SUPERADMIN,
+            ],
+          },
+          isActive: true,
+        },
+        select: { id: true, name: true },
+      });
+      if (sellerUser) {
+        resolvedSellerId = sellerUser.id;
+        resolvedSellerName = sellerUser.name || rawSellerName || null;
+      } else {
+        invalidOfflineSeller = true;
+      }
+    } else if (rawSellerName) {
+      resolvedSellerName = rawSellerName;
+    }
+
     const sale = await tx.sale.create({
       data: {
         businessId,
         cashierId: opUser.id,
+        sellerId: resolvedSellerId,
+        sellerName: resolvedSellerName,
         cashRegisterId: resolvedShiftId,
         customerId: resolvedCustomer?.id ?? resolvedCustomerId ?? null,
         customerName: effectiveCustomerName,
@@ -1830,6 +1875,29 @@ export class OfflineBatchService {
       },
       include: { items: true },
     });
+
+    if (invalidOfflineSeller) {
+      await this.auditService.record(
+        {
+          businessId,
+          userId: opUser.id,
+          userRole: opUser.role,
+          action: "OFFLINE_SALE_INVALID_SELLER",
+          entityType: "Sale",
+          entityId: sale.id,
+          after: {
+            invoiceNumber: finalInvoiceNumber,
+            requestedSellerId: rawSellerId,
+            requestedSellerName: rawSellerName,
+            clientRequestId: op.clientRequestId.trim(),
+            syncedFromOfflineBatch: true,
+          },
+          reason:
+            "La venta offline traía un vendedor inactivo, inválido o ajeno al negocio; se guardó sin vendedor.",
+        },
+        tx as any,
+      );
+    }
 
     // ── Descuento de inventario + StockMovement + InventoryDiscrepancy ──
     for (let idx = 0; idx < preparedLines.length; idx++) {
@@ -2147,8 +2215,8 @@ export class OfflineBatchService {
         customerName: effectiveCustomerName,
         customerIdNumber: effectiveCustomerIdNumber,
         customerPhone: effectiveCustomerPhone,
-        sellerId: opUser.id,
-        sellerName: opUser.name,
+        sellerId: resolvedSellerId || opUser.id,
+        sellerName: resolvedSellerName || opUser.name,
         items: warrantyInputs,
         isOffline: true,
       });

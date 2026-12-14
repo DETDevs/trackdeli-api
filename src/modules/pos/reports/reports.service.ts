@@ -3139,148 +3139,170 @@ export class ReportsService {
       orderBy: { name: 'asc' },
     });
 
-    const results = await Promise.all(
-      sellers.map(async (seller) => {
-        // Tickets del vendedor en el período
-        const tickets = await this.prisma.presaleTicket.findMany({
-          where: {
-            businessId,
-            sellerId: seller.id,
-            sentAt: { gte: fromDate, lte: toDate },
-          },
-          select: {
-            id: true,
-            status: true,
-            total: true,
-          },
-        });
+    if (sellers.length === 0) {
+      return {
+        period: {
+          from: formatDateInTimezone(fromDate, 'America/Managua'),
+          to: formatDateInTimezone(toDate, 'America/Managua'),
+        },
+        sellers: [],
+        _rawResults: [],
+      };
+    }
 
-        const ticketsSent = tickets.length;
-        const ticketsCharged = tickets.filter((t) => t.status === 'CHARGED').length;
-        const ticketsCancelled = tickets.filter((t) => t.status === 'CANCELLED').length;
-        const ticketsExpired = tickets.filter((t) => t.status === 'EXPIRED').length;
-        const conversionRate =
-          ticketsSent > 0 ? Math.round((ticketsCharged / ticketsSent) * 10000) / 100 : 0;
+    const sellerIds = sellers.map((s) => s.id);
+    const toCents = (v: any) => Math.round((Number(v) || 0) * 100);
+    const fromCents = (c: number) => Math.round(c) / 100;
+    const round3 = (v: any) => Math.round((Number(v) || 0) * 1000) / 1000;
 
-        // Ventas asociadas a este vendedor
-        const salesWhere: any = {
+    // 371d: Reusar la misma CTE de products-sold (estados válidos, neto pre-IVA descontando
+    // descuento global, devoluciones por quantity - returnedQty, sin línea de envío),
+    // aplicando filtro origin='SELLER' solo cuando la venta viene de un ticket de dos pasos.
+    const sellerLinesFilter = {
+      sellerIds,
+      channel: channel?.trim() || undefined,
+      respectPresaleOrigin: true,
+      includeCost: false,
+    };
+
+    const [allTickets, sellerSummaries, sellerProductRows] = await Promise.all([
+      this.prisma.presaleTicket.findMany({
+        where: {
           businessId,
-          sellerId: seller.id,
-          createdAt: { gte: fromDate, lte: toDate },
-          status: { not: 'CANCELLED' },
-        };
-        if (channel) {
-          salesWhere.channel = channel;
-        }
-
-        const sales = await this.prisma.sale.findMany({
-          where: salesWhere,
-          select: {
-            id: true,
-            items: {
-              select: {
-                productId: true,
-                productName: true,
-                quantity: true,
-                subtotal: true,
-                origin: true,
-              },
-            },
-          },
-        });
-
-        // Monto bruto: solo líneas SELLER
-        let grossSales = 0;
-        let unitsSold = 0;
-        const productStats = new Map<
-          string,
-          { productId: string; productName: string; quantity: number; subtotal: number }
-        >();
-
-        for (const sale of sales) {
-          for (const item of sale.items) {
-            if (item.origin === 'SELLER') {
-              const sub = Number(item.subtotal);
-              const qty = Number(item.quantity);
-              grossSales += sub;
-
-              // Excluir línea de envío de topProducts, productsCount y unitsSold
-              const isDeliveryItem =
-                !item.productId &&
-                (item.productName.toLowerCase().includes('envío') ||
-                  item.productName.toLowerCase().includes('envio') ||
-                  item.productName.toLowerCase().includes('domicilio'));
-
-              if (!isDeliveryItem) {
-                unitsSold += qty;
-
-                const key = item.productId || item.productName;
-                const existing = productStats.get(key) || {
-                  productId: item.productId || '',
-                  productName: item.productName,
-                  quantity: 0,
-                  subtotal: 0,
-                };
-                existing.quantity += qty;
-                existing.subtotal += sub;
-                productStats.set(key, existing);
-              }
-            }
-          }
-        }
-
-        // Devoluciones descontadas (incluye devoluciones posteriores asociadas a las ventas del período)
-        const saleIds = sales.map((s) => s.id);
-        let returnsAmount = 0;
-        if (saleIds.length > 0) {
-          const returns = await this.prisma.saleReturn.findMany({
-            where: {
-              businessId,
-              saleId: { in: saleIds },
-            },
-            select: { refundAmount: true },
-          });
-          returnsAmount = returns.reduce((sum, r) => sum + Number(r.refundAmount || 0), 0);
-        }
-
-        const netSales = Math.max(0, Math.round((grossSales - returnsAmount) * 100) / 100);
-        const salesCount = sales.length;
-        const chargedOrSalesCount = ticketsCharged > 0 ? ticketsCharged : salesCount;
-        const averageTicket =
-          chargedOrSalesCount > 0 ? Math.round((netSales / chargedOrSalesCount) * 100) / 100 : 0;
-
-        const allProductsSorted = Array.from(productStats.values())
-          .sort((a, b) => b.subtotal - a.subtotal)
-          .map((p) => ({
-            productId: p.productId,
-            productName: p.productName,
-            units: Math.round(p.quantity * 1000) / 1000,
-            revenue: Math.round(p.subtotal * 100) / 100,
-          }));
-
-        const productsCount = allProductsSorted.length;
-        const topProducts = allProductsSorted.slice(0, topLimit);
-
-        return {
-          sellerId: seller.id,
-          sellerName: seller.name || seller.email,
-          ticketsSent,
-          ticketsCharged,
-          ticketsCancelled,
-          ticketsExpired,
-          conversionRate,
-          grossSales: Math.round(grossSales * 100) / 100,
-          returnsDiscounted: Math.round(returnsAmount * 100) / 100,
-          netSales,
-          salesCount,
-          averageTicket,
-          unitsSold: Math.round(unitsSold * 1000) / 1000,
-          productsCount,
-          topProducts,
-          _allProducts: allProductsSorted,
-        };
+          sellerId: { in: sellerIds },
+          sentAt: { gte: fromDate, lte: toDate },
+        },
+        select: {
+          id: true,
+          sellerId: true,
+          status: true,
+          total: true,
+        },
       }),
-    );
+      this.prisma.$queryRaw<
+        Array<{
+          sellerId: string;
+          salesCount: number;
+          grossRevenue: number;
+          netRevenue: number;
+          unitsSold: number;
+        }>
+      >`
+        WITH ${this.getProductsSoldLinesSql(businessId, fromDate, toDate, sellerLinesFilter)}
+        SELECT
+          seller_id AS "sellerId",
+          COUNT(DISTINCT sale_id)::int AS "salesCount",
+          COALESCE(SUM(gross_line_revenue), 0)::float AS "grossRevenue",
+          COALESCE(SUM(line_revenue), 0)::float AS "netRevenue",
+          COALESCE(SUM(net_base_qty), 0)::float AS "unitsSold"
+        FROM ps_lines
+        GROUP BY seller_id;
+      `,
+      this.prisma.$queryRaw<
+        Array<{
+          sellerId: string;
+          groupKey: string;
+          productId: string | null;
+          productName: string | null;
+          units: number;
+          revenue: number;
+        }>
+      >`
+        WITH ${this.getProductsSoldLinesSql(businessId, fromDate, toDate, sellerLinesFilter)}
+        SELECT
+          seller_id AS "sellerId",
+          group_key AS "groupKey",
+          (ARRAY_AGG(product_id ORDER BY sale_created_at DESC))[1] AS "productId",
+          (ARRAY_AGG(product_name ORDER BY sale_created_at DESC))[1] AS "productName",
+          COALESCE(SUM(net_base_qty), 0)::float AS units,
+          COALESCE(SUM(line_revenue), 0)::float AS revenue
+        FROM ps_lines
+        WHERE net_pres_qty > 0
+        GROUP BY seller_id, group_key;
+      `,
+    ]);
+
+    const ticketsBySeller = new Map<string, typeof allTickets>();
+    for (const t of allTickets) {
+      const list = ticketsBySeller.get(t.sellerId) || [];
+      list.push(t);
+      ticketsBySeller.set(t.sellerId, list);
+    }
+
+    const summaryBySeller = new Map(sellerSummaries.map((row) => [row.sellerId, row]));
+
+    const productsBySeller = new Map<
+      string,
+      Array<{ productId: string; productName: string; units: number; revenue: number; _revenueCents: number }>
+    >();
+    for (const row of sellerProductRows) {
+      const list = productsBySeller.get(row.sellerId) || [];
+      const revCents = toCents(row.revenue);
+      list.push({
+        productId: row.productId || '',
+        productName: row.productName || 'Sin nombre',
+        units: round3(row.units),
+        revenue: fromCents(revCents),
+        _revenueCents: revCents,
+      });
+      productsBySeller.set(row.sellerId, list);
+    }
+
+    const results = sellers.map((seller) => {
+      const tickets = ticketsBySeller.get(seller.id) || [];
+      const ticketsSent = tickets.length;
+      const ticketsCharged = tickets.filter((t) => t.status === 'CHARGED').length;
+      const ticketsCancelled = tickets.filter((t) => t.status === 'CANCELLED').length;
+      const ticketsExpired = tickets.filter((t) => t.status === 'EXPIRED').length;
+      const conversionRate =
+        ticketsSent > 0 ? Math.round((ticketsCharged / ticketsSent) * 10000) / 100 : 0;
+
+      const summary = summaryBySeller.get(seller.id);
+      const rawProducts = (productsBySeller.get(seller.id) || []).sort(
+        (a, b) => b._revenueCents - a._revenueCents || b.units - a.units,
+      );
+
+      let netSalesCents = 0;
+      let unitsSoldSum = 0;
+      for (const p of rawProducts) {
+        netSalesCents += p._revenueCents;
+        unitsSoldSum += p.units;
+      }
+
+      const rawGrossCents = toCents(summary?.grossRevenue || 0);
+      const grossSalesCents = Math.max(netSalesCents, rawGrossCents);
+      const returnsCents = Math.max(0, grossSalesCents - netSalesCents);
+
+      const salesCount = Number(summary?.salesCount || 0);
+      const chargedOrSalesCount = ticketsCharged > 0 ? ticketsCharged : salesCount;
+      const averageTicket =
+        chargedOrSalesCount > 0
+          ? fromCents(Math.round(netSalesCents / chargedOrSalesCount))
+          : 0;
+
+      const allProductsSorted = rawProducts.map(({ _revenueCents, ...p }) => p);
+      const productsCount = allProductsSorted.length;
+      const topProducts = allProductsSorted.slice(0, topLimit);
+
+      return {
+        sellerId: seller.id,
+        sellerName: seller.name || seller.email,
+        ticketsSent,
+        ticketsCharged,
+        ticketsCancelled,
+        ticketsExpired,
+        conversionRate,
+        grossSales: fromCents(grossSalesCents),
+        returnsDiscounted: fromCents(returnsCents),
+        netSales: fromCents(netSalesCents),
+        salesCount,
+        averageTicket,
+        unitsSold: round3(unitsSoldSum),
+        productsCount,
+        topProducts,
+        _allProducts: allProductsSorted,
+      };
+    });
 
     return {
       period: {
@@ -4910,10 +4932,21 @@ export class ReportsService {
     businessId: string,
     fromDt: Date,
     toDt: Date,
-    filters: { categoryId?: string; sellerId?: string },
+    filters: {
+      categoryId?: string;
+      sellerId?: string;
+      sellerIds?: string[];
+      channel?: string;
+      respectPresaleOrigin?: boolean;
+      includeCost?: boolean;
+    },
   ) {
+    const includeCost = filters.includeCost !== false;
+
     let sellerFilterSql = Prisma.empty;
-    if (filters.sellerId) {
+    if (filters.sellerIds && filters.sellerIds.length > 0) {
+      sellerFilterSql = Prisma.sql`AND s."sellerId" IN (${Prisma.join(filters.sellerIds)})`;
+    } else if (filters.sellerId) {
       const cleanSeller = filters.sellerId.trim();
       if (cleanSeller.toLowerCase() === 'none') {
         sellerFilterSql = Prisma.sql`AND s."sellerId" IS NULL`;
@@ -4921,6 +4954,14 @@ export class ReportsService {
         sellerFilterSql = Prisma.sql`AND s."sellerId" = ${cleanSeller}`;
       }
     }
+
+    const channelFilterSql = filters.channel
+      ? Prisma.sql`AND s."channel" = ${filters.channel}`
+      : Prisma.empty;
+
+    const presaleOriginFilterSql = filters.respectPresaleOrigin
+      ? Prisma.sql`AND (s."presaleTicketId" IS NULL OR i.origin = 'SELLER')`
+      : Prisma.empty;
 
     let categoryFilterSql = Prisma.empty;
     if (filters.categoryId) {
@@ -4936,9 +4977,33 @@ export class ReportsService {
       }
     }
 
+    const costColumnsSql = includeCost
+      ? Prisma.sql`,
+          CASE
+            WHEN i."cost_source" = 'LABOR' AND COALESCE(i."unit_cost", 0) = 0 AND pc.cost_source = 'RECIPE' AND pc.unit_cost IS NOT NULL THEN 'RECIPE'
+            WHEN i."cost_source" IS NOT NULL THEN
+              CASE WHEN i."cost_source" = 'NONE' THEN 'UNKNOWN' ELSE i."cost_source" END
+            ELSE COALESCE(pc.cost_source, 'UNKNOWN')
+          END AS resolved_cost_source,
+          CASE
+            WHEN i."cost_source" = 'LABOR' AND COALESCE(i."unit_cost", 0) = 0 AND pc.cost_source = 'RECIPE' AND pc.unit_cost IS NOT NULL
+              THEN (pc.unit_cost::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))
+            WHEN i."unit_cost" IS NOT NULL AND COALESCE(i."cost_source", '') <> 'NONE'
+              THEN (i."unit_cost"::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)))
+            WHEN pc.cost_source IS NOT NULL AND pc.cost_source <> 'UNKNOWN' AND pc.unit_cost IS NOT NULL
+              THEN (pc.unit_cost::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))
+            ELSE NULL
+          END::float AS line_cost`
+      : Prisma.empty;
+
+    const costJoinSql = includeCost
+      ? Prisma.sql`LEFT JOIN product_costs pc ON pc.product_id = i."productId"`
+      : Prisma.empty;
+
     return Prisma.sql`
       ps_lines AS (
         SELECT
+          s."sellerId" AS seller_id,
           COALESCE(i."productId", 'DELETED::' || i."productName") AS group_key,
           i."productId" AS product_id,
           COALESCE(p.name, i."productName") AS product_name,
@@ -4954,6 +5019,15 @@ export class ReportsService {
           COALESCE(i."conversionFactor", 1)::float AS conversion_factor,
           GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0))::float AS net_pres_qty,
           (GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))::float AS net_base_qty,
+          (
+            CASE
+              WHEN s."taxModel" = 'PER_LINE' THEN
+                GREATEST(0, i.subtotal - COALESCE(i."manualDiscountShare", 0))
+              ELSE
+                ((CASE WHEN i.quantity > 0 THEN i.subtotal / i.quantity ELSE i."unitPrice" END) * GREATEST(0, i.quantity))
+                * (CASE WHEN s.subtotal > 0 THEN (1 - (s."discountAmount" / s.subtotal)) ELSE 1 END)
+            END
+          )::float AS gross_line_revenue,
           (
             CASE
               WHEN s."taxModel" = 'PER_LINE' THEN
@@ -4986,27 +5060,12 @@ export class ReportsService {
                 + ((CASE WHEN i.quantity > 0 THEN i.subtotal / i.quantity ELSE i."unitPrice" END) * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)))
                   * (CASE WHEN s.subtotal > 0 THEN (s."discountAmount" / s.subtotal) ELSE 0 END)
             END
-          )::float AS line_discount,
-          CASE
-            WHEN i."cost_source" = 'LABOR' AND COALESCE(i."unit_cost", 0) = 0 AND pc.cost_source = 'RECIPE' AND pc.unit_cost IS NOT NULL THEN 'RECIPE'
-            WHEN i."cost_source" IS NOT NULL THEN
-              CASE WHEN i."cost_source" = 'NONE' THEN 'UNKNOWN' ELSE i."cost_source" END
-            ELSE COALESCE(pc.cost_source, 'UNKNOWN')
-          END AS resolved_cost_source,
-          CASE
-            WHEN i."cost_source" = 'LABOR' AND COALESCE(i."unit_cost", 0) = 0 AND pc.cost_source = 'RECIPE' AND pc.unit_cost IS NOT NULL
-              THEN (pc.unit_cost::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))
-            WHEN i."unit_cost" IS NOT NULL AND COALESCE(i."cost_source", '') <> 'NONE'
-              THEN (i."unit_cost"::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)))
-            WHEN pc.cost_source IS NOT NULL AND pc.cost_source <> 'UNKNOWN' AND pc.unit_cost IS NOT NULL
-              THEN (pc.unit_cost::float * GREATEST(0, i.quantity - COALESCE(i."returnedQty", 0)) * COALESCE(i."conversionFactor", 1))
-            ELSE NULL
-          END::float AS line_cost,
+          )::float AS line_discount${costColumnsSql},
           s.id AS sale_id,
           s."createdAt" AS sale_created_at
         FROM pos_sale_items i
         JOIN pos_sales s ON s.id = i."saleId"
-        LEFT JOIN product_costs pc ON pc.product_id = i."productId"
+        ${costJoinSql}
         LEFT JOIN pos_products p ON p.id = i."productId"
         LEFT JOIN pos_categories cat ON cat.id = p."categoryId"
         WHERE s."businessId" = ${businessId}
@@ -5014,6 +5073,8 @@ export class ReportsService {
           AND (s."createdAt" AT TIME ZONE 'UTC') >= ${fromDt}
           AND (s."createdAt" AT TIME ZONE 'UTC') <= ${toDt}
           ${sellerFilterSql}
+          ${channelFilterSql}
+          ${presaleOriginFilterSql}
           ${categoryFilterSql}
           AND NOT (
             i."productId" IS NULL
