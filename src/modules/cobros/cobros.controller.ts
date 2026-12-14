@@ -3,13 +3,16 @@ import {
   Controller,
   Get,
   Headers,
+  HttpCode,
   Param,
   Patch,
   Post,
   Put,
   Query,
   Res,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { Response } from 'express';
 import { UserRole } from '@prisma/client';
@@ -102,6 +105,13 @@ import {
   ApplySchoolYearRolloverDto,
   PreviewSchoolYearRolloverDto,
 } from './dto/cobros-rollover.dto';
+import { CobrosStudentsImportService } from './cobros-students-import.service';
+import { CobrosExcelFileInterceptor } from './cobros-excel-file.interceptor';
+import {
+  ExportCobrosStudentsQueryDto,
+  ImportCobrosFileQueryDto,
+  ImportCobrosStudentsDto,
+} from './dto/cobros-students-import.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, CobrosGuard, RolesGuard)
@@ -124,14 +134,34 @@ export class CobrosController {
     private readonly noticesService: CobrosNoticesService,
     private readonly reportsService: CobrosReportsService,
     private readonly rolloverService: CobrosRolloverService,
+    private readonly studentsImportService: CobrosStudentsImportService,
   ) {}
+
+  private buildContentDisposition(filenameUtf8: string): string {
+    const asciiFallback = filenameUtf8
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\x20-\x7E]/g, '')
+      .replace(/["\\]/g, '_');
+    const encoded = encodeURIComponent(filenameUtf8);
+    return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+  }
+
+  private sendXlsx(buffer: Buffer, filename: string, res: Response) {
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader('Content-Disposition', this.buildContentDisposition(filename));
+    res.send(buffer);
+  }
 
   private sendJsonOrCsv(result: any, res: Response) {
     if (result && result.isCsv) {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${result.filename}"`,
+        this.buildContentDisposition(result.filename),
       );
       return result.csvData;
     }
@@ -341,6 +371,92 @@ export class CobrosController {
     return this.studentsService.findAll(
       resolveBusinessId(user, query.businessId),
       query,
+    );
+  }
+
+  @Get('students/import-template')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async getStudentsImportTemplate(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid: string | undefined,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } =
+      await this.studentsImportService.generateImportTemplate(
+        resolveBusinessId(user, qBid),
+      );
+    this.sendXlsx(buffer, filename, res);
+  }
+
+  @Get('students/export')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  async exportStudents(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ExportCobrosStudentsQueryDto,
+    @Res() res: Response,
+  ) {
+    const result = await this.studentsImportService.exportStudents(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+    if ('buffer' in result) {
+      this.sendXlsx(result.buffer, result.filename, res);
+      return;
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      this.buildContentDisposition(result.filename),
+    );
+    res.send(result.csvData);
+  }
+
+  @Post('students/import/file')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @UseInterceptors(CobrosExcelFileInterceptor)
+  importStudentsFromFile(
+    @UploadedFile() file: Express.Multer.File,
+    @Query() query: ImportCobrosFileQueryDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.studentsImportService.importStudentsFromFile(
+      resolveBusinessId(user, query.businessId),
+      file,
+      query,
+      user,
+    );
+  }
+
+  @Post('students/import/errors-file')
+  @HttpCode(200)
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @UseInterceptors(CobrosExcelFileInterceptor)
+  async downloadStudentsImportErrorsFile(
+    @UploadedFile() file: Express.Multer.File,
+    @Query('businessId') qBid: string | undefined,
+    @CurrentUser() user: JwtPayload,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } =
+      await this.studentsImportService.buildImportErrorsWorkbook(
+        resolveBusinessId(user, qBid),
+        file,
+        user,
+      );
+    this.sendXlsx(buffer, filename, res);
+  }
+
+  @Post('students/import')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  importStudents(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: ImportCobrosStudentsDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.studentsImportService.importStudents(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
     );
   }
 
