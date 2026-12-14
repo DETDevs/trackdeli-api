@@ -422,6 +422,10 @@ model Business {
   cobrosPayments             CobrosPayment[]
   cobrosSolvencyCounter      CobrosSolvencyCounter?
   cobrosSolvencyCertificates CobrosSolvencyCertificate[]
+  cobrosNoticeDismissals     CobrosNoticeDismissal[]
+  cobrosExpenseCategories    CobrosExpenseCategory[]
+  cobrosExpenses             CobrosExpense[]
+  cobrosRollovers            CobrosSchoolYearRollover[]
   presaleTickets        PresaleTicket[]
   presaleCounters       PresaleCounter[]
 
@@ -4303,6 +4307,7 @@ model CobrosCashRegister {
   deviceName      String?               @db.VarChar(120)
   movements       CobrosCashMovement[]
   payments        CobrosPayment[]
+  expenses        CobrosExpense[]
   createdAt       DateTime              @default(now())
   updatedAt       DateTime              @updatedAt
 
@@ -4436,4 +4441,88 @@ model CobrosSolvencyCertificate {
   @@unique([businessId, number])
   @@index([businessId, studentId, issuedAt])
   @@map("cobros_solvency_certificates")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 364a — NEXOL COBROS: AVISOS DESCARTADOS, GASTOS Y REINSCRIPCIÓN
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model CobrosNoticeDismissal {
+  id            String   @id @default(uuid())
+  businessId    String
+  business      Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  userId        String   @db.VarChar(100)
+  noticeType    String   @db.VarChar(60)
+  dismissedDate String   @db.VarChar(10) // YYYY-MM-DD (America/Managua)
+  createdAt     DateTime @default(now())
+
+  @@unique([businessId, userId, noticeType, dismissedDate])
+  @@index([businessId, userId, dismissedDate])
+  @@map("cobros_notice_dismissals")
+}
+
+model CobrosExpenseCategory {
+  id         String          @id @default(uuid())
+  businessId String
+  business   Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name       String          @db.VarChar(100)
+  isActive   Boolean         @default(true)
+  expenses   CobrosExpense[]
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  @@unique([businessId, name])
+  @@index([businessId, isActive])
+  @@map("cobros_expense_categories")
+}
+
+model CobrosExpense {
+  id               String                @id @default(uuid())
+  businessId       String
+  business         Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  date             DateTime
+  categoryId       String
+  category         CobrosExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  description      String                @db.VarChar(300)
+  amount           Decimal               @db.Decimal(12, 2)
+  currency         String                @default("NIO") @db.VarChar(10) // NIO | USD
+  exchangeRate     Decimal               @default(1) @db.Decimal(12, 4)
+  amountNio        Decimal               @db.Decimal(12, 2)
+  method           String                @db.VarChar(20) // CASH | TRANSFER | OTHER
+  reference        String?               @db.VarChar(120)
+  fromCashRegister Boolean               @default(false)
+  registerId       String?
+  register         CobrosCashRegister?   @relation(fields: [registerId], references: [id], onDelete: SetNull)
+  createdById      String                @db.VarChar(100)
+  createdByName    String?               @db.VarChar(120)
+  status           String                @default("ACTIVE") @db.VarChar(20) // ACTIVE | VOIDED
+  voidReason       String?               @db.Text
+  voidedById       String?               @db.VarChar(100)
+  voidedAt         DateTime?
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+
+  @@index([businessId, date, status])
+  @@index([businessId, categoryId, status])
+  @@index([registerId])
+  @@map("cobros_expenses")
+}
+
+model CobrosSchoolYearRollover {
+  id                     String   @id @default(uuid())
+  businessId             String
+  business               Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  fromYear               Int
+  toYear                 Int
+  mapping                Json
+  movedCount             Int      @default(0)
+  graduatedCount         Int      @default(0)
+  enrollmentCreatedCount Int      @default(0)
+  appliedById            String   @db.VarChar(100)
+  appliedByName          String?  @db.VarChar(120)
+  appliedAt              DateTime @default(now())
+
+  @@unique([businessId, toYear])
+  @@index([businessId, appliedAt])
+  @@map("cobros_school_year_rollovers")
 }

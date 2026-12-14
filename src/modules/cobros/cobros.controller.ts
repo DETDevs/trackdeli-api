@@ -8,8 +8,10 @@ import {
   Post,
   Put,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CobrosGuard } from '../../common/guards/cobros.guard';
@@ -80,6 +82,26 @@ import {
   ListSolvencyCertificatesQueryDto,
   StudentSolvencyQueryDto,
 } from './dto/cobros-solvency.dto';
+import { CobrosExpensesService } from './cobros-expenses.service';
+import {
+  CreateCobrosExpenseCategoryDto,
+  CreateCobrosExpenseDto,
+  ListCobrosExpenseCategoriesQueryDto,
+  ListCobrosExpensesQueryDto,
+  UpdateCobrosExpenseCategoryDto,
+  VoidCobrosExpenseDto,
+} from './dto/cobros-expenses.dto';
+import { CobrosNoticesService } from './cobros-notices.service';
+import { CobrosReportsService } from './cobros-reports.service';
+import {
+  CobrosArrearsReportQueryDto,
+  CobrosDateRangeReportQueryDto,
+} from './dto/cobros-reports.dto';
+import { CobrosRolloverService } from './cobros-rollover.service';
+import {
+  ApplySchoolYearRolloverDto,
+  PreviewSchoolYearRolloverDto,
+} from './dto/cobros-rollover.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, CobrosGuard, RolesGuard)
@@ -98,7 +120,23 @@ export class CobrosController {
     private readonly cashService: CobrosCashService,
     private readonly paymentsService: CobrosPaymentsService,
     private readonly solvencyService: CobrosSolvencyService,
+    private readonly expensesService: CobrosExpensesService,
+    private readonly noticesService: CobrosNoticesService,
+    private readonly reportsService: CobrosReportsService,
+    private readonly rolloverService: CobrosRolloverService,
   ) {}
+
+  private sendJsonOrCsv(result: any, res: Response) {
+    if (result && result.isCsv) {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${result.filename}"`,
+      );
+      return result.csvData;
+    }
+    return result;
+  }
 
   // ── Políticas de NEXOL Cobros ───────────────────────────────────────────
 
@@ -627,5 +665,219 @@ export class CobrosController {
       resolveBusinessId(user, qBid),
       id,
     );
+  }
+
+  // ── Inicio / Dashboard (/cobros/dashboard) ──────────────────────────────
+
+  @Get('dashboard')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getDashboard(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.reportsService.getDashboard(resolveBusinessId(user, qBid), user);
+  }
+
+  // ── Reportes (/cobros/reports/*) ────────────────────────────────────────
+
+  @Get('reports/collections')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportCollections(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: CobrosDateRangeReportQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.reportsService.getCollectionsReport(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+    return this.sendJsonOrCsv(result, res);
+  }
+
+  @Get('reports/arrears')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportArrears(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: CobrosArrearsReportQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.reportsService.getArrearsReport(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+    return this.sendJsonOrCsv(result, res);
+  }
+
+  @Get('reports/voids')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportVoids(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: CobrosDateRangeReportQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.reportsService.getVoidsReport(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+    return this.sendJsonOrCsv(result, res);
+  }
+
+  @Get('reports/income-expenses')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportIncomeExpenses(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: CobrosDateRangeReportQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.reportsService.getIncomeExpensesReport(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+    return this.sendJsonOrCsv(result, res);
+  }
+
+  @Get('reports/cash-closings')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async reportCashClosings(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: CobrosDateRangeReportQueryDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.reportsService.getCashClosingsReport(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+    return this.sendJsonOrCsv(result, res);
+  }
+
+  // ── Avisos dentro del sistema (/cobros/notices) ─────────────────────────
+
+  @Get('notices')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getNotices(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.noticesService.getNotices(resolveBusinessId(user, qBid), user);
+  }
+
+  @Post('notices/:type/dismiss')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  dismissNotice(
+    @CurrentUser() user: JwtPayload,
+    @Param('type') type: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.noticesService.dismissNotice(
+      resolveBusinessId(user, qBid),
+      type,
+      user,
+    );
+  }
+
+  // ── Gastos (/cobros/expense-categories y /cobros/expenses) ──────────────
+
+  @Get('expense-categories')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  listExpenseCategories(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosExpenseCategoriesQueryDto,
+  ) {
+    return this.expensesService.listCategories(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('expense-categories')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createExpenseCategory(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosExpenseCategoryDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.expensesService.createCategory(
+      resolveBusinessId(user, qBid),
+      dto,
+    );
+  }
+
+  @Patch('expense-categories/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  updateExpenseCategory(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: UpdateCobrosExpenseCategoryDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.expensesService.updateCategory(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+    );
+  }
+
+  @Get('expenses')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  listExpenses(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosExpensesQueryDto,
+  ) {
+    return this.expensesService.listExpenses(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('expenses')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createExpense(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosExpenseDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.expensesService.createExpense(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+    );
+  }
+
+  @Post('expenses/:id/void')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  voidExpense(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: VoidCobrosExpenseDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.expensesService.voidExpense(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+    );
+  }
+
+  // ── Reinscripción anual (/cobros/school-year/rollover) ──────────────────
+
+  @Post('school-year/rollover/preview')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  previewRollover(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: PreviewSchoolYearRolloverDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.rolloverService.preview(resolveBusinessId(user, qBid), dto);
+  }
+
+  @Post('school-year/rollover/apply')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  applyRollover(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: ApplySchoolYearRolloverDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.rolloverService.apply(resolveBusinessId(user, qBid), dto, user);
   }
 }

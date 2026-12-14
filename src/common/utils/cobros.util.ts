@@ -130,3 +130,29 @@ export function formatCobrosReceiptNumber(prefix: string, num: number): string {
 export function formatSolvencyNumber(num: number): string {
   return `SOL-${String(num).padStart(4, '0')}`;
 }
+
+export const COBROS_NOTICE_TYPES = [
+  'UPCOMING_DUE_3D',
+  'NEW_ARREARS_7D',
+  'CASH_OPEN_PREVIOUS_DAY',
+  'MISSING_MONTH_CHARGES',
+  'EXCHANGE_RATE_STALE_7D',
+  'VOIDED_PAYMENTS_TODAY',
+] as const;
+export type CobrosNoticeType = (typeof COBROS_NOTICE_TYPES)[number];
+
+export const COBROS_EXPENSE_METHODS = ['CASH', 'TRANSFER', 'OTHER'] as const;
+export type CobrosExpenseMethod = (typeof COBROS_EXPENSE_METHODS)[number];
+
+export const COBROS_EXPENSE_STATUSES = ['ACTIVE', 'VOIDED'] as const;
+export type CobrosExpenseStatus = (typeof COBROS_EXPENSE_STATUSES)[number];
+
+export const COBROS_DEFAULT_EXPENSE_CATEGORIES = [
+  'Salarios',
+  'Servicios básicos',
+  'Mantenimiento',
+  'Materiales y útiles',
+  'Otros',
+] as const;
+
+export const COBROS_MAX_REPORT_DAYS = 400;

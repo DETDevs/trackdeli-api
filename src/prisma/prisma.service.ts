@@ -2367,6 +2367,7 @@ WHERE a."customerId" = c."id"
       await this.ensureCobrosStructureSchema();
       await this.ensureCobrosChargesSchema();
       await this.ensureCobrosCashAndPaymentsSchema();
+      await this.ensureCobrosOperationsAndRolloverSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -9278,6 +9279,146 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 363a - Advertencia sincronizando esquema caja/pagos/solvencia: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 364a — NEXOL Cobros: avisos descartados, categorías de gastos, gastos y reinscripción anual.
+   * DDL aditivo e idempotente dentro de una transacción con advisory lock 340020.
+   */
+  private async ensureCobrosOperationsAndRolloverSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340020);`);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_notice_dismissals" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "userId" VARCHAR(100) NOT NULL,
+              "noticeType" VARCHAR(60) NOT NULL,
+              "dismissedDate" VARCHAR(10) NOT NULL,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_notice_dismissals_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_notice_dismissals_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_notice_dismissals_unique_day"
+            ON "cobros_notice_dismissals"("businessId", "userId", "noticeType", "dismissedDate");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_notice_dismissals_lookup_idx"
+            ON "cobros_notice_dismissals"("businessId", "userId", "dismissedDate");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_expense_categories" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "name" VARCHAR(100) NOT NULL,
+              "isActive" BOOLEAN NOT NULL DEFAULT true,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_expense_categories_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_expense_categories_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_expense_categories_businessId_name_key"
+            ON "cobros_expense_categories"("businessId", "name");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_expense_categories_businessId_isActive_idx"
+            ON "cobros_expense_categories"("businessId", "isActive");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_expenses" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "date" TIMESTAMP(3) NOT NULL,
+              "categoryId" TEXT NOT NULL,
+              "description" VARCHAR(300) NOT NULL,
+              "amount" DECIMAL(12, 2) NOT NULL,
+              "currency" VARCHAR(10) NOT NULL DEFAULT 'NIO',
+              "exchangeRate" DECIMAL(12, 4) NOT NULL DEFAULT 1,
+              "amountNio" DECIMAL(12, 2) NOT NULL,
+              "method" VARCHAR(20) NOT NULL,
+              "reference" VARCHAR(120),
+              "fromCashRegister" BOOLEAN NOT NULL DEFAULT false,
+              "registerId" TEXT,
+              "createdById" VARCHAR(100) NOT NULL,
+              "createdByName" VARCHAR(120),
+              "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+              "voidReason" TEXT,
+              "voidedById" VARCHAR(100),
+              "voidedAt" TIMESTAMP(3),
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_expenses_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_expenses_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "cobros_expenses_categoryId_fkey"
+                FOREIGN KEY ("categoryId") REFERENCES "cobros_expense_categories"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT "cobros_expenses_registerId_fkey"
+                FOREIGN KEY ("registerId") REFERENCES "cobros_cash_registers"("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_expenses_businessId_date_status_idx"
+            ON "cobros_expenses"("businessId", "date", "status");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_expenses_businessId_categoryId_status_idx"
+            ON "cobros_expenses"("businessId", "categoryId", "status");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_expenses_registerId_idx"
+            ON "cobros_expenses"("registerId");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_school_year_rollovers" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "fromYear" INTEGER NOT NULL,
+              "toYear" INTEGER NOT NULL,
+              "mapping" JSONB NOT NULL,
+              "movedCount" INTEGER NOT NULL DEFAULT 0,
+              "graduatedCount" INTEGER NOT NULL DEFAULT 0,
+              "enrollmentCreatedCount" INTEGER NOT NULL DEFAULT 0,
+              "appliedById" VARCHAR(100) NOT NULL,
+              "appliedByName" VARCHAR(120),
+              "appliedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_school_year_rollovers_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_school_year_rollovers_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_school_year_rollovers_businessId_toYear_key"
+            ON "cobros_school_year_rollovers"("businessId", "toYear");
+          `);
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_school_year_rollovers_businessId_appliedAt_idx"
+            ON "cobros_school_year_rollovers"("businessId", "appliedAt");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 364a - Tablas de avisos, gastos y reinscripción de NEXOL Cobros sincronizadas',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 364a - Advertencia sincronizando esquema avisos/gastos/reinscripción: ${err?.message || err}`,
       );
       throw err;
     }

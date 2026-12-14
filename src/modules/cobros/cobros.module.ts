@@ -16,6 +16,10 @@ import { CobrosChargesSchedulerService } from './cobros-charges-scheduler.servic
 import { CobrosCashService } from './cobros-cash.service';
 import { CobrosPaymentsService } from './cobros-payments.service';
 import { CobrosSolvencyService } from './cobros-solvency.service';
+import { CobrosExpensesService } from './cobros-expenses.service';
+import { CobrosNoticesService } from './cobros-notices.service';
+import { CobrosReportsService } from './cobros-reports.service';
+import { CobrosRolloverService } from './cobros-rollover.service';
 
 @Module({
   imports: [
@@ -38,6 +42,10 @@ import { CobrosSolvencyService } from './cobros-solvency.service';
     CobrosCashService,
     CobrosPaymentsService,
     CobrosSolvencyService,
+    CobrosExpensesService,
+    CobrosNoticesService,
+    CobrosReportsService,
+    CobrosRolloverService,
   ],
   exports: [
     CobrosGuard,
@@ -51,6 +59,10 @@ import { CobrosSolvencyService } from './cobros-solvency.service';
     CobrosCashService,
     CobrosPaymentsService,
     CobrosSolvencyService,
+    CobrosExpensesService,
+    CobrosNoticesService,
+    CobrosReportsService,
+    CobrosRolloverService,
   ],
 })
 export class CobrosModule {}
