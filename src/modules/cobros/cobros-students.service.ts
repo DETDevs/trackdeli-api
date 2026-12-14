@@ -10,11 +10,13 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
 import {
+  CobrosAccountStatus,
   escapeLikePattern,
   formatStudentCode,
   PG_ACCENT_DST,
   PG_ACCENT_SRC,
 } from '../../common/utils/cobros.util';
+import { CobrosChargesService } from './cobros-charges.service';
 import {
   formatDateInTimezone,
   parseLocalDateToUtc,
@@ -66,6 +68,7 @@ function parseStudentDate(raw: string, fieldLabel: string): Date {
 function formatStudentRow(
   s: any,
   siblingOrder: number | null,
+  accountSummary?: { accountStatus: CobrosAccountStatus; overdueAmount: number },
   siblings?: Array<any>,
 ) {
   return {
@@ -104,6 +107,8 @@ function formatStudentRow(
     creditBalance: toNum(s.creditBalance, 0),
     notes: s.notes ?? null,
     siblingOrder,
+    accountStatus: accountSummary?.accountStatus ?? 'AL_DIA',
+    overdueAmount: accountSummary?.overdueAmount ?? 0,
     ...(siblings !== undefined ? { siblings } : {}),
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
@@ -132,6 +137,7 @@ export class CobrosStudentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly chargesService: CobrosChargesService,
   ) {}
 
   /**
@@ -311,34 +317,79 @@ export class CobrosStudentsService {
 
     const whereClause = Prisma.join(conditions, ' AND ');
 
-    const countRows = await this.prisma.$queryRaw<Array<{ total: bigint }>>(Prisma.sql`
-      SELECT COUNT(*)::bigint AS total
-      FROM cobros_students s
-      INNER JOIN cobros_families f ON f.id = s."familyId"
-      WHERE ${whereClause}
-    `);
+    let total: number;
+    let ids: string[];
+    let precomputedAccountMap: Map<
+      string,
+      { accountStatus: CobrosAccountStatus; overdueAmount: number }
+    > | null = null;
 
-    const total = Number(countRows[0]?.total ?? 0);
-    if (total === 0) {
-      return {
-        data: [],
-        total: 0,
-        page,
-        limit,
-        totalPages: 0,
-      };
+    if (query.accountStatus) {
+      // Filtro accountStatus en bloque (cero N+1): trae candidatos ordenados + 1 consulta de cargos abiertos
+      const candidates = await this.prisma.$queryRaw<
+        Array<{
+          id: string;
+          status: string;
+          withdrawnAt: Date | null;
+          updatedAt: Date;
+        }>
+      >(Prisma.sql`
+        SELECT s.id, s."status", s."withdrawnAt", s."updatedAt"
+        FROM cobros_students s
+        INNER JOIN cobros_families f ON f.id = s."familyId"
+        WHERE ${whereClause}
+        ORDER BY s."fullName" ASC, s."createdAt" ASC
+      `);
+
+      if (candidates.length === 0) {
+        return { data: [], total: 0, page, limit, totalPages: 0 };
+      }
+
+      const accountMap = await this.chargesService.computeAccountStatusMapForStudents(
+        businessId,
+        candidates,
+      );
+      const filtered = candidates.filter(
+        (c) => (accountMap.get(c.id)?.accountStatus ?? 'AL_DIA') === query.accountStatus,
+      );
+
+      total = filtered.length;
+      if (total === 0) {
+        return { data: [], total: 0, page, limit, totalPages: 0 };
+      }
+
+      ids = filtered.slice(skip, skip + limit).map((c) => c.id);
+      precomputedAccountMap = accountMap;
+    } else {
+      const countRows = await this.prisma.$queryRaw<Array<{ total: bigint }>>(Prisma.sql`
+        SELECT COUNT(*)::bigint AS total
+        FROM cobros_students s
+        INNER JOIN cobros_families f ON f.id = s."familyId"
+        WHERE ${whereClause}
+      `);
+
+      total = Number(countRows[0]?.total ?? 0);
+      if (total === 0) {
+        return {
+          data: [],
+          total: 0,
+          page,
+          limit,
+          totalPages: 0,
+        };
+      }
+
+      const idRows = await this.prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+        SELECT s.id
+        FROM cobros_students s
+        INNER JOIN cobros_families f ON f.id = s."familyId"
+        WHERE ${whereClause}
+        ORDER BY s."fullName" ASC, s."createdAt" ASC
+        LIMIT ${limit} OFFSET ${skip}
+      `);
+      ids = idRows.map((r) => r.id);
     }
 
-    const idRows = await this.prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
-      SELECT s.id
-      FROM cobros_students s
-      INNER JOIN cobros_families f ON f.id = s."familyId"
-      WHERE ${whereClause}
-      ORDER BY s."fullName" ASC, s."createdAt" ASC
-      LIMIT ${limit} OFFSET ${skip}
-    `);
-
-    const ids = idRows.map((r) => r.id);
     const students = await this.prisma.cobrosStudent.findMany({
       where: { businessId, id: { in: ids } },
       include: {
@@ -355,17 +406,26 @@ export class CobrosStudentsService {
       },
     });
 
-    const siblingOrderMap = await this.computeSiblingOrderMap(
-      businessId,
-      students.map((s) => s.familyId),
-    );
+    const [siblingOrderMap, accountMap] = await Promise.all([
+      this.computeSiblingOrderMap(
+        businessId,
+        students.map((s) => s.familyId),
+      ),
+      precomputedAccountMap
+        ? Promise.resolve(precomputedAccountMap)
+        : this.chargesService.computeAccountStatusMapForStudents(businessId, students),
+    ]);
 
     const byId = new Map(students.map((s) => [s.id, s]));
     const ordered = ids.map((id) => byId.get(id)).filter(Boolean);
 
     return {
       data: ordered.map((s) =>
-        formatStudentRow(s, siblingOrderMap.get(s.id) ?? null),
+        formatStudentRow(
+          s,
+          siblingOrderMap.get(s.id) ?? null,
+          accountMap.get(s.id),
+        ),
       ),
       total,
       page,
@@ -408,8 +468,9 @@ export class CobrosStudentsService {
       throw new NotFoundException('El alumno indicado no existe en este negocio.');
     }
 
-    const siblingOrderMap = await this.computeSiblingOrderMap(businessId, [
-      student.familyId,
+    const [siblingOrderMap, accountMap] = await Promise.all([
+      this.computeSiblingOrderMap(businessId, [student.familyId]),
+      this.chargesService.computeAccountStatusMapForStudents(businessId, [student]),
     ]);
 
     const siblings = (student.family?.students ?? []).map((sib) => ({
@@ -427,6 +488,7 @@ export class CobrosStudentsService {
     return formatStudentRow(
       student,
       siblingOrderMap.get(student.id) ?? null,
+      accountMap.get(student.id),
       siblings,
     );
   }
@@ -623,14 +685,27 @@ export class CobrosStudentsService {
         }
       }
 
+      // 362a (Definición 4): Generar automáticamente matrícula del año actual y mensualidad del mes en curso
+      await this.chargesService.generateInitialChargesForNewStudent(
+        tx,
+        businessId,
+        student,
+        actor?.sub ?? null,
+      );
+
       return student;
     });
 
-    const siblingOrderMap = await this.computeSiblingOrderMap(businessId, [
-      created.familyId,
+    const [siblingOrderMap, accountMap] = await Promise.all([
+      this.computeSiblingOrderMap(businessId, [created.familyId]),
+      this.chargesService.computeAccountStatusMapForStudents(businessId, [created]),
     ]);
 
-    return formatStudentRow(created, siblingOrderMap.get(created.id) ?? null);
+    return formatStudentRow(
+      created,
+      siblingOrderMap.get(created.id) ?? null,
+      accountMap.get(created.id),
+    );
   }
 
   async update(
@@ -961,10 +1036,15 @@ export class CobrosStudentsService {
       return student;
     });
 
-    const siblingOrderMap = await this.computeSiblingOrderMap(businessId, [
-      updated.familyId,
+    const [siblingOrderMap, accountMap] = await Promise.all([
+      this.computeSiblingOrderMap(businessId, [updated.familyId]),
+      this.chargesService.computeAccountStatusMapForStudents(businessId, [updated]),
     ]);
 
-    return formatStudentRow(updated, siblingOrderMap.get(updated.id) ?? null);
+    return formatStudentRow(
+      updated,
+      siblingOrderMap.get(updated.id) ?? null,
+      accountMap.get(updated.id),
+    );
   }
 }

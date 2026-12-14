@@ -13,8 +13,10 @@ import {
   ValidateIf,
 } from 'class-validator';
 import {
+  COBROS_ACCOUNT_STATUSES,
   COBROS_SCHOLARSHIP_TYPES,
   COBROS_STUDENT_STATUSES,
+  CobrosAccountStatus,
   CobrosScholarshipType,
   CobrosStudentStatus,
 } from '../../../common/utils/cobros.util';
@@ -73,6 +75,12 @@ export class CreateCobrosStudentDto {
     message: 'El estado debe ser ACTIVE, WITHDRAWN, GRADUATED o SUSPENDED.',
   })
   status?: CobrosStudentStatus;
+
+  @IsOptional()
+  @IsIn(COBROS_ACCOUNT_STATUSES, {
+    message: 'accountStatus debe ser AL_DIA, EN_GRACIA o EN_MORA.',
+  })
+  accountStatus?: CobrosAccountStatus;
 
   /** Fecha de matrícula (YYYY-MM-DD o ISO). Si no se envía, usa la fecha actual. */
   @IsOptional()
@@ -143,6 +151,12 @@ export class UpdateCobrosStudentDto {
   status?: CobrosStudentStatus;
 
   @IsOptional()
+  @IsIn(COBROS_ACCOUNT_STATUSES, {
+    message: 'accountStatus debe ser AL_DIA, EN_GRACIA o EN_MORA.',
+  })
+  accountStatus?: CobrosAccountStatus;
+
+  @IsOptional()
   @IsString({ message: 'La fecha de matrícula debe ser una fecha válida (YYYY-MM-DD).' })
   enrolledAt?: string;
 
@@ -205,6 +219,12 @@ export class ListCobrosStudentsQueryDto {
     message: 'El estado debe ser ACTIVE, WITHDRAWN, GRADUATED o SUSPENDED.',
   })
   status?: CobrosStudentStatus;
+
+  @IsOptional()
+  @IsIn(COBROS_ACCOUNT_STATUSES, {
+    message: 'accountStatus debe ser AL_DIA, EN_GRACIA o EN_MORA.',
+  })
+  accountStatus?: CobrosAccountStatus;
 
   @IsOptional()
   @IsUUID('4', { message: 'El identificador de familia no es válido.' })

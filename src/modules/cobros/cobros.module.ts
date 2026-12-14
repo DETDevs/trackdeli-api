@@ -10,6 +10,8 @@ import { CobrosGroupsService } from './cobros-groups.service';
 import { CobrosPlansService } from './cobros-plans.service';
 import { CobrosFamiliesService } from './cobros-families.service';
 import { CobrosStudentsService } from './cobros-students.service';
+import { CobrosChargesService } from './cobros-charges.service';
+import { CobrosChargesSchedulerService } from './cobros-charges-scheduler.service';
 
 @Module({
   imports: [PrismaModule, BusinessProductsModule, PosDevicesModule, AuditModule],
@@ -21,6 +23,8 @@ import { CobrosStudentsService } from './cobros-students.service';
     CobrosPlansService,
     CobrosFamiliesService,
     CobrosStudentsService,
+    CobrosChargesService,
+    CobrosChargesSchedulerService,
   ],
   exports: [
     CobrosGuard,
@@ -29,6 +33,8 @@ import { CobrosStudentsService } from './cobros-students.service';
     CobrosPlansService,
     CobrosFamiliesService,
     CobrosStudentsService,
+    CobrosChargesService,
+    CobrosChargesSchedulerService,
   ],
 })
 export class CobrosModule {}

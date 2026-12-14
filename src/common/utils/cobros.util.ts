@@ -70,3 +70,39 @@ export function escapeLikePattern(raw: string): string {
 
 export const PG_ACCENT_SRC = 'áéíóúüñÁÉÍÓÚÜÑàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛäëïöÄËÏÖ';
 export const PG_ACCENT_DST = 'aeiouunaeiouunaeiouaeiouaeiouaeiouaeioaeio';
+
+export const COBROS_CHARGE_KINDS = ['PLAN', 'EXTRA'] as const;
+export type CobrosChargeKind = (typeof COBROS_CHARGE_KINDS)[number];
+
+export const COBROS_CHARGE_STATUSES = [
+  'PENDING',
+  'PARTIAL',
+  'PAID',
+  'VOIDED',
+] as const;
+export type CobrosChargeStatus = (typeof COBROS_CHARGE_STATUSES)[number];
+
+export const COBROS_ACCOUNT_STATUSES = [
+  'AL_DIA',
+  'EN_GRACIA',
+  'EN_MORA',
+] as const;
+export type CobrosAccountStatus = (typeof COBROS_ACCOUNT_STATUSES)[number];
+
+export const COBROS_MONTH_NAMES_ES = [
+  '',
+  'enero',
+  'febrero',
+  'marzo',
+  'abril',
+  'mayo',
+  'junio',
+  'julio',
+  'agosto',
+  'septiembre',
+  'octubre',
+  'noviembre',
+  'diciembre',
+] as const;
+
+export const COBROS_DAILY_CHARGES_CRON_LOCK_ID = 340018;

@@ -46,6 +46,18 @@ import {
   ListCobrosStudentsQueryDto,
   UpdateCobrosStudentDto,
 } from './dto/cobros-students.dto';
+import { CobrosChargesService } from './cobros-charges.service';
+import { CobrosChargesSchedulerService } from './cobros-charges-scheduler.service';
+import {
+  CreateExtraChargeDto,
+  GenerateEnrollmentChargesDto,
+  GenerateMonthlyChargesDto,
+  ListCobrosChargesQueryDto,
+  RunDailyCobrosCronDto,
+  StudentStatementQueryDto,
+  VoidChargeDto,
+  WaiveLateFeeDto,
+} from './dto/cobros-charges.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, CobrosGuard, RolesGuard)
@@ -58,6 +70,8 @@ export class CobrosController {
     private readonly plansService: CobrosPlansService,
     private readonly familiesService: CobrosFamiliesService,
     private readonly studentsService: CobrosStudentsService,
+    private readonly chargesService: CobrosChargesService,
+    private readonly chargesSchedulerService: CobrosChargesSchedulerService,
   ) {}
 
   // ── Políticas de NEXOL Cobros ───────────────────────────────────────────
@@ -230,6 +244,20 @@ export class CobrosController {
     );
   }
 
+  @Get('students/:id/statement')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  getStudentStatement(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query() query: StudentStatementQueryDto,
+  ) {
+    return this.chargesService.getStudentStatement(
+      resolveBusinessId(user, query.businessId),
+      id,
+      query.asOf,
+    );
+  }
+
   @Get('students/:id')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
   getStudent(
@@ -259,6 +287,113 @@ export class CobrosController {
     @Query('businessId') qBid?: string,
   ) {
     return this.studentsService.update(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+    );
+  }
+
+  // ── Cargos y mora (cobros_charges) ──────────────────────────────────────
+
+  @Get('charges')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listCharges(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosChargesQueryDto,
+  ) {
+    return this.chargesService.findAll(
+      resolveBusinessId(user, query.businessId),
+      query,
+    );
+  }
+
+  @Post('charges/generate')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  generateMonthlyCharges(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: GenerateMonthlyChargesDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.chargesService.generateMonthlyCharges(
+      resolveBusinessId(user, qBid),
+      dto.period,
+      user.sub ?? null,
+    );
+  }
+
+  @Post('charges/generate-enrollment')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  generateEnrollmentCharges(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: GenerateEnrollmentChargesDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.chargesService.generateEnrollmentCharges(
+      resolveBusinessId(user, qBid),
+      dto.academicYear,
+      user.sub ?? null,
+    );
+  }
+
+  @Post('charges/extra')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createExtraCharges(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateExtraChargeDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.chargesService.createExtraCharges(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+    );
+  }
+
+  /**
+   * Ejecución manual del cron diario de cargos: solo SUPERADMIN y exige `businessId`.
+   * Corre únicamente para ese negocio (nunca para todos) y deja registro en auditoría.
+   */
+  @Post('charges/run-daily-cron')
+  @Roles(UserRole.SUPERADMIN)
+  runDailyCronForBusiness(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: RunDailyCobrosCronDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    const targetBusinessId = (dto.businessId || qBid || '').trim();
+    return this.chargesSchedulerService.runDailyGenerationForSingleBusiness(
+      targetBusinessId,
+      dto.date,
+      user,
+    );
+  }
+
+  @Post('charges/:id/waive-late-fee')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  waiveLateFee(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: WaiveLateFeeDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.chargesService.waiveLateFee(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+    );
+  }
+
+  @Post('charges/:id/void')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  voidCharge(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: VoidChargeDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.chargesService.voidCharge(
       resolveBusinessId(user, qBid),
       id,
       dto,

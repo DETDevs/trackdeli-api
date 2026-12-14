@@ -2365,6 +2365,7 @@ WHERE a."customerId" = c."id"
       await this.ensureWarrantiesClaimsSchema();
       await this.ensureCobrosBaseSchema();
       await this.ensureCobrosStructureSchema();
+      await this.ensureCobrosChargesSchema();
 
       await this.ensureBusinessProductsBackfilled();
 
@@ -8938,6 +8939,100 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 361a - Advertencia sincronizando esquema de estructura de NEXOL Cobros: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 362a — NEXOL Cobros: tabla cobros_charges con regla de mora congelada e índice único parcial.
+   * DDL aditivo e idempotente dentro de una transacción con advisory lock 340017.
+   */
+  private async ensureCobrosChargesSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340017);`);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_charges" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "studentId" TEXT NOT NULL,
+              "planId" TEXT,
+              "kind" VARCHAR(20) NOT NULL,
+              "category" VARCHAR(20) NOT NULL,
+              "periodKey" VARCHAR(64) NOT NULL,
+              "concept" VARCHAR(200) NOT NULL,
+              "principalAmount" DECIMAL(12, 2) NOT NULL,
+              "discountAmount" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+              "discountNote" TEXT,
+              "dueDate" TIMESTAMP(3) NOT NULL,
+              "graceEndsAt" TIMESTAMP(3) NOT NULL,
+              "lateFeeEnabled" BOOLEAN NOT NULL DEFAULT false,
+              "graceDays" INTEGER NOT NULL DEFAULT 10,
+              "lateFeeType" VARCHAR(20) NOT NULL DEFAULT 'FIXED',
+              "lateFeeValue" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+              "lateFeeMode" VARCHAR(30) NOT NULL DEFAULT 'MONTHLY_ACCUMULATIVE',
+              "lateFeeMaxAmount" DECIMAL(12, 2),
+              "lateFeeAppliesTo" VARCHAR(30) NOT NULL DEFAULT 'TUITION_ONLY',
+              "lateFeeApplies" BOOLEAN NOT NULL DEFAULT false,
+              "paidPrincipal" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+              "paidLateFee" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+              "waivedLateFee" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+              "principalPaidAt" TIMESTAMP(3),
+              "status" VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+              "notes" TEXT,
+              "voidReason" TEXT,
+              "voidedById" VARCHAR(100),
+              "createdById" VARCHAR(100),
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_charges_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_charges_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "cobros_charges_studentId_fkey"
+                FOREIGN KEY ("studentId") REFERENCES "cobros_students"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+              CONSTRAINT "cobros_charges_planId_fkey"
+                FOREIGN KEY ("planId") REFERENCES "cobros_plans"("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_charges_active_plan_unique"
+            ON "cobros_charges"("studentId", "planId", "periodKey")
+            WHERE "planId" IS NOT NULL AND "status" <> 'VOIDED';
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_charges_businessId_status_dueDate_idx"
+            ON "cobros_charges"("businessId", "status", "dueDate");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_charges_businessId_studentId_status_idx"
+            ON "cobros_charges"("businessId", "studentId", "status");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_charges_businessId_periodKey_idx"
+            ON "cobros_charges"("businessId", "periodKey");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_charges_businessId_category_idx"
+            ON "cobros_charges"("businessId", "category");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 362a - Tabla cobros_charges e índice único parcial sincronizados',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 362a - Advertencia sincronizando esquema cobros_charges: ${err?.message || err}`,
       );
       throw err;
     }
