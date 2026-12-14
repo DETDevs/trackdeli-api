@@ -37,3 +37,122 @@ export function normalizeCobrosVertical(raw?: string | null): CobrosVertical | n
   }
   return null;
 }
+
+export const COBROS_PLAN_CATEGORIES = ['ENROLLMENT', 'TUITION', 'OTHER'] as const;
+export type CobrosPlanCategory = (typeof COBROS_PLAN_CATEGORIES)[number];
+
+export const COBROS_PLAN_FREQUENCIES = ['MONTHLY', 'ONCE'] as const;
+export type CobrosPlanFrequency = (typeof COBROS_PLAN_FREQUENCIES)[number];
+
+export const COBROS_STUDENT_STATUSES = [
+  'ACTIVE',
+  'WITHDRAWN',
+  'GRADUATED',
+  'SUSPENDED',
+] as const;
+export type CobrosStudentStatus = (typeof COBROS_STUDENT_STATUSES)[number];
+
+export const COBROS_SCHOLARSHIP_TYPES = ['PERCENT', 'FIXED'] as const;
+export type CobrosScholarshipType = (typeof COBROS_SCHOLARSHIP_TYPES)[number];
+
+export const COBROS_STUDENT_CODE_PREFIX = 'A';
+
+export function formatStudentCode(num: number): string {
+  return `${COBROS_STUDENT_CODE_PREFIX}-${String(num).padStart(4, '0')}`;
+}
+
+/**
+ * Escapa comodines de LIKE (`\`, `%`, `_`) para búsquedas seguras parametrizadas con `ESCAPE '\'`.
+ */
+export function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export const PG_ACCENT_SRC = 'áéíóúüñÁÉÍÓÚÜÑàèìòùÀÈÌÒÙâêîôûÂÊÎÔÛäëïöÄËÏÖ';
+export const PG_ACCENT_DST = 'aeiouunaeiouunaeiouaeiouaeiouaeiouaeioaeio';
+
+export const COBROS_CHARGE_KINDS = ['PLAN', 'EXTRA'] as const;
+export type CobrosChargeKind = (typeof COBROS_CHARGE_KINDS)[number];
+
+export const COBROS_CHARGE_STATUSES = [
+  'PENDING',
+  'PARTIAL',
+  'PAID',
+  'VOIDED',
+] as const;
+export type CobrosChargeStatus = (typeof COBROS_CHARGE_STATUSES)[number];
+
+export const COBROS_ACCOUNT_STATUSES = [
+  'AL_DIA',
+  'EN_GRACIA',
+  'EN_MORA',
+] as const;
+export type CobrosAccountStatus = (typeof COBROS_ACCOUNT_STATUSES)[number];
+
+export const COBROS_MONTH_NAMES_ES = [
+  '',
+  'enero',
+  'febrero',
+  'marzo',
+  'abril',
+  'mayo',
+  'junio',
+  'julio',
+  'agosto',
+  'septiembre',
+  'octubre',
+  'noviembre',
+  'diciembre',
+] as const;
+
+export const COBROS_DAILY_CHARGES_CRON_LOCK_ID = 340018;
+
+export const COBROS_CASH_MOVEMENT_TYPES = ['IN', 'OUT'] as const;
+export type CobrosCashMovementType = (typeof COBROS_CASH_MOVEMENT_TYPES)[number];
+
+export const COBROS_CURRENCIES = ['NIO', 'USD'] as const;
+export type CobrosCurrency = (typeof COBROS_CURRENCIES)[number];
+
+export const COBROS_PAYMENT_METHODS = ['CASH_NIO', 'CASH_USD', 'TRANSFER'] as const;
+export type CobrosPaymentMethod = (typeof COBROS_PAYMENT_METHODS)[number];
+
+export const COBROS_PAYMENT_STATUSES = ['COMPLETED', 'VOIDED'] as const;
+export type CobrosPaymentStatus = (typeof COBROS_PAYMENT_STATUSES)[number];
+
+export const COBROS_EXCESS_TARGETS = ['CHANGE', 'CREDIT'] as const;
+export type CobrosExcessTarget = (typeof COBROS_EXCESS_TARGETS)[number];
+
+export function formatCobrosReceiptNumber(prefix: string, num: number): string {
+  const cleanPrefix = (prefix || 'REC').trim().toUpperCase();
+  return `${cleanPrefix}-${String(num).padStart(6, '0')}`;
+}
+
+export function formatSolvencyNumber(num: number): string {
+  return `SOL-${String(num).padStart(4, '0')}`;
+}
+
+export const COBROS_NOTICE_TYPES = [
+  'UPCOMING_DUE_3D',
+  'NEW_ARREARS_7D',
+  'CASH_OPEN_PREVIOUS_DAY',
+  'MISSING_MONTH_CHARGES',
+  'EXCHANGE_RATE_STALE_7D',
+  'VOIDED_PAYMENTS_TODAY',
+] as const;
+export type CobrosNoticeType = (typeof COBROS_NOTICE_TYPES)[number];
+
+export const COBROS_EXPENSE_METHODS = ['CASH', 'TRANSFER', 'OTHER'] as const;
+export type CobrosExpenseMethod = (typeof COBROS_EXPENSE_METHODS)[number];
+
+export const COBROS_EXPENSE_STATUSES = ['ACTIVE', 'VOIDED'] as const;
+export type CobrosExpenseStatus = (typeof COBROS_EXPENSE_STATUSES)[number];
+
+export const COBROS_DEFAULT_EXPENSE_CATEGORIES = [
+  'Salarios',
+  'Servicios básicos',
+  'Mantenimiento',
+  'Materiales y útiles',
+  'Otros',
+] as const;
+
+export const COBROS_MAX_REPORT_DAYS = 400;
