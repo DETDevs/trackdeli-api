@@ -657,7 +657,15 @@ export class WarrantyReportsService {
   ): Prisma.PosWarrantyClaimWhereInput {
     const andClauses: Prisma.PosWarrantyClaimWhereInput[] = [{ businessId }];
 
-    if (dateBasis === 'resolution') {
+    if (dateBasis === 'open') {
+      andClauses.push({
+        damagedUnit: {
+          is: {
+            status: { in: ['PENDING_SUPPLIER', 'SENT_TO_SUPPLIER'] },
+          },
+        },
+      });
+    } else if (dateBasis === 'resolution') {
       if (dateFilter) {
         andClauses.push({
           damagedUnit: {
@@ -1025,11 +1033,27 @@ export class WarrantyReportsService {
     } as const;
   }
 
+  private getCasesOrderBy(
+    dateBasis: WarrantyCasesDateBasis,
+  ): Prisma.PosWarrantyClaimOrderByWithRelationInput[] {
+    if (dateBasis === 'open') {
+      // Más días de espera primero = reclamo más antiguo primero
+      return [{ createdAt: 'asc' }];
+    }
+    if (dateBasis === 'resolution') {
+      return [{ damagedUnit: { resolvedAt: 'desc' } }, { createdAt: 'desc' }];
+    }
+    return [{ createdAt: 'desc' }];
+  }
+
   async getCasesReport(businessId: string, query: WarrantyCasesReportQueryDto) {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
     const dateBasis: WarrantyCasesDateBasis = query.dateBasis || 'claim';
-    const parsedRange = this.parseStrictDateRange(query.from, query.to);
+    const parsedRange: ParsedDateRange =
+      dateBasis === 'open'
+        ? { fromStr: null, toStr: null }
+        : this.parseStrictDateRange(query.from, query.to);
     const where = this.buildCasesWhere(businessId, query, dateBasis, parsedRange.dateFilter);
 
     const page = Math.max(1, Number(query.page) || 1);
@@ -1041,10 +1065,7 @@ export class WarrantyReportsService {
       this.prisma.posWarrantyClaim.findMany({
         where,
         include: this.getCasesInclude(),
-        orderBy:
-          dateBasis === 'resolution'
-            ? [{ damagedUnit: { resolvedAt: 'desc' } }, { createdAt: 'desc' }]
-            : [{ createdAt: 'desc' }],
+        orderBy: this.getCasesOrderBy(dateBasis),
         skip,
         take: limit,
       }),
@@ -1079,7 +1100,10 @@ export class WarrantyReportsService {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
     const dateBasis: WarrantyCasesDateBasis = query.dateBasis || 'claim';
-    const parsedRange = this.parseStrictDateRange(query.from, query.to);
+    const parsedRange: ParsedDateRange =
+      dateBasis === 'open'
+        ? { fromStr: null, toStr: null }
+        : this.parseStrictDateRange(query.from, query.to);
     const where = this.buildCasesWhere(businessId, query, dateBasis, parsedRange.dateFilter);
 
     const total = await this.prisma.posWarrantyClaim.count({ where });
@@ -1100,10 +1124,7 @@ export class WarrantyReportsService {
       this.prisma.posWarrantyClaim.findMany({
         where,
         include: this.getCasesInclude(),
-        orderBy:
-          dateBasis === 'resolution'
-            ? [{ damagedUnit: { resolvedAt: 'desc' } }, { createdAt: 'desc' }]
-            : [{ createdAt: 'desc' }],
+        orderBy: this.getCasesOrderBy(dateBasis),
       }),
     ]);
 
@@ -1218,16 +1239,22 @@ export class WarrantyReportsService {
     businessId: string,
     query: WarrantyCasesReportQueryDto,
   ): Promise<{ filename: string; csvData: string }> {
-    const { businessName, parsedRange, rows } = await this.fetchAllCasesForExport(businessId, query);
+    const { businessName, dateBasis, parsedRange, rows } = await this.fetchAllCasesForExport(
+      businessId,
+      query,
+    );
     const lines: string[] = [this.casesExportHeaders.map((h) => formatCsvCell(h)).join(',')];
     for (const r of rows) {
       lines.push(this.caseRowToExportValues(r).map((v) => formatCsvCell(v)).join(','));
     }
 
+    const todayStr = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
     const suffix =
-      parsedRange.fromStr || parsedRange.toStr
-        ? `${parsedRange.fromStr || 'inicio'}-a-${parsedRange.toStr || 'hoy'}`
-        : formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+      dateBasis === 'open'
+        ? `abiertos-${todayStr}`
+        : parsedRange.fromStr || parsedRange.toStr
+          ? `${parsedRange.fromStr || 'inicio'}-a-${parsedRange.toStr || 'hoy'}`
+          : todayStr;
     const filename = `casos-garantias-${slugifyFilename(businessName)}-${suffix}.csv`;
     return {
       filename,
@@ -1239,10 +1266,8 @@ export class WarrantyReportsService {
     businessId: string,
     query: WarrantyCasesReportQueryDto,
   ): Promise<{ filename: string; buffer: Buffer }> {
-    const { businessName, currencySymbol, parsedRange, rows } = await this.fetchAllCasesForExport(
-      businessId,
-      query,
-    );
+    const { businessName, currencySymbol, dateBasis, parsedRange, rows } =
+      await this.fetchAllCasesForExport(businessId, query);
 
     const wb = new ExcelJS.Workbook();
     wb.creator = 'NEXOL POS';
@@ -1273,10 +1298,13 @@ export class WarrantyReportsService {
       col.width = Math.min(36, Math.max(14, headerLen + 3));
     });
 
+    const todayStr = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
     const suffix =
-      parsedRange.fromStr || parsedRange.toStr
-        ? `${parsedRange.fromStr || 'inicio'}-a-${parsedRange.toStr || 'hoy'}`
-        : formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+      dateBasis === 'open'
+        ? `abiertos-${todayStr}`
+        : parsedRange.fromStr || parsedRange.toStr
+          ? `${parsedRange.fromStr || 'inicio'}-a-${parsedRange.toStr || 'hoy'}`
+          : todayStr;
     const filename = `casos-garantias-${slugifyFilename(businessName)}-${suffix}.xlsx`;
     const arrayBuffer = await wb.xlsx.writeBuffer();
     return {

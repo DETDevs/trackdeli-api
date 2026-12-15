@@ -5,7 +5,7 @@ import {
   WARRANTY_DAMAGED_UNIT_STATUSES,
 } from '../../../../common/utils/warranty.util';
 
-export const WARRANTY_CASES_DATE_BASES = ['claim', 'resolution'] as const;
+export const WARRANTY_CASES_DATE_BASES = ['claim', 'resolution', 'open'] as const;
 export type WarrantyCasesDateBasis = (typeof WARRANTY_CASES_DATE_BASES)[number];
 
 export const WARRANTY_REPORT_FORMATS = ['json', 'csv', 'xlsx'] as const;
@@ -35,7 +35,7 @@ export class WarrantyCasesReportQueryDto {
   @IsOptional()
   @IsString()
   @IsIn(WARRANTY_CASES_DATE_BASES, {
-    message: 'El parámetro "dateBasis" debe ser "claim" o "resolution".',
+    message: 'El parámetro "dateBasis" debe ser "claim", "resolution" u "open".',
   })
   dateBasis?: WarrantyCasesDateBasis;
 
