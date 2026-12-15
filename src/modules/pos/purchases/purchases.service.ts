@@ -33,6 +33,7 @@ import { validateProductQuantity, round3 } from '../products/product-unit.util';
 import { assertNotVariantParent } from '../products/variant.utils';
 
 import { BatchesService } from '../batches/batches.service';
+import { recalculateDependentParentsForComponents } from '../../../common/utils/service-combo.util';
 
 @Injectable()
 export class PurchasesService {
@@ -537,6 +538,14 @@ export class PurchasesService {
               : `Compra factura ${trimmedInvoice || 'S/N'}`,
           },
         });
+      }
+
+      // 380a: Recalcular padres SERVICE/CHARGED y COMBO/SUM afectados por cambios de costo/precio en la compra
+      const touchedProductIds = Array.from(
+        new Set(dto.items.map((it) => it.productId).filter((pid): pid is string => Boolean(pid))),
+      );
+      if (touchedProductIds.length > 0) {
+        await recalculateDependentParentsForComponents(tx, businessId, touchedProductIds);
       }
 
       // If credit purchase, create PayableAccount and optional down payment
@@ -1165,6 +1174,14 @@ export class PurchasesService {
             markupPct: effectiveMarkup,
           });
         }
+      }
+
+      if (results.length > 0) {
+        await recalculateDependentParentsForComponents(
+          tx,
+          businessId,
+          results.map((r) => r.productId),
+        );
       }
     });
 

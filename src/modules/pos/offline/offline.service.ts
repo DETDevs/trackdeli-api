@@ -34,6 +34,7 @@ import {
   RecipeBreakdownEntry,
 } from "../../../common/utils/recipe.util";
 import { resolveEffectiveWarranty } from "../../../common/utils/warranty.util";
+import { buildServiceComboResponseFields } from "../../../common/utils/service-combo.util";
 
 @Injectable()
 export class OfflineService {
@@ -1428,6 +1429,8 @@ export class OfflineService {
                   stock: true,
                   reservedStock: true,
                   trackStock: true,
+                  price: true,
+                  cost: true,
                 },
               },
             },
@@ -1833,8 +1836,10 @@ export class OfflineService {
           ...rest
         } = p as any;
         const stockNum = Number(p.stock);
+        const serviceComboFields = buildServiceComboResponseFields(p, { hideCost });
         return {
           ...rest,
+          ...serviceComboFields,
           ...(hideCost
             ? {}
             : {

@@ -32,6 +32,18 @@ import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
 import { computeMaxMakeable } from '../../../common/utils/recipe.util';
 import {
+  buildServiceComboResponseFields,
+  ComboPricingMode,
+  ComponentsPricingMode,
+  computeComponentsTotals,
+  computeCustomerPriceCents,
+  fromCents,
+  recalculateDependentParentsForComponents,
+  ServiceKind,
+  toCents,
+} from '../../../common/utils/service-combo.util';
+import { RecipeComponentItemDto } from './dto/set-recipe-components.dto';
+import {
   normalizeWarrantyTerms,
   normalizeWarrantyUnit,
   resolveEffectiveWarranty,
@@ -100,6 +112,7 @@ export class ProductsService {
     product: any,
     twoStepSaleEnabled?: boolean,
     subtractReservedForCombo?: boolean,
+    hideCost?: boolean,
   ) {
     if (!product) return product;
     const {
@@ -118,6 +131,17 @@ export class ProductsService {
                 productName: c.componentProduct.name,
                 unit: c.componentProduct.unit || 'UND',
                 currentStock: Number(c.componentProduct.stock),
+                ...(c.componentProduct.price !== undefined
+                  ? { price: Number(c.componentProduct.price ?? 0) }
+                  : {}),
+                ...(!hideCost && c.componentProduct.cost !== undefined
+                  ? {
+                      cost:
+                        c.componentProduct.cost != null
+                          ? Number(c.componentProduct.cost)
+                          : null,
+                    }
+                  : {}),
               }
             : {}),
         }))
@@ -130,9 +154,14 @@ export class ProductsService {
         : Boolean(twoStepSaleEnabled),
     );
 
+    const serviceComboFields = buildServiceComboResponseFields(product, {
+      hideCost: Boolean(hideCost),
+    });
+
     const stock = product.stock != null ? Number(product.stock) : 0;
     const mapped: any = {
       ...rest,
+      ...serviceComboFields,
       stock,
       minStock: product.minStock != null ? Number(product.minStock) : 0,
       maxStock: product.maxStock != null ? Number(product.maxStock) : null,
@@ -205,11 +234,13 @@ export class ProductsService {
       ? Boolean(product.business.twoStepSaleEnabled)
       : false;
 
+    const hideCost = isCostHiddenRole(userRole);
     const mapped = {
       ...this.mapProductWithInventory(
         product,
         isTwoStepEnabled,
         subtractReservedForCombo !== undefined ? subtractReservedForCombo : isTwoStepEnabled,
+        hideCost,
       ),
       attributes: filteredAttrs,
       presentations: Array.isArray(product.presentations)
@@ -248,6 +279,9 @@ export class ProductsService {
       delete mapped.cost;
       delete mapped.markupPct;
       delete mapped.markup_pct;
+      delete mapped.componentsCost;
+      delete mapped.estimatedProfit;
+      delete mapped.belowCost;
     }
 
     if (userRole === UserRole.VENDEDOR) {
@@ -617,6 +651,8 @@ export class ProductsService {
                   stock: true,
                   reservedStock: true,
                   trackStock: true,
+                  price: true,
+                  cost: true,
                 },
               },
             },
@@ -865,6 +901,8 @@ export class ProductsService {
                 stock: true,
                 reservedStock: true,
                 trackStock: true,
+                price: true,
+                cost: true,
               },
             },
           },
@@ -951,7 +989,9 @@ export class ProductsService {
         },
         recipeComponents: {
           include: {
-            componentProduct: { select: { id: true, name: true, unit: true, stock: true } },
+            componentProduct: {
+              select: { id: true, name: true, unit: true, stock: true, price: true, cost: true },
+            },
           },
         },
       },
@@ -978,7 +1018,9 @@ export class ProductsService {
               },
               recipeComponents: {
                 include: {
-                  componentProduct: { select: { id: true, name: true, unit: true, stock: true } },
+                  componentProduct: {
+                    select: { id: true, name: true, unit: true, stock: true, price: true, cost: true },
+                  },
                 },
               },
             },
@@ -1091,7 +1133,9 @@ export class ProductsService {
     const industryCode = business?.industry?.code;
     const isPharmacy = isPharmacyIndustry(industryCode);
     const useListPrice = Boolean(business?.useListPrice);
-    const createType: 'PRODUCT' | 'SERVICE' = dto.type ?? 'PRODUCT';
+    const incomingServiceKind: ServiceKind | null =
+      dto.serviceKind === 'SERVICE' || dto.serviceKind === 'COMBO' ? dto.serviceKind : null;
+    const createType: 'PRODUCT' | 'SERVICE' = incomingServiceKind ? 'SERVICE' : (dto.type ?? 'PRODUCT');
 
     // Normalizar atributos y alias en dto
     normalizePharmacyAttributes(dto);
@@ -1191,6 +1235,89 @@ export class ProductsService {
       dto.maxStock = validateProductQuantity(unit, dto.maxStock, dto.name, false, unitDef.allowsDecimals);
     }
 
+    // 380a: Resolver clasificación Servicio / Combo, validar componentes y calcular precio/costo en centavos
+    let resolvedServiceKind: ServiceKind | null = null;
+    let resolvedComponentsPricing: ComponentsPricingMode | null = null;
+    let resolvedComboPricingMode: ComboPricingMode | null = null;
+    let resolvedLaborPrice: number | null = null;
+    let resolvedPrice: number;
+    let resolvedCostOverride: number | undefined;
+    let resolvedMarkupOverride: number | null | undefined;
+    let validatedCreateComponents: {
+      businessId: string;
+      componentProductId: string;
+      quantity: number;
+    }[] = [];
+
+    if (type === 'SERVICE') {
+      const incomingComps = Array.isArray(dto.components) ? dto.components : [];
+      resolvedServiceKind =
+        incomingServiceKind ?? (incomingComps.length > 0 ? 'COMBO' : 'SERVICE');
+
+      if (resolvedServiceKind === 'COMBO' && incomingComps.length === 0) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COMBO_REQUIRES_COMPONENTS',
+          message: 'Un combo debe tener al menos un producto componente.',
+        });
+      }
+
+      const compValidation =
+        incomingComps.length > 0
+          ? await this.validateRecipeComponentsInput(businessId, incomingComps)
+          : { validatedData: [], totals: computeComponentsTotals([]) };
+      validatedCreateComponents = compValidation.validatedData;
+
+      if (resolvedServiceKind === 'SERVICE') {
+        resolvedComponentsPricing = dto.componentsPricing ?? 'INCLUDED';
+        resolvedComboPricingMode = null;
+        const rawLabor =
+          dto.laborPrice !== undefined && dto.laborPrice !== null
+            ? Number(dto.laborPrice)
+            : dto.price !== undefined && dto.price !== null
+              ? Number(dto.price)
+              : null;
+        if (rawLabor === null || !Number.isFinite(rawLabor) || rawLabor < 0) {
+          throw new BadRequestException(
+            'Debés indicar el precio de la mano de obra para el servicio.',
+          );
+        }
+        resolvedLaborPrice = fromCents(toCents(rawLabor));
+        resolvedPrice = fromCents(
+          computeCustomerPriceCents({
+            serviceKind: 'SERVICE',
+            componentsPricing: resolvedComponentsPricing,
+            laborPrice: resolvedLaborPrice,
+            componentsPriceSumCents: compValidation.totals.componentsPriceSumCents,
+          }),
+        );
+      } else {
+        resolvedComponentsPricing = null;
+        resolvedComboPricingMode = dto.comboPricingMode ?? 'FIXED';
+        resolvedLaborPrice = null;
+        if (resolvedComboPricingMode === 'FIXED') {
+          if (dto.price === undefined || dto.price === null || !Number.isFinite(Number(dto.price)) || Number(dto.price) < 0) {
+            throw new BadRequestException(
+              'Debés indicar el precio fijo del combo.',
+            );
+          }
+          resolvedPrice = fromCents(toCents(dto.price));
+        } else {
+          resolvedPrice = compValidation.totals.componentsPriceSum;
+        }
+      }
+
+      // Costo de servicio/combo = suma del costo de componentes (0 si no tiene). Costo/margen manual no aplican.
+      resolvedCostOverride = compValidation.totals.componentsCost;
+      resolvedMarkupOverride = null;
+    } else {
+      if (dto.price === undefined || dto.price === null || !Number.isFinite(Number(dto.price)) || Number(dto.price) < 0) {
+        throw new BadRequestException('El precio del producto es obligatorio.');
+      }
+      resolvedPrice = Number(dto.price);
+    }
+
     const rawWholesalePrice = dto.wholesalePrice !== undefined ? dto.wholesalePrice : dto.wholesale_price;
     const rawWholesaleMinQty = dto.wholesaleMinQty !== undefined ? dto.wholesaleMinQty : dto.wholesale_min_qty;
 
@@ -1211,7 +1338,7 @@ export class ProductsService {
         if (rawWholesaleMinQty < 2) {
           throw new BadRequestException('La cantidad mínima para precio por mayor debe ser mayor o igual a 2');
         }
-        if (rawWholesalePrice >= dto.price) {
+        if (rawWholesalePrice >= resolvedPrice) {
           throw new BadRequestException('El precio por mayor debe ser menor que el precio normal');
         }
       }
@@ -1255,6 +1382,11 @@ export class ProductsService {
       price_overridden: rawPriceOverriddenSnake,
       pharmacyItemType: _rawPharmacyItemTypeCamel,
       pharmacy_item_type: _rawPharmacyItemTypeSnake,
+      serviceKind: _rawServiceKind,
+      componentsPricing: _rawComponentsPricing,
+      comboPricingMode: _rawComboPricingMode,
+      laborPrice: _rawLaborPrice,
+      components: _rawComponents,
       ...productData
     } = dto as any;
 
@@ -1325,25 +1457,75 @@ export class ProductsService {
       );
     }
 
-    const product = await this.prisma.product.create({
-      data: {
-        ...productData,
-        priceOverridden: requestedPriceOverridden,
-        wholesalePrice: rawWholesalePrice != null ? new Prisma.Decimal(rawWholesalePrice) : null,
-        wholesaleMinQty: rawWholesaleMinQty != null ? new Prisma.Decimal(rawWholesaleMinQty) : null,
-        allowDiscount: rawAllowDiscount !== undefined ? Boolean(rawAllowDiscount) : true,
-        promoDiscountPct: normalizedPromoDiscountPct,
-        unit,
-        ...(dto.baseUnitName !== undefined && {
-          baseUnitName: dto.baseUnitName ? dto.baseUnitName.trim() : null,
-        }),
-        type,
-        trackStock,
-        attributes: validatedAttributes,
-        businessId,
+    const createInclude = {
+      category: true,
+      supplier: { select: { id: true, name: true } },
+      recipeComponents: {
+        include: {
+          componentProduct: {
+            select: {
+              id: true,
+              name: true,
+              unit: true,
+              stock: true,
+              reservedStock: true,
+              trackStock: true,
+              price: true,
+              cost: true,
+            },
+          },
+        },
       },
-      include: { category: true, supplier: { select: { id: true, name: true } } },
-    });
+    } as const;
+
+    const createPayload = {
+      ...productData,
+      price: resolvedPrice,
+      ...(resolvedCostOverride !== undefined ? { cost: resolvedCostOverride } : {}),
+      ...(resolvedMarkupOverride !== undefined ? { markupPct: resolvedMarkupOverride } : {}),
+      priceOverridden: requestedPriceOverridden,
+      wholesalePrice: rawWholesalePrice != null ? new Prisma.Decimal(rawWholesalePrice) : null,
+      wholesaleMinQty: rawWholesaleMinQty != null ? new Prisma.Decimal(rawWholesaleMinQty) : null,
+      allowDiscount: rawAllowDiscount !== undefined ? Boolean(rawAllowDiscount) : true,
+      promoDiscountPct: normalizedPromoDiscountPct,
+      unit,
+      ...(dto.baseUnitName !== undefined && {
+        baseUnitName: dto.baseUnitName ? dto.baseUnitName.trim() : null,
+      }),
+      type,
+      serviceKind: resolvedServiceKind,
+      componentsPricing: resolvedComponentsPricing,
+      comboPricingMode: resolvedComboPricingMode,
+      laborPrice: resolvedLaborPrice !== null ? new Prisma.Decimal(resolvedLaborPrice) : null,
+      isRecipe: validatedCreateComponents.length > 0,
+      trackStock,
+      attributes: validatedAttributes,
+      businessId,
+    };
+
+    const product =
+      validatedCreateComponents.length > 0
+        ? await this.prisma.$transaction(async (tx) => {
+            const created = await tx.product.create({
+              data: createPayload,
+            });
+            await tx.productComponent.createMany({
+              data: validatedCreateComponents.map((c) => ({
+                businessId,
+                parentProductId: created.id,
+                componentProductId: c.componentProductId,
+                quantity: c.quantity,
+              })),
+            });
+            return tx.product.findUniqueOrThrow({
+              where: { id: created.id },
+              include: createInclude,
+            });
+          })
+        : await this.prisma.product.create({
+            data: createPayload,
+            include: createInclude,
+          });
 
     const initialStock = Number(product.stock);
     let initialBatchId: string | null = null;
@@ -1451,7 +1633,25 @@ export class ProductsService {
   ) {
     const product = await this.prisma.product.findFirst({
       where: { id, businessId },
-      include: { category: true },
+      include: {
+        category: true,
+        recipeComponents: {
+          include: {
+            componentProduct: {
+              select: {
+                id: true,
+                name: true,
+                unit: true,
+                stock: true,
+                reservedStock: true,
+                trackStock: true,
+                price: true,
+                cost: true,
+              },
+            },
+          },
+        },
+      },
     });
     if (!product) throw new NotFoundException("Producto no encontrado");
 
@@ -1506,7 +1706,12 @@ export class ProductsService {
       }
     }
 
-    const effectiveType = dto.type ?? (product as any).type ?? 'PRODUCT';
+    const incomingUpdateServiceKind: ServiceKind | null | undefined =
+      dto.serviceKind !== undefined ? (dto.serviceKind ?? null) : undefined;
+    const effectiveType =
+      incomingUpdateServiceKind === 'SERVICE' || incomingUpdateServiceKind === 'COMBO'
+        ? 'SERVICE'
+        : (dto.type ?? (product as any).type ?? 'PRODUCT');
     const existingAttrsForPharmacy =
       product.attributes && typeof product.attributes === 'object' && !Array.isArray(product.attributes)
         ? (product.attributes as Record<string, any>)
@@ -1646,8 +1851,153 @@ export class ProductsService {
       price_overridden: rawPriceOverriddenSnake,
       pharmacyItemType: _rawUpdatePharmacyTypeCamel,
       pharmacy_item_type: _rawUpdatePharmacyTypeSnake,
+      serviceKind: _rawUpdateServiceKind,
+      componentsPricing: _rawUpdateComponentsPricing,
+      comboPricingMode: _rawUpdateComboPricingMode,
+      laborPrice: _rawUpdateLaborPrice,
+      components: _rawUpdateComponents,
       ...updateData
     } = dto as any;
+
+    // 380a: Resolver clasificación Servicio / Combo, validar componentes y calcular precio/costo en centavos
+    let validatedUpdateComponents: {
+      businessId: string;
+      componentProductId: string;
+      quantity: number;
+    }[] | undefined;
+
+    if (effectiveType === 'PRODUCT') {
+      if (
+        dto.type === 'PRODUCT' ||
+        (product as any).serviceKind !== null
+      ) {
+        (updateData as any).serviceKind = null;
+        (updateData as any).componentsPricing = null;
+        (updateData as any).comboPricingMode = null;
+        (updateData as any).laborPrice = null;
+      }
+      if (dto.components !== undefined) {
+        if (dto.components.length > 0) {
+          if (trackStock !== false && (trackStock === true || product.trackStock)) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'RECIPE_PARENT_TRACKS_STOCK',
+              message: 'El producto padre debe tener trackStock = false (no tiene stock propio)',
+            });
+          }
+          const compVal = await this.validateRecipeComponentsInput(businessId, dto.components, id);
+          validatedUpdateComponents = compVal.validatedData;
+        } else {
+          validatedUpdateComponents = [];
+        }
+      }
+    } else {
+      (updateData as any).type = 'SERVICE';
+      const prevKind: ServiceKind | null =
+        (product as any).serviceKind === 'SERVICE' || (product as any).serviceKind === 'COMBO'
+          ? (product as any).serviceKind
+          : null;
+      const nextKind: ServiceKind =
+        incomingUpdateServiceKind ??
+        prevKind ??
+        ((product.recipeComponents?.length || 0) > 0 || (dto.components?.length || 0) > 0
+          ? 'COMBO'
+          : 'SERVICE');
+
+      let effectiveTotals = computeComponentsTotals(product.recipeComponents);
+      let effectiveCompCount = product.recipeComponents?.length || 0;
+
+      if (dto.components !== undefined) {
+        if (nextKind === 'COMBO' && dto.components.length === 0) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'COMBO_REQUIRES_COMPONENTS',
+            message: 'Un combo debe tener al menos un producto componente.',
+          });
+        }
+        if (dto.components.length > 0) {
+          const compVal = await this.validateRecipeComponentsInput(businessId, dto.components, id);
+          validatedUpdateComponents = compVal.validatedData;
+          effectiveTotals = compVal.totals;
+          effectiveCompCount = compVal.validatedData.length;
+        } else {
+          validatedUpdateComponents = [];
+          effectiveTotals = computeComponentsTotals([]);
+          effectiveCompCount = 0;
+        }
+      } else if (nextKind === 'COMBO' && prevKind !== 'COMBO' && effectiveCompCount === 0) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COMBO_REQUIRES_COMPONENTS',
+          message: 'Un combo debe tener al menos un producto componente.',
+        });
+      }
+
+      (updateData as any).serviceKind = nextKind;
+      (updateData as any).cost = effectiveTotals.componentsCost;
+      (updateData as any).markupPct = null;
+
+      if (nextKind === 'SERVICE') {
+        const nextComponentsPricing: ComponentsPricingMode =
+          dto.componentsPricing ??
+          (prevKind === 'SERVICE' ? ((product as any).componentsPricing as ComponentsPricingMode) : null) ??
+          'INCLUDED';
+
+        const rawPrevLabor =
+          (product as any).laborPrice !== null && (product as any).laborPrice !== undefined
+            ? Number((product as any).laborPrice)
+            : Number(product.price ?? 0);
+
+        let nextLaborPrice = fromCents(toCents(rawPrevLabor));
+        if (dto.laborPrice !== undefined && dto.laborPrice !== null) {
+          nextLaborPrice = fromCents(toCents(dto.laborPrice));
+        } else if (
+          dto.price !== undefined &&
+          dto.price !== null &&
+          nextComponentsPricing === 'INCLUDED'
+        ) {
+          nextLaborPrice = fromCents(toCents(dto.price));
+        }
+
+        (updateData as any).componentsPricing = nextComponentsPricing;
+        (updateData as any).comboPricingMode = null;
+        (updateData as any).laborPrice = new Prisma.Decimal(nextLaborPrice);
+
+        const modeOrLaborOrCompsChanged =
+          dto.serviceKind !== undefined ||
+          dto.componentsPricing !== undefined ||
+          dto.laborPrice !== undefined ||
+          dto.components !== undefined ||
+          dto.price !== undefined;
+
+        if (nextComponentsPricing === 'CHARGED') {
+          (updateData as any).price = fromCents(
+            toCents(nextLaborPrice) + effectiveTotals.componentsPriceSumCents,
+          );
+        } else if (modeOrLaborOrCompsChanged) {
+          // INCLUDED: precio al cliente es la mano de obra (nunca se recalcula solo por cambio de componentes)
+          (updateData as any).price = nextLaborPrice;
+        }
+      } else {
+        const nextComboMode: ComboPricingMode =
+          dto.comboPricingMode ??
+          (prevKind === 'COMBO' ? ((product as any).comboPricingMode as ComboPricingMode) : null) ??
+          'FIXED';
+
+        (updateData as any).componentsPricing = null;
+        (updateData as any).comboPricingMode = nextComboMode;
+        (updateData as any).laborPrice = null;
+
+        if (nextComboMode === 'SUM') {
+          (updateData as any).price = effectiveTotals.componentsPriceSum;
+        } else if (dto.price !== undefined && dto.price !== null) {
+          (updateData as any).price = fromCents(toCents(dto.price));
+        }
+      }
+    }
 
     if (isPharmacy && effectiveType === 'PRODUCT') {
       if (
@@ -1797,7 +2147,8 @@ export class ProductsService {
         if (targetWholesaleMinQty < 2) {
           throw new BadRequestException('La cantidad mínima para precio por mayor debe ser mayor o igual a 2');
         }
-        const effectivePrice = dto.price !== undefined ? dto.price : product.price;
+        const effectivePrice =
+          (updateData as any).price !== undefined ? Number((updateData as any).price) : product.price;
         if (targetWholesalePrice >= effectivePrice) {
           throw new BadRequestException('El precio por mayor debe ser menor que el precio normal');
         }
@@ -1933,6 +2284,23 @@ export class ProductsService {
         }
       }
 
+      if (validatedUpdateComponents !== undefined) {
+        await tx.productComponent.deleteMany({
+          where: { parentProductId: id, businessId },
+        });
+        if (validatedUpdateComponents.length > 0) {
+          await tx.productComponent.createMany({
+            data: validatedUpdateComponents.map((c) => ({
+              businessId,
+              parentProductId: id,
+              componentProductId: c.componentProductId,
+              quantity: c.quantity,
+            })),
+          });
+        }
+        txUpdateData.isRecipe = validatedUpdateComponents.length > 0;
+      }
+
       const saved = await tx.product.update({
         where: { id },
         data: txUpdateData,
@@ -1943,8 +2311,33 @@ export class ProductsService {
             where: { isActive: true },
             orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
           },
+          recipeComponents: {
+            include: {
+              componentProduct: {
+                select: {
+                  id: true,
+                  name: true,
+                  unit: true,
+                  stock: true,
+                  reservedStock: true,
+                  trackStock: true,
+                  price: true,
+                  cost: true,
+                },
+              },
+            },
+          },
         },
       });
+
+      // 380a: Si cambió el precio base o costo de este producto, recalcular padres SERVICE/CHARGED y COMBO/SUM en la MISMA transacción
+      const basePriceChanged = toCents(saved.price) !== toCents(product.price);
+      const baseCostChanged =
+        (saved.cost == null ? null : toCents(saved.cost)) !==
+        (product.cost == null ? null : toCents(product.cost));
+      if (basePriceChanged || baseCostChanged) {
+        await recalculateDependentParentsForComponents(tx, businessId, [saved.id]);
+      }
 
       if (isActivatingBatches && lockedStockBefore !== null && lockedStockBefore > 0 && saved.trackStock) {
         await this.batchesService.ensureInitialBatch(
@@ -2125,6 +2518,22 @@ export class ProductsService {
               where: { isActive: true },
               orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
             },
+            recipeComponents: {
+              include: {
+                componentProduct: {
+                  select: {
+                    id: true,
+                    name: true,
+                    unit: true,
+                    stock: true,
+                    reservedStock: true,
+                    trackStock: true,
+                    price: true,
+                    cost: true,
+                  },
+                },
+              },
+            },
           },
         });
       }
@@ -2142,7 +2551,7 @@ export class ProductsService {
     const formatted = this.filterActiveAttributes(
       finalProduct,
       activeKeys,
-      undefined,
+      userRole,
       business?.wholesaleEnabled,
     );
     return repWarnings.length > 0
@@ -2181,7 +2590,25 @@ export class ProductsService {
   async remove(id: string, businessId: string) {
     const product = await this.prisma.product.findFirst({
       where: { id, businessId },
-      include: { category: true },
+      include: {
+        category: true,
+        recipeComponents: {
+          include: {
+            componentProduct: {
+              select: {
+                id: true,
+                name: true,
+                unit: true,
+                stock: true,
+                reservedStock: true,
+                trackStock: true,
+                price: true,
+                cost: true,
+              },
+            },
+          },
+        },
+      },
     });
     if (!product) throw new NotFoundException("Producto no encontrado");
 
@@ -2522,6 +2949,136 @@ export class ProductsService {
     }));
   }
 
+  private async validateRecipeComponentsInput(
+    businessId: string,
+    incoming: RecipeComponentItemDto[],
+    parentProductId?: string,
+  ) {
+    // Regla: no duplicados en la lista de componentes
+    const seenIds = new Set<string>();
+    for (const comp of incoming) {
+      if (seenIds.has(comp.productId)) {
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'RECIPE_DUPLICATE_COMPONENT',
+          message: `El componente "${comp.productId}" está duplicado en la lista`,
+        });
+      }
+      seenIds.add(comp.productId);
+    }
+
+    // Regla: no auto-referencia
+    if (parentProductId && seenIds.has(parentProductId)) {
+      throw new UnprocessableEntityException({
+        statusCode: 422,
+        error: 'Unprocessable Entity',
+        code: 'RECIPE_SELF_REFERENCE',
+        message: 'Un producto no puede ser componente de sí mismo',
+      });
+    }
+
+    // Regla: el producto padre no puede ser componente de otra receta
+    if (parentProductId) {
+      const usedInOtherRecipe = await this.prisma.productComponent.findFirst({
+        where: { componentProductId: parentProductId, businessId },
+        include: { parentProduct: { select: { name: true } } },
+      });
+      if (usedInOtherRecipe) {
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'RECIPE_NESTED_NOT_ALLOWED',
+          message: `El producto ya es componente de la receta "${usedInOtherRecipe.parentProduct?.name}". No se permiten recetas anidadas`,
+        });
+      }
+    }
+
+    const componentProducts = await this.prisma.product.findMany({
+      where: {
+        id: { in: Array.from(seenIds) },
+        businessId,
+      },
+    });
+
+    if (componentProducts.length !== seenIds.size) {
+      throw new NotFoundException(
+        'Uno o más productos componentes no fueron encontrados o pertenecen a otro negocio',
+      );
+    }
+
+    const componentMap = new Map(componentProducts.map((p) => [p.id, p]));
+    const validatedData: {
+      businessId: string;
+      componentProductId: string;
+      quantity: number;
+    }[] = [];
+
+    for (const comp of incoming) {
+      const compProd = componentMap.get(comp.productId)!;
+
+      // Regla: los componentes deben tener trackStock = true (esto también bloquea servicios/combos)
+      if (!compProd.trackStock || compProd.type === 'SERVICE') {
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'RECIPE_COMPONENT_NOT_STOCKED',
+          message: `El componente "${compProd.name}" no controla inventario (trackStock = false)`,
+        });
+      }
+
+      if (compProd.isRecipe) {
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'RECIPE_NESTED_NOT_ALLOWED',
+          message: `El componente "${compProd.name}" es una receta. No se permiten recetas anidadas`,
+        });
+      }
+
+      if (!comp.quantity || comp.quantity <= 0) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_QUANTITY',
+          message: `La cantidad del componente "${compProd.name}" debe ser mayor a 0`,
+        });
+      }
+
+      const compUnitDef = await this.unitsService.findByCode(businessId, compProd.unit);
+      const qty = validateProductQuantity(
+        compProd.unit,
+        comp.quantity,
+        compProd.name,
+        false,
+        compUnitDef?.allowsDecimals,
+      );
+      if (qty <= 0) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_QUANTITY',
+          message: `La cantidad del componente "${compProd.name}" debe ser mayor a 0`,
+        });
+      }
+
+      validatedData.push({
+        businessId,
+        componentProductId: comp.productId,
+        quantity: qty,
+      });
+    }
+
+    const totals = computeComponentsTotals(
+      validatedData.map((c) => ({
+        quantity: c.quantity,
+        componentProduct: componentMap.get(c.componentProductId),
+      })),
+    );
+
+    return { validatedData, componentMap, totals };
+  }
+
   async setRecipeComponents(
     productId: string,
     dto: SetRecipeComponentsDto,
@@ -2540,6 +3097,16 @@ export class ProductsService {
 
     const incoming = dto.components || [];
 
+    // 380a: Un COMBO exige al menos 1 componente al modificar sus componentes
+    if (incoming.length === 0 && (product as any).serviceKind === 'COMBO') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COMBO_REQUIRES_COMPONENTS',
+        message: 'Un combo debe tener al menos un producto componente.',
+      });
+    }
+
     // Si viene lista vacía: quita la receta y pone isRecipe = false
     if (incoming.length === 0) {
       const prevComponents = product.recipeComponents.map((c) => ({
@@ -2552,9 +3119,19 @@ export class ProductsService {
           where: { parentProductId: productId, businessId },
         });
 
+        const clearUpdateData: Record<string, any> = { isRecipe: false };
+        if ((product as any).serviceKind === 'SERVICE') {
+          clearUpdateData.cost = 0;
+          if ((product as any).componentsPricing === 'CHARGED') {
+            clearUpdateData.price = fromCents(
+              toCents((product as any).laborPrice ?? product.price ?? 0),
+            );
+          }
+        }
+
         await tx.product.update({
           where: { id: productId },
-          data: { isRecipe: false },
+          data: clearUpdateData,
         });
 
         await this.auditService.record(
@@ -2592,113 +3169,11 @@ export class ProductsService {
       });
     }
 
-    // Regla: no duplicados en la lista de componentes
-    const seenIds = new Set<string>();
-    for (const comp of incoming) {
-      if (seenIds.has(comp.productId)) {
-        throw new UnprocessableEntityException({
-          statusCode: 422,
-          error: 'Unprocessable Entity',
-          code: 'RECIPE_DUPLICATE_COMPONENT',
-          message: `El componente "${comp.productId}" está duplicado en la lista`,
-        });
-      }
-      seenIds.add(comp.productId);
-    }
-
-    // Regla: no auto-referencia
-    if (seenIds.has(productId)) {
-      throw new UnprocessableEntityException({
-        statusCode: 422,
-        error: 'Unprocessable Entity',
-        code: 'RECIPE_SELF_REFERENCE',
-        message: 'Un producto no puede ser componente de sí mismo',
-      });
-    }
-
-    // Regla: un componente no puede ser otro que a su vez sea receta (un solo nivel, sin recetas anidadas)
-    // También verificar que el producto padre no sea actualmente componente de otra receta
-    const usedInOtherRecipe = await this.prisma.productComponent.findFirst({
-      where: { componentProductId: productId, businessId },
-      include: { parentProduct: { select: { name: true } } },
-    });
-    if (usedInOtherRecipe) {
-      throw new UnprocessableEntityException({
-        statusCode: 422,
-        error: 'Unprocessable Entity',
-        code: 'RECIPE_NESTED_NOT_ALLOWED',
-        message: `El producto ya es componente de la receta "${usedInOtherRecipe.parentProduct?.name}". No se permiten recetas anidadas`,
-      });
-    }
-
-    // Consultar todos los componentes de la base de datos pertenecientes al mismo businessId
-    const componentProducts = await this.prisma.product.findMany({
-      where: {
-        id: { in: Array.from(seenIds) },
-        businessId,
-      },
-    });
-
-    if (componentProducts.length !== seenIds.size) {
-      throw new NotFoundException('Uno o más productos componentes no fueron encontrados o pertenecen a otro negocio');
-    }
-
-    const componentMap = new Map(componentProducts.map((p) => [p.id, p]));
-
-    // Validar cada componente
-    const validatedData: { businessId: string; parentProductId: string; componentProductId: string; quantity: number }[] = [];
-
-    for (const comp of incoming) {
-      const compProd = componentMap.get(comp.productId)!;
-
-      // Regla: los componentes deben tener trackStock = true
-      if (!compProd.trackStock) {
-        throw new UnprocessableEntityException({
-          statusCode: 422,
-          error: 'Unprocessable Entity',
-          code: 'RECIPE_COMPONENT_NOT_STOCKED',
-          message: `El componente "${compProd.name}" no controla inventario (trackStock = false)`,
-        });
-      }
-
-      // Regla: sin recetas anidadas
-      if (compProd.isRecipe) {
-        throw new UnprocessableEntityException({
-          statusCode: 422,
-          error: 'Unprocessable Entity',
-          code: 'RECIPE_NESTED_NOT_ALLOWED',
-          message: `El componente "${compProd.name}" es una receta. No se permiten recetas anidadas`,
-        });
-      }
-
-      // Regla: cantidad > 0. Si el componente es UND, la cantidad de la receta debe ser entera.
-      if (!comp.quantity || comp.quantity <= 0) {
-        throw new BadRequestException({
-          statusCode: 400,
-          error: 'Bad Request',
-          code: 'INVALID_QUANTITY',
-          message: `La cantidad del componente "${compProd.name}" debe ser mayor a 0`,
-        });
-      }
-
-      const compUnitDef = await this.unitsService.findByCode(businessId, compProd.unit);
-      const qty = validateProductQuantity(compProd.unit, comp.quantity, compProd.name, false, compUnitDef?.allowsDecimals);
-      if (qty <= 0) {
-        throw new BadRequestException({
-          statusCode: 400,
-          error: 'Bad Request',
-          code: 'INVALID_QUANTITY',
-          message: `La cantidad del componente "${compProd.name}" debe ser mayor a 0`,
-        });
-      }
-
-      validatedData.push({
-        businessId,
-        parentProductId: productId,
-        componentProductId: comp.productId,
-        quantity: qty,
-      });
-    }
+    const { validatedData, componentMap, totals } = await this.validateRecipeComponentsInput(
+      businessId,
+      incoming,
+      productId,
+    );
 
     const prevComponents = product.recipeComponents.map((c) => ({
       productId: c.componentProductId,
@@ -2716,9 +3191,29 @@ export class ProductsService {
         hasAllComponentCosts = false;
       }
     }
-    const syncedRecipeCost = hasAllComponentCosts
-      ? Math.round(computedRecipeCostSum * 10000) / 10000
-      : undefined;
+    const isServiceOrCombo =
+      (product as any).serviceKind === 'SERVICE' || (product as any).serviceKind === 'COMBO';
+    const syncedRecipeCost = isServiceOrCombo
+      ? totals.componentsCost
+      : hasAllComponentCosts
+        ? Math.round(computedRecipeCostSum * 10000) / 10000
+        : undefined;
+
+    // 380a: Recalcular price en la misma transacción solo para SERVICE/CHARGED y COMBO/SUM
+    let syncedRecipePrice: number | undefined;
+    if (
+      (product as any).serviceKind === 'SERVICE' &&
+      (product as any).componentsPricing === 'CHARGED'
+    ) {
+      syncedRecipePrice = fromCents(
+        toCents((product as any).laborPrice ?? 0) + totals.componentsPriceSumCents,
+      );
+    } else if (
+      (product as any).serviceKind === 'COMBO' &&
+      (product as any).comboPricingMode === 'SUM'
+    ) {
+      syncedRecipePrice = totals.componentsPriceSum;
+    }
 
     const recipeRes = await this.prisma.$transaction(async (tx) => {
       // Reemplaza el conjunto completo
@@ -2727,7 +3222,12 @@ export class ProductsService {
       });
 
       await tx.productComponent.createMany({
-        data: validatedData,
+        data: validatedData.map((c) => ({
+          businessId,
+          parentProductId: productId,
+          componentProductId: c.componentProductId,
+          quantity: c.quantity,
+        })),
       });
 
       await tx.product.update({
@@ -2735,6 +3235,7 @@ export class ProductsService {
         data: {
           isRecipe: true,
           ...(syncedRecipeCost !== undefined ? { cost: syncedRecipeCost } : {}),
+          ...(syncedRecipePrice !== undefined ? { price: syncedRecipePrice } : {}),
         },
       });
 

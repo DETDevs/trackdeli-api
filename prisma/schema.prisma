@@ -1203,6 +1203,11 @@ model Product {
   isRecipe     Boolean  @default(false)
   /// 160d: 'PRODUCT' | 'SERVICE'. Un SERVICE no controla stock propio (trackStock = false).
   type        String   @default("PRODUCT") @db.VarChar(10)
+  // 380a: Separación de Servicio y Combo (null en PRODUCT, incluidas recetas de restaurante)
+  serviceKind       String?  @db.VarChar(20)
+  componentsPricing String?  @db.VarChar(20)
+  comboPricingMode  String?  @db.VarChar(20)
+  laborPrice        Decimal? @db.Decimal(12, 2)
   sendToKitchen Boolean @default(true) @map("send_to_kitchen")
   trackStock  Boolean  @default(true)
   stock       Decimal  @default(0) @db.Decimal(12, 3)

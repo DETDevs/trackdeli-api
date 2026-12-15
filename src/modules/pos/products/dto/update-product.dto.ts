@@ -1,6 +1,16 @@
-import { IsString, IsOptional, IsNumber, IsInt, Min, Max, IsBoolean, IsNotEmpty, IsIn, MaxLength, ValidateIf } from 'class-validator';
+import { IsString, IsOptional, IsNumber, IsInt, Min, Max, IsBoolean, IsNotEmpty, IsIn, MaxLength, ValidateIf, IsArray, ValidateNested } from 'class-validator';
+import { Type } from 'class-transformer';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
 import { WARRANTY_UNITS, WarrantyUnit } from '../../../../common/utils/warranty.util';
+import {
+  COMBO_PRICING_MODES,
+  ComboPricingMode,
+  COMPONENTS_PRICING_MODES,
+  ComponentsPricingMode,
+  SERVICE_KINDS,
+  ServiceKind,
+} from '../../../../common/utils/service-combo.util';
+import { RecipeComponentItemDto } from './set-recipe-components.dto';
 
 export class UpdateProductDto {
   @IsOptional()
@@ -256,4 +266,37 @@ export class UpdateProductDto {
   @ValidateIf((_, v) => v !== null)
   @IsString()
   pharmacy_item_type?: string | null;
+
+  // 380a: Separación de Servicio y Combo
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsIn(SERVICE_KINDS, { message: 'El campo serviceKind debe ser SERVICE o COMBO.' })
+  serviceKind?: ServiceKind | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsIn(COMPONENTS_PRICING_MODES, {
+    message: 'El campo componentsPricing debe ser INCLUDED o CHARGED.',
+  })
+  componentsPricing?: ComponentsPricingMode | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsIn(COMBO_PRICING_MODES, {
+    message: 'El campo comboPricingMode debe ser FIXED o SUM.',
+  })
+  comboPricingMode?: ComboPricingMode | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'La mano de obra debe ser un número válido.' })
+  @Min(0, { message: 'La mano de obra debe ser mayor o igual a 0.' })
+  laborPrice?: number | null;
+
+  @IsOptional()
+  @IsArray({ message: 'Los componentes deben enviarse como una lista.' })
+  @ValidateNested({ each: true })
+  @Type(() => RecipeComponentItemDto)
+  components?: RecipeComponentItemDto[];
 }
