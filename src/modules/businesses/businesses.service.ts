@@ -61,6 +61,8 @@ export class BusinessesService {
       distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
       warrantiesEnabled: Boolean((business as any).warrantiesEnabled),
       warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warrantyMaxReplacementsPerUnit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
+      warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       twoStepMinVersion: twoStepMinVersion ?? null,
       taxEnabled: Boolean((business as any).taxEnabled),
       taxIncluded: Boolean((business as any).taxIncluded),

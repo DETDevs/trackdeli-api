@@ -1,17 +1,24 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
 import { Prisma, StockMovementType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
+import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
 import {
   computeWarrantyEndsAt,
   extractProductBrand,
   formatClaimNumber,
+  formatReplacementLimitMessage,
+  formatReplacementSummaryText,
   formatWarrantyNumber,
   normalizeSerialNumber,
   normalizeWarrantyUnit,
@@ -76,6 +83,32 @@ export function formatDamagedUnit(u: any) {
 
 export function formatClaimSummary(c: any) {
   if (!c) return c;
+  let replacementSummaryText: string | null = null;
+  if (c.decision === 'APPROVED' && c.warranty?.warrantyNumber) {
+    let appliedPolicy: string | null = c.replacementPolicyApplied ?? null;
+    if (!appliedPolicy) {
+      if (!c.replacementWarranty) {
+        appliedPolicy = 'NONE';
+      } else {
+        const sameEndsAt =
+          c.warranty.endsAt &&
+          c.replacementWarranty.endsAt &&
+          Math.abs(
+            new Date(c.warranty.endsAt).getTime() -
+              new Date(c.replacementWarranty.endsAt).getTime(),
+          ) < 60_000;
+        appliedPolicy = sameEndsAt ? 'CONTINUE_ORIGINAL' : 'RESTART';
+      }
+    }
+    replacementSummaryText = formatReplacementSummaryText({
+      originalWarrantyNumber: c.warranty.warrantyNumber,
+      policy: appliedPolicy,
+      endsAt: c.replacementWarranty?.endsAt ?? null,
+      duration: c.replacementWarranty?.warrantyDuration ?? null,
+      unit: c.replacementWarranty?.warrantyUnit ?? null,
+    });
+  }
+
   return {
     id: c.id,
     businessId: c.businessId,
@@ -98,6 +131,16 @@ export function formatClaimSummary(c: any) {
     replacementSerialNumber: c.replacementSerialNumber ?? null,
     replacementWarrantyId: c.replacementWarrantyId ?? null,
     replacementWarrantyNumber: c.replacementWarranty?.warrantyNumber ?? null,
+    replacementPolicyApplied: c.replacementPolicyApplied ?? null,
+    replacementSummaryText,
+    limitOverride:
+      c.limitOverrideAuthorizedById || c.limitOverrideReason
+        ? {
+            authorizedById: c.limitOverrideAuthorizedById ?? null,
+            authorizedByName: c.limitOverrideAuthorizedByName ?? null,
+            reason: c.limitOverrideReason ?? null,
+          }
+        : null,
     brandSnapshot: c.brandSnapshot ?? null,
     warranty: c.warranty ? formatWarrantySummary(c.warranty) : null,
     replacementWarranty: c.replacementWarranty
@@ -197,6 +240,166 @@ export class WarrantyClaimsService {
     return { supplierId: null, supplierName: null };
   }
 
+  private readonly PIN_MAX_FAILED_ATTEMPTS = 5;
+  private readonly PIN_LOCK_WINDOW_MS = 15 * 60 * 1000;
+
+  /**
+   * 375a: Cuenta cuántos reemplazos previos ya tuvo la misma unidad vendida
+   * recorriendo `parentWarrantyId` hacia la garantía original (raíz = 0).
+   */
+  private async countReplacementsOnUnit(
+    db: Prisma.TransactionClient | PrismaService,
+    businessId: string,
+    warrantyId: string,
+  ): Promise<number> {
+    let depth = 0;
+    let currentId: string | null = warrantyId;
+    const visited = new Set<string>();
+
+    while (currentId && depth < 50) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      const row = await db.posWarranty.findFirst({
+        where: { id: currentId, businessId },
+        select: { parentWarrantyId: true },
+      });
+      if (!row?.parentWarrantyId) break;
+      depth += 1;
+      currentId = row.parentWarrantyId;
+    }
+    return depth;
+  }
+
+  /**
+   * 375a: Cuenta reclamos anteriores del mismo cliente en los últimos 12 meses (excluyendo el reclamo actual).
+   * Identificación por prioridad: customerId -> customerIdNumber -> customerPhone.
+   * Devuelve `null` para Consumidor Final sin ninguno de esos tres datos.
+   */
+  private async countCustomerClaimsLast12Months(
+    db: Prisma.TransactionClient | PrismaService,
+    businessId: string,
+    warranty: {
+      customerId?: string | null;
+      customerIdNumber?: string | null;
+      customerPhone?: string | null;
+    } | null | undefined,
+    excludeClaimId: string,
+  ): Promise<number | null> {
+    if (!warranty) return null;
+
+    let customerFilter: Prisma.PosWarrantyWhereInput | null = null;
+    const cleanCustomerId = warranty.customerId?.trim() || null;
+    const cleanIdNumber = warranty.customerIdNumber?.trim() || null;
+    const cleanPhone = warranty.customerPhone?.trim() || null;
+
+    if (cleanCustomerId) {
+      customerFilter = { customerId: cleanCustomerId };
+    } else if (cleanIdNumber) {
+      customerFilter = {
+        customerIdNumber: { equals: cleanIdNumber, mode: 'insensitive' },
+      };
+    } else if (cleanPhone) {
+      customerFilter = {
+        customerPhone: { equals: cleanPhone, mode: 'insensitive' },
+      };
+    } else {
+      return null;
+    }
+
+    const since = new Date();
+    since.setUTCFullYear(since.getUTCFullYear() - 1);
+
+    return db.posWarrantyClaim.count({
+      where: {
+        businessId,
+        id: { not: excludeClaimId },
+        createdAt: { gte: since },
+        warranty: customerFilter,
+      },
+    });
+  }
+
+  /**
+   * 375a: Valida PIN de encargado (ENCARGADO / SUPERADMIN / dueño del grupo) para autorizar
+   * un reemplazo por encima del límite. Usa `this.prisma` para que los intentos fallidos y el
+   * bloqueo de rate-limit persistan incluso cuando la transacción principal hace rollback.
+   */
+  private async verifyManagerPinForLimitOverride(
+    businessId: string,
+    claimId: string,
+    actorId: string,
+    actorRole: string,
+    pin: string,
+    authorizerEmail?: string,
+  ): Promise<{ id: string; name: string }> {
+    const windowStart = new Date(Date.now() - this.PIN_LOCK_WINDOW_MS);
+    const recentFailures = await this.prisma.posAuditLog.count({
+      where: {
+        businessId,
+        action: 'WARRANTY_LIMIT_PIN_INVALIDO',
+        userId: actorId,
+        createdAt: { gte: windowStart },
+      },
+    });
+    if (recentFailures >= this.PIN_MAX_FAILED_ATTEMPTS) {
+      await this.auditService.record({
+        businessId,
+        userId: actorId,
+        userRole: actorRole,
+        action: 'WARRANTY_LIMIT_PIN_BLOQUEADO',
+        entityType: 'PosWarrantyClaim',
+        entityId: claimId,
+        reason: 'Demasiados intentos fallidos con el PIN al autorizar límite de reemplazos',
+      });
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          error: 'Too Many Requests',
+          code: 'WARRANTY_LIMIT_PIN_LOCKED',
+          message: 'Demasiados intentos fallidos con el PIN. Esperá unos minutos e intentá de nuevo.',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const authorizers = await getBranchAuthorizedUsers(this.prisma, businessId, {
+      allowedEffectiveRoles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+      requirePin: true,
+      email: authorizerEmail ? authorizerEmail.trim().toLowerCase() : undefined,
+    });
+
+    let matched: any = null;
+    for (const auth of authorizers) {
+      if (auth.pinHash && (await bcrypt.compare(pin, auth.pinHash))) {
+        matched = auth;
+        break;
+      }
+    }
+
+    if (!matched) {
+      await this.auditService.record({
+        businessId,
+        userId: actorId,
+        userRole: actorRole,
+        action: 'WARRANTY_LIMIT_PIN_INVALIDO',
+        entityType: 'PosWarrantyClaim',
+        entityId: claimId,
+        reason: 'PIN de autorización incorrecto o usuario sin permisos de encargado al exceder límite de reemplazos',
+      });
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'WARRANTY_LIMIT_AUTH_INVALID',
+        message: 'PIN de autorización inválido o usuario sin permisos de encargado.',
+      });
+    }
+
+    return {
+      id: matched.id,
+      name: matched.name || matched.email || 'Encargado',
+    };
+  }
+
   // ═══════════════════════════════════════════════════════════════════════════
   // 1. REGISTRAR RECLAMO (CAJERO, VENDEDOR, ENCARGADO, SUPERADMIN)
   // ═══════════════════════════════════════════════════════════════════════════
@@ -235,6 +438,28 @@ export class WarrantyClaimsService {
       }
 
       if (warranty.status !== 'ACTIVE') {
+        if (warranty.status === 'REPLACED') {
+          const approvedWithoutWarranty = await tx.posWarrantyClaim.findFirst({
+            where: {
+              businessId,
+              warrantyId: warranty.id,
+              decision: 'APPROVED',
+              OR: [
+                { replacementPolicyApplied: 'NONE' },
+                { replacementWarrantyId: null },
+              ],
+            },
+            select: { id: true },
+          });
+          if (approvedWithoutWarranty) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'WARRANTY_REPLACED_WITHOUT_WARRANTY',
+              message: 'Este producto se entregó como reemplazo sin garantía.',
+            });
+          }
+        }
         throw new ConflictException({
           statusCode: 409,
           error: 'Conflict',
@@ -444,6 +669,8 @@ export class WarrantyClaimsService {
             logoUrl: true,
             currency: true,
             warrantyReplacementPolicy: true,
+            warrantyMaxReplacementsPerUnit: true,
+            warrantyLimitAction: true,
           },
         },
         warranty: {
@@ -491,8 +718,31 @@ export class WarrantyClaimsService {
       delete (base.damagedUnit as any).creditAmount;
     }
 
+    const [priorReplacements, customerClaimsLast12Months] = await Promise.all([
+      this.countReplacementsOnUnit(this.prisma, businessId, claim.warrantyId),
+      this.countCustomerClaimsLast12Months(this.prisma, businessId, claim.warranty, claim.id),
+    ]);
+    const replacementsOnThisUnit =
+      claim.decision === 'APPROVED' ? priorReplacements + 1 : priorReplacements;
+    const maxReplacementsPerUnit: number | null =
+      (claim.business as any)?.warrantyMaxReplacementsPerUnit ?? null;
+    const limitAction =
+      (claim.business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION';
+    const replacementPolicy =
+      claim.decision === 'APPROVED' && (claim as any).replacementPolicyApplied
+        ? (claim as any).replacementPolicyApplied
+        : ((claim.business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL');
+    const limitReached =
+      maxReplacementsPerUnit !== null && priorReplacements >= maxReplacementsPerUnit;
+
     return {
       ...base,
+      replacementsOnThisUnit,
+      maxReplacementsPerUnit,
+      limitReached,
+      limitAction,
+      replacementPolicy,
+      customerClaimsLast12Months,
       business: claim.business
         ? {
             id: claim.business.id,
@@ -504,6 +754,8 @@ export class WarrantyClaimsService {
             logoUrl: claim.business.logoUrl ?? null,
             currency: claim.business.currency,
             warrantyReplacementPolicy: claim.business.warrantyReplacementPolicy,
+            warrantyMaxReplacementsPerUnit: maxReplacementsPerUnit,
+            warrantyLimitAction: limitAction,
           }
         : null,
       originalSale: claim.warranty?.sale
@@ -595,11 +847,89 @@ export class WarrantyClaimsService {
           id: true,
           tracksBatches: true,
           warrantyReplacementPolicy: true,
+          warrantyMaxReplacementsPerUnit: true,
+          warrantyLimitAction: true,
         },
       });
       if (!business) {
         throw new NotFoundException('Negocio no encontrado.');
       }
+
+      // 375a: Verificar límite de reemplazos por unidad vendida
+      const replacementsOnThisUnit = await this.countReplacementsOnUnit(
+        tx,
+        businessId,
+        claim.warranty.id,
+      );
+      const maxReplacementsPerUnit: number | null =
+        (business as any).warrantyMaxReplacementsPerUnit ?? null;
+      const limitAction: string =
+        (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION';
+      const limitReached =
+        maxReplacementsPerUnit !== null &&
+        replacementsOnThisUnit >= maxReplacementsPerUnit;
+
+      let limitOverrideAuthorizedById: string | null = null;
+      let limitOverrideAuthorizedByName: string | null = null;
+      let limitOverrideReason: string | null = null;
+
+      if (limitReached && maxReplacementsPerUnit !== null) {
+        const limitMessage = formatReplacementLimitMessage(
+          replacementsOnThisUnit,
+          maxReplacementsPerUnit,
+        );
+        if (limitAction === 'BLOCK') {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'WARRANTY_REPLACEMENT_LIMIT_REACHED',
+            message: limitMessage,
+            replacementsOnThisUnit,
+            maxReplacementsPerUnit,
+          });
+        }
+
+        // limitAction === 'REQUIRE_AUTHORIZATION'
+        const cleanPin =
+          typeof dto.authorizerPin === 'string' ? dto.authorizerPin.trim() : '';
+        if (!cleanPin) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'WARRANTY_REPLACEMENT_AUTH_REQUIRED',
+            message: limitMessage,
+            replacementsOnThisUnit,
+            maxReplacementsPerUnit,
+          });
+        }
+        const cleanReason =
+          typeof dto.limitOverrideReason === 'string'
+            ? dto.limitOverrideReason.trim()
+            : '';
+        if (!cleanReason) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'WARRANTY_LIMIT_OVERRIDE_REASON_REQUIRED',
+            message:
+              'Debés indicar el motivo para autorizar un reemplazo por encima del límite.',
+          });
+        }
+
+        const matchedAuth = await this.verifyManagerPinForLimitOverride(
+          businessId,
+          claim.id,
+          actor.sub,
+          actor.role || UserRole.ENCARGADO,
+          cleanPin,
+          dto.authorizerEmail,
+        );
+        limitOverrideAuthorizedById = matchedAuth.id;
+        limitOverrideAuthorizedByName = matchedAuth.name;
+        limitOverrideReason = cleanReason;
+      }
+
+      const policy = business.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL';
 
       // Resolver producto de reemplazo (por defecto el mismo producto original)
       const replacementProductId =
@@ -621,11 +951,12 @@ export class WarrantyClaimsService {
       }
       assertNotVariantParent(replProduct);
 
-      // Validar serie de reemplazo si el producto la exige
+      // Validar serie de reemplazo si el producto la exige y la política emitirá nueva garantía
       const replEffective = resolveEffectiveWarranty(replProduct, replProduct.category);
       const requiresSerial =
-        replEffective.requiresSerial ||
-        (replProduct.id === claim.warranty.productId && Boolean(claim.warranty.serialNumber));
+        policy !== 'NONE' &&
+        (replEffective.requiresSerial ||
+          (replProduct.id === claim.warranty.productId && Boolean(claim.warranty.serialNumber)));
       const cleanReplSerial = normalizeSerialNumber(dto.replacementSerialNumber);
 
       if (requiresSerial && !cleanReplSerial) {
@@ -637,7 +968,7 @@ export class WarrantyClaimsService {
         });
       }
 
-      if (cleanReplSerial) {
+      if (cleanReplSerial && policy !== 'NONE') {
         const activeConflict = await tx.posWarranty.findFirst({
           where: {
             businessId,
@@ -803,60 +1134,64 @@ export class WarrantyClaimsService {
         data: { status: 'REPLACED' },
       });
 
-      // Crear nueva garantía para el reemplazo según política del negocio
-      const policy = business.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL';
-      let newDuration = claim.warranty.warrantyDuration;
-      let newUnit = claim.warranty.warrantyUnit;
-      let newTerms = claim.warranty.warrantyTermsSnapshot;
-      let newEndsAt = new Date(claim.warranty.endsAt);
+      // Crear nueva garantía para el reemplazo según política del negocio (NONE = sin garantía nueva)
+      let replacementWarranty: any = null;
+      let newWarrantyNumber: string | null = null;
 
-      if (policy === 'RESTART') {
-        if (replEffective.enabled && replEffective.duration && replEffective.unit) {
-          newDuration = replEffective.duration;
-          newUnit = replEffective.unit;
-          newTerms = replEffective.terms ?? newTerms;
+      if (policy !== 'NONE') {
+        let newDuration = claim.warranty.warrantyDuration;
+        let newUnit = claim.warranty.warrantyUnit;
+        let newTerms = claim.warranty.warrantyTermsSnapshot;
+        let newEndsAt = new Date(claim.warranty.endsAt);
+
+        if (policy === 'RESTART') {
+          if (replEffective.enabled && replEffective.duration && replEffective.unit) {
+            newDuration = replEffective.duration;
+            newUnit = replEffective.unit;
+            newTerms = replEffective.terms ?? newTerms;
+          }
+          newEndsAt = computeWarrantyEndsAt(
+            now,
+            newDuration,
+            normalizeWarrantyUnit(newUnit) ?? 'MONTHS',
+          );
         }
-        newEndsAt = computeWarrantyEndsAt(
-          now,
-          newDuration,
-          normalizeWarrantyUnit(newUnit) ?? 'MONTHS',
-        );
-      }
 
-      const newWarrantyNum = await this.warrantiesService.allocateWarrantyNumbers(
-        tx,
-        businessId,
-        1,
-      );
-      const newWarrantyNumber = formatWarrantyNumber(newWarrantyNum);
-
-      const replacementWarranty = await tx.posWarranty.create({
-        data: {
+        const newWarrantyNum = await this.warrantiesService.allocateWarrantyNumbers(
+          tx,
           businessId,
-          number: newWarrantyNum,
-          warrantyNumber: newWarrantyNumber,
-          saleId: claim.warranty.saleId,
-          saleItemId: claim.warranty.saleItemId,
-          productId: replProduct.id,
-          productNameSnapshot: replProduct.name,
-          productCodeSnapshot: replProduct.sku || replProduct.barcode || null,
-          unitPriceSnapshot: round2(Number(replProduct.price)),
-          warrantyDuration: newDuration,
-          warrantyUnit: newUnit,
-          warrantyTermsSnapshot: newTerms,
-          serialNumber: cleanReplSerial,
-          customerId: claim.warranty.customerId,
-          customerName: claim.warranty.customerName,
-          customerIdNumber: claim.warranty.customerIdNumber,
-          customerPhone: claim.warranty.customerPhone,
-          sellerId: actorId,
-          sellerName: actorName,
-          startsAt: now,
-          endsAt: newEndsAt,
-          status: 'ACTIVE',
-          parentWarrantyId: claim.warranty.id,
-        },
-      });
+          1,
+        );
+        newWarrantyNumber = formatWarrantyNumber(newWarrantyNum);
+
+        replacementWarranty = await tx.posWarranty.create({
+          data: {
+            businessId,
+            number: newWarrantyNum,
+            warrantyNumber: newWarrantyNumber,
+            saleId: claim.warranty.saleId,
+            saleItemId: claim.warranty.saleItemId,
+            productId: replProduct.id,
+            productNameSnapshot: replProduct.name,
+            productCodeSnapshot: replProduct.sku || replProduct.barcode || null,
+            unitPriceSnapshot: round2(Number(replProduct.price)),
+            warrantyDuration: newDuration,
+            warrantyUnit: newUnit,
+            warrantyTermsSnapshot: newTerms,
+            serialNumber: cleanReplSerial,
+            customerId: claim.warranty.customerId,
+            customerName: claim.warranty.customerName,
+            customerIdNumber: claim.warranty.customerIdNumber,
+            customerPhone: claim.warranty.customerPhone,
+            sellerId: actorId,
+            sellerName: actorName,
+            startsAt: now,
+            endsAt: newEndsAt,
+            status: 'ACTIVE',
+            parentWarrantyId: claim.warranty.id,
+          },
+        });
+      }
 
       // Registrar unidad dañada en PENDING_SUPPLIER
       // Decisión #1 de Alex: unitCost = costo del producto de reemplazo que salió; productId = producto dañado (original)
@@ -894,7 +1229,11 @@ export class WarrantyClaimsService {
           replacementProductId: replProduct.id,
           replacementProductName: replProduct.name,
           replacementSerialNumber: cleanReplSerial,
-          replacementWarrantyId: replacementWarranty.id,
+          replacementWarrantyId: replacementWarranty ? replacementWarranty.id : null,
+          replacementPolicyApplied: policy,
+          limitOverrideAuthorizedById,
+          limitOverrideAuthorizedByName,
+          limitOverrideReason,
           brandSnapshot,
         },
         include: {
@@ -924,6 +1263,7 @@ export class WarrantyClaimsService {
           action: 'WARRANTY_CLAIM_APPROVED',
           entityType: 'PosWarrantyClaim',
           entityId: claim.id,
+          approvedById: limitOverrideAuthorizedById ?? undefined,
           after: {
             claimNumber: claim.claimNumber,
             originalWarrantyNumber: claim.warranty.warrantyNumber,
@@ -932,16 +1272,39 @@ export class WarrantyClaimsService {
             replacementSerialNumber: cleanReplSerial,
             unitCost: round2(replacementUnitCost),
             policy,
+            replacementsOnThisUnit: replacementsOnThisUnit + 1,
+            maxReplacementsPerUnit,
+            limitOverrideAuthorizedById,
+            limitOverrideAuthorizedByName,
+            limitOverrideReason,
           },
-          reason: `Reclamo ${claim.claimNumber} aprobado con reemplazo ${newWarrantyNumber}`,
+          reason: limitOverrideReason
+            ? `Reclamo ${claim.claimNumber} aprobado con autorización por límite (${limitOverrideReason})`
+            : newWarrantyNumber
+              ? `Reclamo ${claim.claimNumber} aprobado con reemplazo ${newWarrantyNumber}`
+              : `Reclamo ${claim.claimNumber} aprobado con reemplazo sin garantía`,
         },
         tx as any,
       );
 
-      return savedClaim;
+      return {
+        savedClaim,
+        replacementsOnThisUnit: replacementsOnThisUnit + 1,
+        maxReplacementsPerUnit,
+        limitReached,
+        limitAction,
+        replacementPolicy: policy,
+      };
     });
 
-    return formatClaimSummary(updatedClaim);
+    return {
+      ...formatClaimSummary(updatedClaim.savedClaim),
+      replacementsOnThisUnit: updatedClaim.replacementsOnThisUnit,
+      maxReplacementsPerUnit: updatedClaim.maxReplacementsPerUnit,
+      limitReached: updatedClaim.limitReached,
+      limitAction: updatedClaim.limitAction,
+      replacementPolicy: updatedClaim.replacementPolicy,
+    };
   }
 
   // ═══════════════════════════════════════════════════════════════════════════

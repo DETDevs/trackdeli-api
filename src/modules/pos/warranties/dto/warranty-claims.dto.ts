@@ -47,6 +47,23 @@ export class ApproveWarrantyClaimDto {
   @IsOptional()
   @IsString()
   supplierId?: string;
+
+  // 375a: Autorización de encargado (PIN + motivo) cuando la unidad alcanzó el límite y limitAction = REQUIRE_AUTHORIZATION
+  @IsOptional()
+  @IsString()
+  @MaxLength(32, { message: 'El PIN de autorización no es válido.' })
+  authorizerPin?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  authorizerEmail?: string;
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  @MaxLength(500, { message: 'El motivo de autorización no puede superar los 500 caracteres.' })
+  limitOverrideReason?: string;
 }
 
 export class RejectWarrantyClaimDto {

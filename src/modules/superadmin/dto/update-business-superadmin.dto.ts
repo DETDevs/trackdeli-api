@@ -3,9 +3,12 @@ import {
   IsBoolean,
   IsEmail,
   IsIn,
+  IsInt,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
+  Min,
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
@@ -210,9 +213,23 @@ export class SuperAdminUpdateBusinessDto extends UpdateBusinessDto {
 
   @IsOptional()
   @IsIn(WARRANTY_REPLACEMENT_POLICIES, {
-    message: 'La política de reemplazo de garantía debe ser CONTINUE_ORIGINAL o RESTART.',
+    message:
+      'La política de reemplazo de garantía debe ser CONTINUE_ORIGINAL, RESTART o NONE.',
   })
-  warrantyReplacementPolicy?: 'CONTINUE_ORIGINAL' | 'RESTART';
+  warrantyReplacementPolicy?: 'CONTINUE_ORIGINAL' | 'RESTART' | 'NONE';
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsInt({ message: 'El límite de reemplazos por unidad debe ser un número entero.' })
+  @Min(1, { message: 'El límite de reemplazos por unidad debe estar entre 1 y 10.' })
+  @Max(10, { message: 'El límite de reemplazos por unidad debe estar entre 1 y 10.' })
+  warrantyMaxReplacementsPerUnit?: number | null;
+
+  @IsOptional()
+  @IsIn(['BLOCK', 'REQUIRE_AUTHORIZATION'], {
+    message: 'La acción al alcanzar el límite debe ser BLOCK o REQUIRE_AUTHORIZATION.',
+  })
+  warrantyLimitAction?: 'BLOCK' | 'REQUIRE_AUTHORIZATION';
 
   @IsOptional()
   @SanitizeText()

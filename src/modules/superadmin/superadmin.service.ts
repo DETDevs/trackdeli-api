@@ -551,6 +551,8 @@ export class SuperAdminService {
         distributorFeaturesEnabled: Boolean((b as any).distributorFeaturesEnabled),
         warrantiesEnabled: Boolean((b as any).warrantiesEnabled),
         warrantyReplacementPolicy: (b as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+        warrantyMaxReplacementsPerUnit: (b as any).warrantyMaxReplacementsPerUnit ?? null,
+        warrantyLimitAction: (b as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
         deliveryChannelEnabled: b.deliveryChannelEnabled,
         pedidosYaChannelEnabled: b.pedidosYaChannelEnabled,
         twoStepMinVersion: twoStepMinVersion || null,
@@ -1729,6 +1731,8 @@ export class SuperAdminService {
       distributorFeaturesEnabled: Boolean((business as any).distributorFeaturesEnabled),
       warrantiesEnabled: Boolean((business as any).warrantiesEnabled),
       warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warrantyMaxReplacementsPerUnit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
+      warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       deliveryChannelEnabled: business.deliveryChannelEnabled,
       pedidosYaChannelEnabled: business.pedidosYaChannelEnabled,
       twoStepMinVersion: (await this.clientVersionService.getTwoStepMinVersion()) || null,
@@ -2236,6 +2240,12 @@ export class SuperAdminService {
               dto.warrantiesEnabled !== undefined ? dto.warrantiesEnabled : false,
             warrantyReplacementPolicy:
               dto.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+            warrantyMaxReplacementsPerUnit:
+              dto.warrantyMaxReplacementsPerUnit !== undefined
+                ? dto.warrantyMaxReplacementsPerUnit
+                : 1,
+            warrantyLimitAction:
+              dto.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
             deliveryChannelEnabled: dto.deliveryChannelEnabled !== undefined ? dto.deliveryChannelEnabled : false,
             pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled !== undefined ? dto.pedidosYaChannelEnabled : false,
             businessType: dto.businessType || BusinessType.NEGOCIO,
@@ -3473,6 +3483,12 @@ export class SuperAdminService {
         }),
         ...(dto.warrantyReplacementPolicy !== undefined && {
           warrantyReplacementPolicy: dto.warrantyReplacementPolicy,
+        }),
+        ...(dto.warrantyMaxReplacementsPerUnit !== undefined && {
+          warrantyMaxReplacementsPerUnit: dto.warrantyMaxReplacementsPerUnit,
+        }),
+        ...(dto.warrantyLimitAction !== undefined && {
+          warrantyLimitAction: dto.warrantyLimitAction,
         }),
         ...(dto.deliveryChannelEnabled !== undefined && { deliveryChannelEnabled: dto.deliveryChannelEnabled }),
         ...(dto.pedidosYaChannelEnabled !== undefined && { pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled }),

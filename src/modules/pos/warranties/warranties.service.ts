@@ -9,6 +9,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import {
   computeWarrantyEndsAt,
+  formatReplacementSummaryText,
   formatWarrantyDurationLabel,
   formatWarrantyNumber,
   normalizeSerialNumber,
@@ -607,6 +608,8 @@ export class WarrantiesService {
             logoUrl: true,
             currency: true,
             warrantyReplacementPolicy: true,
+            warrantyMaxReplacementsPerUnit: true,
+            warrantyLimitAction: true,
           },
         },
         sale: {
@@ -676,8 +679,34 @@ export class WarrantiesService {
     }
 
     const base = formatWarrantySummary(warranty);
+    let replacementSummaryText: string | null = null;
+    if (warranty.parentWarranty) {
+      const originClaim = await this.prisma.posWarrantyClaim.findFirst({
+        where: { businessId, replacementWarrantyId: warranty.id, decision: 'APPROVED' },
+        select: { replacementPolicyApplied: true },
+      });
+      const sameEndsAt =
+        warranty.parentWarranty.endsAt &&
+        warranty.endsAt &&
+        Math.abs(
+          new Date(warranty.parentWarranty.endsAt).getTime() -
+            new Date(warranty.endsAt).getTime(),
+        ) < 60_000;
+      const appliedPolicy =
+        (originClaim as any)?.replacementPolicyApplied ||
+        (sameEndsAt ? 'CONTINUE_ORIGINAL' : 'RESTART');
+      replacementSummaryText = formatReplacementSummaryText({
+        originalWarrantyNumber: warranty.parentWarranty.warrantyNumber,
+        policy: appliedPolicy,
+        endsAt: warranty.endsAt,
+        duration: warranty.warrantyDuration,
+        unit: warranty.warrantyUnit,
+      });
+    }
+
     return {
       ...base,
+      replacementSummaryText,
       business: warranty.business
         ? {
             id: warranty.business.id,
@@ -689,6 +718,10 @@ export class WarrantiesService {
             logoUrl: warranty.business.logoUrl ?? null,
             currency: warranty.business.currency,
             warrantyReplacementPolicy: warranty.business.warrantyReplacementPolicy,
+            warrantyMaxReplacementsPerUnit:
+              (warranty.business as any).warrantyMaxReplacementsPerUnit ?? null,
+            warrantyLimitAction:
+              (warranty.business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
           }
         : null,
       sale: warranty.sale

@@ -2389,6 +2389,7 @@ WHERE a."customerId" = c."id"
 
       await this.ensureBusinessesMigratedToIndustries();
       await this.ensurePharmacyItemTypeSchema();
+      await this.ensureWarrantyReplacementPolicySchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -9552,6 +9553,46 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 373a - Advertencia sincronizando esquema pharmacyItemType: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 375a — Garantías: límite de reemplazos por unidad, acción al alcanzar el límite
+   * y congelación de política/autorización en pos_warranty_claims.
+   * DDL aditivo e idempotente dentro de una transacción con advisory lock 340025.
+   * Negocios existentes quedan con warrantyMaxReplacementsPerUnit = NULL (sin límite).
+   */
+  private async ensureWarrantyReplacementPolicySchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340025);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "warrantyMaxReplacementsPerUnit" INTEGER,
+            ADD COLUMN IF NOT EXISTS "warrantyLimitAction" VARCHAR(30) NOT NULL DEFAULT 'REQUIRE_AUTHORIZATION';
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_warranty_claims"
+            ADD COLUMN IF NOT EXISTS "replacementPolicyApplied" VARCHAR(30),
+            ADD COLUMN IF NOT EXISTS "limitOverrideAuthorizedById" TEXT,
+            ADD COLUMN IF NOT EXISTS "limitOverrideAuthorizedByName" VARCHAR(120),
+            ADD COLUMN IF NOT EXISTS "limitOverrideReason" TEXT;
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 375a - Columnas de política y límite de reemplazos de garantías sincronizadas',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 375a - Advertencia sincronizando esquema política de reemplazos: ${err?.message || err}`,
       );
       throw err;
     }
