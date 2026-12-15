@@ -2388,6 +2388,7 @@ WHERE a."customerId" = c."id"
       await this.ensureColegioIndustrySchema();
 
       await this.ensureBusinessesMigratedToIndustries();
+      await this.ensurePharmacyItemTypeSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -9458,6 +9459,99 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 371a - Advertencia sincronizando esquema sellerChangedAt: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 373a — Farmacia: tipo de producto (MEDICINE | SUPPLY) e indicador de categoría de medicamentos.
+   * DDL aditivo e idempotente dentro de una sola transacción con advisory lock 340023.
+   * - Siembra de categorías no-medicamento: corre solo al crear la columna (no pisa ediciones manuales).
+   * - Backfill de productos existentes en farmacias: solo filas con pharmacyItemType IS NULL (idempotente),
+   *   sin modificar ni borrar ningún atributo existente:
+   *     MEDICINE si tiene principio_activo, laboratorio o requiere_receta = true;
+   *     SUPPLY solo si no tiene ninguno de esos tres.
+   */
+  private async ensurePharmacyItemTypeSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340023);`);
+
+          const catColExists: Array<{ exists: number }> = await tx.$queryRawUnsafe(`
+            SELECT 1 AS exists
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'pos_categories'
+              AND column_name = 'isMedicineCategory';
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_categories"
+            ADD COLUMN IF NOT EXISTS "isMedicineCategory" BOOLEAN NOT NULL DEFAULT true;
+          `);
+
+          if (catColExists.length === 0) {
+            await tx.$executeRawUnsafe(`
+              UPDATE "pos_categories" c
+              SET "isMedicineCategory" = false
+              FROM "businesses" b
+              JOIN "industries" i ON i.id = b."industryId"
+              WHERE c."businessId" = b.id
+                AND LOWER(i.code) = 'farmacia'
+                AND (
+                  translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%insumo%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%material%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%curacion%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%higiene%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%cuidado personal%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%cosmetico%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%bebe%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%panal%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%equipo%'
+                  OR translate(lower(c.name), 'áéíóúüñàèìòùâêîôûäëïö', 'aeiouunaeiouaeiouaeio') LIKE '%accesorio%'
+                );
+            `);
+          }
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_products"
+            ADD COLUMN IF NOT EXISTS "pharmacyItemType" VARCHAR(20);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_products_businessId_pharmacyItemType_idx"
+            ON "pos_products"("businessId", "pharmacyItemType")
+            WHERE "pharmacyItemType" IS NOT NULL;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            UPDATE "pos_products" p
+            SET "pharmacyItemType" = CASE
+              WHEN NULLIF(TRIM(COALESCE(p.attributes->>'principio_activo', '')), '') IS NOT NULL
+                OR NULLIF(TRIM(COALESCE(p.attributes->>'laboratorio', '')), '') IS NOT NULL
+                OR LOWER(TRIM(COALESCE(p.attributes->>'requiere_receta', ''))) IN ('true', '1', 'si', 'sí')
+              THEN 'MEDICINE'
+              ELSE 'SUPPLY'
+            END
+            FROM "businesses" b
+            JOIN "industries" i ON i.id = b."industryId"
+            WHERE p."businessId" = b.id
+              AND LOWER(i.code) = 'farmacia'
+              AND UPPER(COALESCE(p.type, 'PRODUCT')) = 'PRODUCT'
+              AND p."pharmacyItemType" IS NULL;
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 373a - Columnas pharmacyItemType e isMedicineCategory (farmacia) sincronizadas',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 373a - Advertencia sincronizando esquema pharmacyItemType: ${err?.message || err}`,
       );
       throw err;
     }

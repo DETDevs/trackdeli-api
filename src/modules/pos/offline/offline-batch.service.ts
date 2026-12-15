@@ -35,6 +35,11 @@ import {
   RawSaleItemCalculationInput,
 } from "../sales/utils/sale-calculation.util";
 import { round3, validateProductQuantity } from "../products/product-unit.util";
+import {
+  isPharmacyIndustry,
+  parsePharmacyItemType,
+  resolvePharmacyItemTypeForCategory,
+} from "../products/product-industry-rules.util";
 import { assertNotVariantParent } from "../products/variant.utils";
 import { buildRecipeBreakdown } from "../../../common/utils/recipe.util";
 import { WarrantiesService, WarrantySaleItemInput } from "../warranties/warranties.service";
@@ -4154,7 +4159,7 @@ export class OfflineBatchService {
 
     const category = await tx.category.findFirst({
       where: { id: categoryId, businessId, isActive: true },
-      select: { id: true, name: true },
+      select: { id: true, name: true, isMedicineCategory: true },
     });
     if (!category) {
       throw new OpRejectedError(
@@ -4324,6 +4329,24 @@ export class OfflineBatchService {
         ? Number(payload.minStock)
         : 5;
 
+    // 373a: En farmacias, si viene sin pharmacyItemType se asigna el de la categoría (sin rechazar nunca)
+    let offlinePharmacyItemType: string | null = null;
+    const bizIndustry = await tx.business.findUnique({
+      where: { id: businessId },
+      select: { industry: { select: { code: true } } },
+    });
+    if (isPharmacyIndustry(bizIndustry?.industry?.code)) {
+      const parsed = parsePharmacyItemType(
+        payload.pharmacyItemType !== undefined
+          ? payload.pharmacyItemType
+          : payload.pharmacy_item_type,
+      );
+      offlinePharmacyItemType =
+        parsed.valid && parsed.value
+          ? parsed.value
+          : resolvePharmacyItemTypeForCategory(category);
+    }
+
     // Stock inicial SIEMPRE 0; la existencia entra por PURCHASE
     const createdProduct = await tx.product.create({
       data: {
@@ -4343,6 +4366,7 @@ export class OfflineBatchService {
         taxable: Boolean(payload.taxable),
         unit,
         type: "PRODUCT",
+        pharmacyItemType: offlinePharmacyItemType,
         trackStock: true,
         stock: new Prisma.Decimal(0),
         minStock: new Prisma.Decimal(minStockNum.toFixed(3)),

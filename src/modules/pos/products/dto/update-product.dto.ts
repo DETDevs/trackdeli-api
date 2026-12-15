@@ -246,4 +246,15 @@ export class UpdateProductDto {
   @ValidateIf((_, v) => v !== null)
   @IsBoolean()
   warrantyRequiresSerial?: boolean | null;
+
+  // 373a: Tipo de producto en farmacia ('MEDICINE' | 'SUPPLY'); ignorado en otros rubros
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  pharmacyItemType?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsString()
+  pharmacy_item_type?: string | null;
 }

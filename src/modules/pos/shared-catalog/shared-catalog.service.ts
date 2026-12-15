@@ -545,6 +545,7 @@ export class SharedCatalogService {
                 warrantyUnit: item.source.warrantyUnit,
                 warrantyTerms: item.source.warrantyTerms,
                 warrantyRequiresSerial: item.source.warrantyRequiresSerial,
+                isMedicineCategory: item.source.isMedicineCategory,
                 isActive: true,
                 sharedCategoryId: item.sharedCategoryId,
               },
@@ -705,6 +706,7 @@ export class SharedCatalogService {
               warrantyUnit: copy.source.warrantyUnit,
               warrantyTerms: copy.source.warrantyTerms,
               warrantyRequiresSerial: copy.source.warrantyRequiresSerial,
+              pharmacyItemType: copy.source.pharmacyItemType,
               isActive: true,
               attributes: (copy.source.attributes ?? {}) as any,
               parentProductId: targetParentId,
@@ -857,6 +859,7 @@ export class SharedCatalogService {
                 warrantyUnit: source!.warrantyUnit,
                 warrantyTerms: source!.warrantyTerms,
                 warrantyRequiresSerial: source!.warrantyRequiresSerial,
+                isMedicineCategory: source!.isMedicineCategory,
               },
             });
             return;
@@ -884,6 +887,7 @@ export class SharedCatalogService {
                   warrantyUnit: source!.warrantyUnit,
                   warrantyTerms: source!.warrantyTerms,
                   warrantyRequiresSerial: source!.warrantyRequiresSerial,
+                  isMedicineCategory: source!.isMedicineCategory,
                 },
               });
             }
@@ -903,6 +907,7 @@ export class SharedCatalogService {
               warrantyUnit: source!.warrantyUnit,
               warrantyTerms: source!.warrantyTerms,
               warrantyRequiresSerial: source!.warrantyRequiresSerial,
+              isMedicineCategory: source!.isMedicineCategory,
               isActive: true,
               sharedCategoryId: source!.sharedCategoryId!,
             },
@@ -947,6 +952,7 @@ export class SharedCatalogService {
       warrantyUnit?: string | null;
       warrantyTerms?: string | null;
       warrantyRequiresSerial?: boolean;
+      isMedicineCategory?: boolean;
     } | null,
   ): Promise<string | null> {
     if (!sourceCategory) return null;
@@ -994,6 +1000,7 @@ export class SharedCatalogService {
         warrantyUnit: sourceCategory.warrantyUnit ?? null,
         warrantyTerms: sourceCategory.warrantyTerms ?? null,
         warrantyRequiresSerial: sourceCategory.warrantyRequiresSerial ?? false,
+        isMedicineCategory: sourceCategory.isMedicineCategory ?? true,
         isActive: true,
         sharedCategoryId: sharedCatId,
       },
@@ -1244,6 +1251,7 @@ export class SharedCatalogService {
               warrantyUnit: source!.warrantyUnit,
               warrantyTerms: source!.warrantyTerms,
               warrantyRequiresSerial: source!.warrantyRequiresSerial,
+              pharmacyItemType: source!.pharmacyItemType,
               isActive: true,
               attributes: (source!.attributes ?? {}) as any,
               parentProductId: targetParentId,
@@ -1453,6 +1461,7 @@ export class SharedCatalogService {
             warrantyUnit: source.warrantyUnit,
             warrantyTerms: source.warrantyTerms,
             warrantyRequiresSerial: source.warrantyRequiresSerial,
+            pharmacyItemType: source.pharmacyItemType,
             attributes: (source.attributes ?? {}) as any,
             variantAxes: source.variantAxes ?? Prisma.JsonNull,
             variantValues: source.variantValues ?? Prisma.JsonNull,
@@ -1949,6 +1958,7 @@ export class SharedCatalogService {
         warrantyUnit: source.warrantyUnit,
         warrantyTerms: source.warrantyTerms,
         warrantyRequiresSerial: source.warrantyRequiresSerial,
+        pharmacyItemType: source.pharmacyItemType,
         isActive: true,
         attributes: (source.attributes ?? {}) as any,
         parentProductId: targetParentId,
@@ -2064,6 +2074,7 @@ export class SharedCatalogService {
           warrantyUnit: cat.warrantyUnit,
           warrantyTerms: cat.warrantyTerms,
           warrantyRequiresSerial: cat.warrantyRequiresSerial,
+          isMedicineCategory: cat.isMedicineCategory,
           isActive: true,
           sharedCategoryId: null,
         },
@@ -2114,6 +2125,7 @@ export class SharedCatalogService {
           warrantyUnit: src.warrantyUnit,
           warrantyTerms: src.warrantyTerms,
           warrantyRequiresSerial: src.warrantyRequiresSerial,
+          pharmacyItemType: src.pharmacyItemType,
           isActive: true,
           attributes: (src.attributes ?? {}) as any,
           parentProductId: src.parentProductId
@@ -2276,6 +2288,7 @@ export class SharedCatalogService {
           warrantyUnit: cat.warrantyUnit,
           warrantyTerms: cat.warrantyTerms,
           warrantyRequiresSerial: cat.warrantyRequiresSerial,
+          isMedicineCategory: cat.isMedicineCategory,
           isActive: true,
           sharedCategoryId,
         },
@@ -2335,6 +2348,7 @@ export class SharedCatalogService {
           warrantyUnit: src.warrantyUnit,
           warrantyTerms: src.warrantyTerms,
           warrantyRequiresSerial: src.warrantyRequiresSerial,
+          pharmacyItemType: src.pharmacyItemType,
           isActive: true,
           attributes: (src.attributes ?? {}) as any,
           parentProductId: src.parentProductId

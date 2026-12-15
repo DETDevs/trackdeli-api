@@ -59,4 +59,8 @@ export class CreateCategoryDto {
   @IsOptional()
   @IsBoolean()
   warrantyRequiresSerial?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isMedicineCategory?: boolean;
 }

@@ -64,4 +64,8 @@ export class UpdateCategoryDto {
   @IsOptional()
   @IsBoolean()
   warrantyRequiresSerial?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isMedicineCategory?: boolean;
 }

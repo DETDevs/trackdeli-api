@@ -239,4 +239,15 @@ export class CreateProductDto {
   @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsBoolean()
   warrantyRequiresSerial?: boolean | null;
+
+  // 373a: Tipo de producto en farmacia ('MEDICINE' | 'SUPPLY'); ignorado en otros rubros
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsString()
+  pharmacyItemType?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsString()
+  pharmacy_item_type?: string | null;
 }
