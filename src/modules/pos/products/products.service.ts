@@ -1295,9 +1295,7 @@ export class ProductsService {
     if (
       dto.warrantyEnabled !== undefined ||
       dto.warrantyDuration !== undefined ||
-      dto.warrantyUnit !== undefined ||
-      dto.warrantyTerms !== undefined ||
-      dto.warrantyRequiresSerial !== undefined
+      dto.warrantyUnit !== undefined
     ) {
       const candidateResolved = resolveEffectiveWarranty(
         {
@@ -1316,8 +1314,12 @@ export class ProductsService {
       validateWarrantyConfig(
         {
           enabled: rawWarrantyEnabled,
-          duration: candidateResolved.duration,
-          unit: candidateResolved.unit,
+          duration: rawWarrantyEnabled
+            ? candidateResolved.duration
+            : (productData.warrantyDuration ?? null),
+          unit: rawWarrantyEnabled
+            ? candidateResolved.unit
+            : (productData.warrantyUnit ?? null),
         },
         'La garantía del producto',
       );
@@ -1711,24 +1713,24 @@ export class ProductsService {
     if (
       dto.warrantyEnabled !== undefined ||
       dto.warrantyDuration !== undefined ||
-      dto.warrantyUnit !== undefined ||
-      dto.warrantyTerms !== undefined ||
-      dto.warrantyRequiresSerial !== undefined
+      dto.warrantyUnit !== undefined
     ) {
+      const nextProdDuration =
+        dto.warrantyDuration !== undefined
+          ? (updateData as any).warrantyDuration
+          : (product as any).warrantyDuration;
+      const nextProdUnit =
+        dto.warrantyUnit !== undefined
+          ? (updateData as any).warrantyUnit
+          : (product as any).warrantyUnit;
       const candidateResolved = resolveEffectiveWarranty(
         {
           warrantyEnabled:
             dto.warrantyEnabled !== undefined
               ? (updateData as any).warrantyEnabled
               : (product as any).warrantyEnabled,
-          warrantyDuration:
-            dto.warrantyDuration !== undefined
-              ? (updateData as any).warrantyDuration
-              : (product as any).warrantyDuration,
-          warrantyUnit:
-            dto.warrantyUnit !== undefined
-              ? (updateData as any).warrantyUnit
-              : (product as any).warrantyUnit,
+          warrantyDuration: nextProdDuration,
+          warrantyUnit: nextProdUnit,
           warrantyTerms:
             dto.warrantyTerms !== undefined
               ? (updateData as any).warrantyTerms
@@ -1751,8 +1753,12 @@ export class ProductsService {
       validateWarrantyConfig(
         {
           enabled: rawWarrantyEnabled,
-          duration: candidateResolved.duration,
-          unit: candidateResolved.unit,
+          duration: rawWarrantyEnabled
+            ? candidateResolved.duration
+            : (nextProdDuration ?? null),
+          unit: rawWarrantyEnabled
+            ? candidateResolved.unit
+            : (nextProdUnit ?? null),
         },
         'La garantía del producto',
       );

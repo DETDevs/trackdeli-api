@@ -4957,6 +4957,9 @@ export class SalesService {
       include: {
         items: true,
         cashier: { select: { name: true } },
+        warranties: {
+          orderBy: { number: 'asc' },
+        },
         business: {
           select: { name: true, posAddress: true, posPhone: true, posFooter: true, currency: true, taxRate: true },
         },
@@ -5003,6 +5006,17 @@ export class SalesService {
       deliveryDriverName: sale.deliveryDriverName || null,
       pedidosYaOrderNumber: sale.pedidosYaOrderNumber || null,
       pedidosYaPaymentMode: sale.pedidosYaPaymentMode || null,
+      warranties: Array.isArray((sale as any).warranties)
+        ? (sale as any).warranties.map((w: any) =>
+            formatWarrantySummary({
+              ...w,
+              sale: {
+                invoiceNumber: sale.invoiceNumber ?? null,
+                invoiceDate: sale.invoiceDate ?? null,
+              },
+            }),
+          )
+        : [],
     };
   }
 

@@ -1,6 +1,6 @@
 import { IsString, IsOptional, IsNumber, IsInt, Min, Max, IsBoolean, IsNotEmpty, IsIn, MaxLength, ValidateIf } from 'class-validator';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
-import { WARRANTY_UNITS } from '../../../../common/utils/warranty.util';
+import { WARRANTY_UNITS, WarrantyUnit } from '../../../../common/utils/warranty.util';
 
 export class UpdateProductDto {
   @IsOptional()
@@ -226,14 +226,13 @@ export class UpdateProductDto {
   @ValidateIf((_, v) => v !== null)
   @IsInt({ message: 'La duración de la garantía debe ser un número entero.' })
   @Min(1, { message: 'La duración de la garantía debe ser al menos 1.' })
-  @Max(3650, { message: 'La duración de la garantía no puede superar 3650.' })
   warrantyDuration?: number | null;
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null)
   @IsString()
-  @IsIn(WARRANTY_UNITS, { message: 'La unidad de garantía debe ser DAYS o MONTHS.' })
-  warrantyUnit?: 'DAYS' | 'MONTHS' | null;
+  @IsIn(WARRANTY_UNITS, { message: 'La unidad de garantía debe ser DAYS, MONTHS o YEARS.' })
+  warrantyUnit?: WarrantyUnit | null;
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null)
