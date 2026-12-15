@@ -27,6 +27,8 @@ export class SettingsService {
         distributorFeaturesEnabled: true,
         warrantiesEnabled: true,
         warrantyReplacementPolicy: true,
+        warrantyMaxReplacementsPerUnit: true,
+        warrantyLimitAction: true,
         deliveryChannelEnabled: true, pedidosYaChannelEnabled: true,
         deliveryDefaultFee: true, deliveryTaxable: true, deliveryRequireDriver: true,
         pedidosYaCommissionPct: true, pedidosYaTaxPct: true,
@@ -95,6 +97,10 @@ export class SettingsService {
       warrantiesEnabled: Boolean((business as any).warrantiesEnabled),
       warranty_replacement_policy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warranty_max_replacements_per_unit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
+      warrantyMaxReplacementsPerUnit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
+      warranty_limit_action: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+      warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       saleUnits,
       channels: {
         delivery: {
@@ -130,7 +136,7 @@ export class SettingsService {
     this.logger.log(`[updateSettings] businessId=${businessId}, role=${role}`);
 
     const businessFields: (keyof UpdatePosSettingsDto)[] = [
-      'taxRate', 'taxEnabled', 'taxIncluded', 'invoicePrefix', 'posAddress', 'posPhone', 'posFooter', 'posVertical', 'gridColumns', 'gridRows', 'warrantyReplacementPolicy'
+      'taxRate', 'taxEnabled', 'taxIncluded', 'invoicePrefix', 'posAddress', 'posPhone', 'posFooter', 'posVertical', 'gridColumns', 'gridRows', 'warrantyReplacementPolicy', 'warrantyMaxReplacementsPerUnit', 'warrantyLimitAction'
     ];
 
     const hasBusinessFields = businessFields.some(field => dto[field] !== undefined);

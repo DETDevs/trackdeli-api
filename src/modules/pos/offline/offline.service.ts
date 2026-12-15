@@ -1451,6 +1451,8 @@ export class OfflineService {
           distributorFeaturesEnabled: true,
           warrantiesEnabled: true,
           warrantyReplacementPolicy: true,
+          warrantyMaxReplacementsPerUnit: true,
+          warrantyLimitAction: true,
           organization: { select: { sharedCatalogEnabled: true } },
         },
       }),
@@ -1769,6 +1771,10 @@ export class OfflineService {
         warrantiesEnabled: Boolean((business as any)?.warrantiesEnabled),
         warranty_replacement_policy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
         warrantyReplacementPolicy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+        warranty_max_replacements_per_unit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
+        warrantyMaxReplacementsPerUnit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
+        warranty_limit_action: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+        warrantyLimitAction: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       };
     }
 
@@ -1800,6 +1806,10 @@ export class OfflineService {
       warrantiesEnabled: Boolean((business as any)?.warrantiesEnabled),
       warranty_replacement_policy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       warrantyReplacementPolicy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warranty_max_replacements_per_unit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
+      warrantyMaxReplacementsPerUnit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
+      warranty_limit_action: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+      warrantyLimitAction: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       categories,
       ...(hasCartera
         ? {

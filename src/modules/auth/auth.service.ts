@@ -391,6 +391,8 @@ export class AuthService {
         distributorFeaturesEnabled: Boolean((b as any).distributorFeaturesEnabled),
         warrantiesEnabled: Boolean((b as any).warrantiesEnabled),
         warrantyReplacementPolicy: (b as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+        warrantyMaxReplacementsPerUnit: (b as any).warrantyMaxReplacementsPerUnit ?? null,
+        warrantyLimitAction: (b as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
         activeProducts,
         cobrosEnabled,
         cobrosVertical,

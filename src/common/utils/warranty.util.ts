@@ -15,8 +15,18 @@ export const WARRANTY_DURATION_LIMITS: Record<
 
 const MANAGUA_UTC_OFFSET_MS = 6 * 60 * 60 * 1000; // America/Managua (UTC-6 fijo)
 
-export const WARRANTY_REPLACEMENT_POLICIES = ['CONTINUE_ORIGINAL', 'RESTART'] as const;
+export const WARRANTY_REPLACEMENT_POLICIES = [
+  'CONTINUE_ORIGINAL',
+  'RESTART',
+  'NONE',
+] as const;
 export type WarrantyReplacementPolicy = (typeof WARRANTY_REPLACEMENT_POLICIES)[number];
+
+export const WARRANTY_LIMIT_ACTIONS = ['BLOCK', 'REQUIRE_AUTHORIZATION'] as const;
+export type WarrantyLimitAction = (typeof WARRANTY_LIMIT_ACTIONS)[number];
+
+export const WARRANTY_MAX_REPLACEMENTS_MIN = 1;
+export const WARRANTY_MAX_REPLACEMENTS_MAX = 10;
 
 export const WARRANTY_STATUSES = ['ACTIVE', 'VOID', 'REPLACED'] as const;
 export type WarrantyStatus = (typeof WARRANTY_STATUSES)[number];
@@ -257,6 +267,63 @@ export function computeWarrantyEndsAt(
 
 export function formatWarrantyNumber(num: number): string {
   return `${WARRANTY_PREFIX}-${String(num).padStart(4, '0')}`;
+}
+
+export function formatDateDdMmYyyyManagua(dateInput: Date | string | null | undefined): string | null {
+  if (!dateInput) return null;
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return null;
+  const wall = new Date(d.getTime() - MANAGUA_UTC_OFFSET_MS);
+  const dd = String(wall.getUTCDate()).padStart(2, '0');
+  const mm = String(wall.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = wall.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+/**
+ * Construye el texto claro para certificados y actas de reemplazo según la política aplicada:
+ * - CONTINUE_ORIGINAL: "Reemplazo de GAR-0012. Garantía hasta 14/08/2027."
+ * - RESTART:           "Reemplazo de GAR-0012. Garantía completa de 2 años, hasta 14/12/2028."
+ * - NONE:              "Reemplazo de GAR-0012 sin garantía."
+ */
+export function formatReplacementSummaryText(params: {
+  originalWarrantyNumber?: string | null;
+  policy?: string | null;
+  endsAt?: Date | string | null;
+  duration?: number | null;
+  unit?: string | null;
+}): string | null {
+  const orig = (params.originalWarrantyNumber || '').trim();
+  if (!orig) return null;
+  const policy = (params.policy || 'CONTINUE_ORIGINAL').trim().toUpperCase();
+  if (policy === 'NONE') {
+    return `Reemplazo de ${orig} sin garantía.`;
+  }
+  const endStr = formatDateDdMmYyyyManagua(params.endsAt);
+  if (policy === 'RESTART') {
+    const durationLabel = formatWarrantyDurationLabel(params.duration, params.unit);
+    if (durationLabel && endStr) {
+      return `Reemplazo de ${orig}. Garantía completa de ${durationLabel}, hasta ${endStr}.`;
+    }
+    if (endStr) {
+      return `Reemplazo de ${orig}. Garantía completa hasta ${endStr}.`;
+    }
+  }
+  if (endStr) {
+    return `Reemplazo de ${orig}. Garantía hasta ${endStr}.`;
+  }
+  return `Reemplazo de ${orig}.`;
+}
+
+export function formatReplacementLimitMessage(
+  replacementsOnThisUnit: number,
+  maxReplacementsPerUnit: number,
+): string {
+  const doneText =
+    replacementsOnThisUnit === 1
+      ? '1 reemplazo'
+      : `${replacementsOnThisUnit} reemplazos`;
+  return `Esta unidad ya tuvo ${doneText}. La política del negocio permite ${maxReplacementsPerUnit}.`;
 }
 
 export const WARRANTY_CLAIM_PREFIX = 'REC';

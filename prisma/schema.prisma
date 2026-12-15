@@ -402,10 +402,12 @@ model Business {
   twoStepTicketTtlHours Int                     @default(4)
   // 357a - Interruptor "Funciones de distribuidor" (Hoja de ruta, pagaré y firmas de despacho)
   distributorFeaturesEnabled Boolean            @default(false)
-  // 358a - Módulo Garantías por negocio y política de reemplazo
-  warrantiesEnabled          Boolean            @default(false)
-  warrantyReplacementPolicy  String             @default("CONTINUE_ORIGINAL") @db.VarChar(30)
-  warrantyCounter            PosWarrantyCounter?
+  // 358a / 375a - Módulo Garantías por negocio, política de reemplazo y límite por unidad
+  warrantiesEnabled              Boolean            @default(false)
+  warrantyReplacementPolicy      String             @default("CONTINUE_ORIGINAL") @db.VarChar(30)
+  warrantyMaxReplacementsPerUnit Int?
+  warrantyLimitAction            String             @default("REQUIRE_AUTHORIZATION") @db.VarChar(30)
+  warrantyCounter                PosWarrantyCounter?
   warranties                 PosWarranty[]
   warrantyClaimCounter       PosWarrantyClaimCounter?
   warrantyClaims             PosWarrantyClaim[]
@@ -4020,8 +4022,12 @@ model PosWarrantyClaim {
   replacementProduct      Product?     @relation("WarrantyClaimReplacementProduct", fields: [replacementProductId], references: [id], onDelete: SetNull)
   replacementProductName  String?      @db.VarChar(200)
   replacementSerialNumber String?      @db.VarChar(100)
-  replacementWarrantyId   String?
-  replacementWarranty     PosWarranty? @relation("WarrantyClaimReplacementWarranty", fields: [replacementWarrantyId], references: [id], onDelete: SetNull)
+  replacementWarrantyId          String?
+  replacementWarranty            PosWarranty? @relation("WarrantyClaimReplacementWarranty", fields: [replacementWarrantyId], references: [id], onDelete: SetNull)
+  replacementPolicyApplied       String?      @db.VarChar(30)
+  limitOverrideAuthorizedById    String?
+  limitOverrideAuthorizedByName  String?      @db.VarChar(120)
+  limitOverrideReason            String?      @db.Text
 
   brandSnapshot           String?      @db.VarChar(120)
 

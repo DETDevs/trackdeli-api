@@ -53,6 +53,8 @@ export class BusinessResponseDto {
   distributorFeaturesEnabled?: boolean;
   warrantiesEnabled?: boolean;
   warrantyReplacementPolicy?: string;
+  warrantyMaxReplacementsPerUnit?: number | null;
+  warrantyLimitAction?: string;
   twoStepMinVersion?: string | null;
   taxEnabled?: boolean;
   taxIncluded?: boolean;

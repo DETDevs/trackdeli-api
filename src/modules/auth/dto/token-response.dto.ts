@@ -34,6 +34,8 @@ export class TokenResponseDto {
       distributorFeaturesEnabled?: boolean;
       warrantiesEnabled?: boolean;
       warrantyReplacementPolicy?: string;
+      warrantyMaxReplacementsPerUnit?: number | null;
+      warrantyLimitAction?: string;
       activeProducts?: BusinessProductType[];
       cobrosEnabled?: boolean;
       cobrosVertical?: string | null;
