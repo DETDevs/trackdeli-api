@@ -2391,6 +2391,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePharmacyItemTypeSchema();
       await this.ensureWarrantyReplacementPolicySchema();
       await this.ensureWarrantyReportsSchema();
+      await this.ensureServiceComboSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -9644,6 +9645,76 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 378a - Advertencia sincronizando esquema reportes de garantías: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 380a — Servicios y combos separados:
+   * Agrega serviceKind ('SERVICE' | 'COMBO'), componentsPricing ('INCLUDED' | 'CHARGED'),
+   * comboPricingMode ('FIXED' | 'SUM') y laborPrice DECIMAL(12,2) en pos_products.
+   * Migración conservadora (sin cambiar ningún price):
+   * - type = 'SERVICE' sin componentes → SERVICE / INCLUDED, laborPrice = price
+   * - type = 'SERVICE' con componentes → COMBO / FIXED, price intacto
+   * - type = 'PRODUCT' con isRecipe = true → no se tocan (serviceKind queda NULL)
+   * DDL aditivo e idempotente dentro de una transacción con advisory lock 340027.
+   */
+  private async ensureServiceComboSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340027);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_products"
+            ADD COLUMN IF NOT EXISTS "serviceKind" VARCHAR(20),
+            ADD COLUMN IF NOT EXISTS "componentsPricing" VARCHAR(20),
+            ADD COLUMN IF NOT EXISTS "comboPricingMode" VARCHAR(20),
+            ADD COLUMN IF NOT EXISTS "laborPrice" DECIMAL(12, 2);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            UPDATE "pos_products" p
+            SET
+              "serviceKind" = 'SERVICE',
+              "componentsPricing" = 'INCLUDED',
+              "comboPricingMode" = NULL,
+              "laborPrice" = ROUND(COALESCE(p.price, 0)::numeric, 2)
+            WHERE p."type" = 'SERVICE'
+              AND p."serviceKind" IS NULL
+              AND p."isRecipe" = false
+              AND NOT EXISTS (
+                SELECT 1 FROM "pos_product_components" c WHERE c."parentProductId" = p.id
+              );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            UPDATE "pos_products" p
+            SET
+              "serviceKind" = 'COMBO',
+              "componentsPricing" = NULL,
+              "comboPricingMode" = 'FIXED',
+              "laborPrice" = NULL
+            WHERE p."type" = 'SERVICE'
+              AND p."serviceKind" IS NULL
+              AND (
+                p."isRecipe" = true
+                OR EXISTS (
+                  SELECT 1 FROM "pos_product_components" c WHERE c."parentProductId" = p.id
+                )
+              );
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 380a - Columnas serviceKind/componentsPricing/comboPricingMode/laborPrice sincronizadas',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 380a - Advertencia sincronizando esquema servicios y combos: ${err?.message || err}`,
       );
       throw err;
     }

@@ -23,6 +23,11 @@ import {
   PharmacyItemType,
   resolvePharmacyItemTypeForCategory,
 } from './product-industry-rules.util';
+import {
+  fromCents,
+  recalculateDependentParentsForComponents,
+  toCents,
+} from '../../../common/utils/service-combo.util';
 
 export interface ImportTarget {
   id: string;
@@ -53,10 +58,10 @@ export interface ImportResult {
   totalRows: number;
 }
 
-const TYPE_OPTIONS = ['PRODUCTO', 'SERVICIO'];
+const TYPE_OPTIONS = ['Producto', 'Servicio', 'Combo'];
 
 const CORE_TARGETS: ImportTarget[] = [
-  { id: 'type', label: 'Tipo (PRODUCTO/SERVICIO)', kind: 'core', dataType: 'SELECT', options: TYPE_OPTIONS, required: false },
+  { id: 'type', label: 'Tipo (Producto/Servicio/Combo)', kind: 'core', dataType: 'SELECT', options: TYPE_OPTIONS, required: false },
   { id: 'sku', label: 'SKU', kind: 'core', dataType: 'TEXT', required: false },
   { id: 'barcode', label: 'Código de Barras', kind: 'core', dataType: 'TEXT', required: false },
   { id: 'name', label: 'Nombre del Producto', kind: 'core', dataType: 'TEXT', required: true },
@@ -230,6 +235,11 @@ export class ProductsImportService {
     // Normalize dates to YYYY-MM-DD
     if (typeof a === 'string' && /^\d{4}-\d{2}-\d{2}/.test(a)) a = a.substring(0, 10);
     if (typeof b === 'string' && /^\d{4}-\d{2}-\d{2}/.test(b)) b = b.substring(0, 10);
+
+    // Normalize Prisma.Decimal vs number/string
+    if (a instanceof Prisma.Decimal || b instanceof Prisma.Decimal) {
+      return Number(a) === Number(b);
+    }
 
     // Normalize number vs string
     if (typeof a === 'number' && typeof b === 'string') return a === Number(b);
@@ -656,10 +666,25 @@ export class ProductsImportService {
             parsedVal = Math.round(parsedVal * 1000) / 1000;
           } else if (tgt.id === 'type') {
             const low = this.normalizeStr(valStr);
-            if (['producto', 'product', 'prod'].includes(low)) parsedVal = 'PRODUCT';
-            else if (low.startsWith('servicio') || ['service', 'combo'].includes(low)) parsedVal = 'SERVICE';
-            else {
-              rowError = `Columna '${h}': usá PRODUCTO o SERVICIO.`;
+            if (['producto', 'product', 'prod'].includes(low)) {
+              parsedVal = 'PRODUCT';
+              payload.core._importTypeToken = 'PRODUCT';
+            } else if (['combo'].includes(low)) {
+              parsedVal = 'SERVICE';
+              payload.core._importTypeToken = 'COMBO';
+            } else if (
+              low === 'servicio / combo' ||
+              low === 'servicio/combo' ||
+              low === 'service / combo' ||
+              low === 'service/combo'
+            ) {
+              parsedVal = 'SERVICE';
+              payload.core._importTypeToken = 'LEGACY_SERVICE_COMBO';
+            } else if (['servicio', 'service'].includes(low) || low.startsWith('servicio')) {
+              parsedVal = 'SERVICE';
+              payload.core._importTypeToken = 'SERVICE';
+            } else {
+              rowError = `Columna '${h}': usá Producto, Servicio o Combo.`;
               break;
             }
           } else if (tgt.id === 'pharmacyItemType') {
@@ -835,13 +860,85 @@ export class ProductsImportService {
         payload.core.unit = unitDef.code;
       }
 
-      // Igual que el formulario: un SERVICIO no controla inventario.
-      if (payload.core.type === 'SERVICE') {
+      // 380a: Clasificación Producto / Servicio / Combo en importación Excel
+      const importTypeToken: string | undefined = payload.core._importTypeToken;
+      delete payload.core._importTypeToken;
+
+      if (!existing && importTypeToken === 'COMBO') {
+        result.errors.push({
+          row: rowNum,
+          column: 'type',
+          message: 'Los combos se arman desde el formulario porque necesitan sus productos.',
+        });
+        continue;
+      }
+
+      if (existing && importTypeToken === 'COMBO' && (existing as any).serviceKind !== 'COMBO') {
+        result.errors.push({
+          row: rowNum,
+          column: 'type',
+          message: 'Los combos se arman desde el formulario porque necesitan sus productos.',
+        });
+        continue;
+      }
+
+      const effectiveServiceOrCombo =
+        payload.core.type === 'SERVICE' ||
+        (!payload.core.type && existing?.type === 'SERVICE');
+
+      // Igual que el formulario: un Servicio o Combo no controla inventario ni usa costo/margen manual.
+      if (effectiveServiceOrCombo) {
         payload.core.trackStock = false;
         delete payload.core.stock;
         delete payload.core.minStock;
         delete payload.core.maxStock;
+        delete payload.core.cost;
+        delete payload.core.markupPct;
+
+        if (!existing) {
+          // Nueva fila "Servicio" o valor viejo "Servicio / Combo" -> SERVICE / INCLUDED
+          payload.core.type = 'SERVICE';
+          payload.core.serviceKind = 'SERVICE';
+          payload.core.componentsPricing = 'INCLUDED';
+          payload.core.comboPricingMode = null;
+          payload.core.laborPrice = new Prisma.Decimal(fromCents(toCents(payload.core.price ?? 0)));
+          payload.core.cost = 0;
+        } else {
+          const isExistingCombo =
+            (existing as any).serviceKind === 'COMBO' ||
+            (importTypeToken === 'LEGACY_SERVICE_COMBO' && Boolean(existing.isRecipe));
+
+          if (isExistingCombo) {
+            payload.core.type = 'SERVICE';
+            payload.core.serviceKind = 'COMBO';
+            payload.core.componentsPricing = null;
+            payload.core.comboPricingMode = (existing as any).comboPricingMode || 'FIXED';
+            payload.core.laborPrice = null;
+            // En combo SUM el precio se calcula por componentes: no sobrescribir desde Excel
+            if ((existing as any).comboPricingMode === 'SUM') {
+              delete payload.core.price;
+            }
+          } else {
+            payload.core.type = 'SERVICE';
+            payload.core.serviceKind = 'SERVICE';
+            const nextPricing = (existing as any).componentsPricing || 'INCLUDED';
+            payload.core.componentsPricing = nextPricing;
+            payload.core.comboPricingMode = null;
+            if (nextPricing === 'CHARGED') {
+              // En servicio CHARGED el precio incluye componentes: no pisar el precio calculado
+              delete payload.core.price;
+            } else if (payload.core.price !== undefined) {
+              payload.core.laborPrice = new Prisma.Decimal(fromCents(toCents(payload.core.price)));
+            }
+          }
+        }
       } else {
+        if (payload.core.type === 'PRODUCT') {
+          payload.core.serviceKind = null;
+          payload.core.componentsPricing = null;
+          payload.core.comboPricingMode = null;
+          payload.core.laborPrice = null;
+        }
         try {
           if (payload.core.stock !== undefined && payload.core.stock !== null) {
             payload.core.stock = validateProductQuantity(
@@ -1103,7 +1200,21 @@ export class ProductsImportService {
           if (isUnchanged) {
             result.unchanged++;
           } else {
-            toUpdate.push({ id: existing.id, rowNum, data: { ...coreUpdate, attributes: mergedAttrs }, stockDiff, oldStock: currentStockNum, lotNumber, expiryDate });
+            const priceOrCostChanged =
+              (coreUpdate.price !== undefined && toCents(coreUpdate.price) !== toCents(existing.price)) ||
+              (coreUpdate.cost !== undefined &&
+                (coreUpdate.cost == null ? null : toCents(coreUpdate.cost)) !==
+                  (existing.cost == null ? null : toCents(existing.cost)));
+            toUpdate.push({
+              id: existing.id,
+              rowNum,
+              data: { ...coreUpdate, attributes: mergedAttrs },
+              stockDiff,
+              oldStock: currentStockNum,
+              lotNumber,
+              expiryDate,
+              priceOrCostChanged,
+            });
           }
         } else {
           if (isPharmacyBiz) {
@@ -1334,6 +1445,14 @@ export class ProductsImportService {
             result.updated++;
             updatedProductIds.push(p.id);
           }
+
+          // 380a: Si la importación actualizó el precio o costo de algún componente, recalcular padres SERVICE/CHARGED y COMBO/SUM en la misma transacción
+          const priceOrCostUpdatedIds = toUpdate
+            .filter((it) => it.priceOrCostChanged)
+            .map((it) => it.id);
+          if (priceOrCostUpdatedIds.length > 0) {
+            await recalculateDependentParentsForComponents(tx, businessId, priceOrCostUpdatedIds);
+          }
         });
 
         // 342a: Replicar productos importados a las demás sucursales del grupo si el catálogo compartido está activo
@@ -1429,7 +1548,7 @@ export class ProductsImportService {
     const sampleRow: any = {};
     for (const t of targets) {
       if (t.id === 'name') sampleRow[t.id] = isPharmacyTemplate ? 'Amoxicilina 500 mg' : 'Producto de ejemplo';
-      else if (t.id === 'type') sampleRow[t.id] = 'PRODUCTO';
+      else if (t.id === 'type') sampleRow[t.id] = 'Producto';
       else if (t.id === 'pharmacyItemType') sampleRow[t.id] = 'Medicamento';
       else if (t.id === 'categoryId' && isPharmacyTemplate) sampleRow[t.id] = 'Antibióticos';
       else if (t.id === 'unit') sampleRow[t.id] = 'UND';
@@ -1463,7 +1582,7 @@ export class ProductsImportService {
       const supplyRow: any = {};
       for (const t of targets) {
         if (t.id === 'name') supplyRow[t.id] = 'Jeringa 5 ml';
-        else if (t.id === 'type') supplyRow[t.id] = 'PRODUCTO';
+        else if (t.id === 'type') supplyRow[t.id] = 'Producto';
         else if (t.id === 'pharmacyItemType') supplyRow[t.id] = 'Insumo';
         else if (t.id === 'categoryId') supplyRow[t.id] = 'Insumos médicos';
         else if (t.id === 'unit') supplyRow[t.id] = 'UND';
@@ -1503,7 +1622,7 @@ export class ProductsImportService {
       else if (t.id === 'listPrice') desc = 'Precio de etiqueta o referencia (opcional).';
       else if (t.id === 'markupPct') desc = 'Margen de ganancia sobre costo en % (opcional, ej. 25).';
       else if (t.id === 'taxable') desc = 'Aplica 15% de IVA sobre precio de venta (SI o NO, defecto NO).';
-      else if (t.id === 'type') desc = 'PRODUCTO (controla inventario) o SERVICIO (no controla inventario). Defecto PRODUCTO.';
+      else if (t.id === 'type') desc = 'Producto (controla inventario), Servicio (no controla inventario) o Combo (solo para editar combos existentes; los combos nuevos se arman en el formulario). Defecto Producto.';
       else if (t.id === 'pharmacyItemType') desc = 'Medicamento (laboratorio, principio activo y presentación obligatorios) o Insumo (opcionales, venta libre). Si queda vacía, se asigna según la categoría.';
       else if (t.id === 'sendToKitchen') desc = 'Si el producto se manda a cocina al pedirlo (SI o NO, defecto SI).';
       else if (t.id === 'lotNumber') desc = 'Número o código de lote (opcional). Si se omite y hay existencias, se asignará al lote INICIAL.';
@@ -1560,7 +1679,14 @@ export class ProductsImportService {
             const exp = (p as any).nextExpiryDate || (p as any).batches?.[0]?.expiryDate;
             row[t.id] = exp ? (exp instanceof Date ? exp.toISOString().split('T')[0] : String(exp).split('T')[0]) : '';
           }
-          else if (t.id === 'type') row[t.id] = (p as any).type === 'SERVICE' ? 'SERVICIO' : 'PRODUCTO';
+          else if (t.id === 'type') {
+            row[t.id] =
+              (p as any).serviceKind === 'COMBO'
+                ? 'Combo'
+                : (p as any).serviceKind === 'SERVICE' || (p as any).type === 'SERVICE'
+                  ? 'Servicio'
+                  : 'Producto';
+          }
           else if (t.id === 'pharmacyItemType') row[t.id] = (p as any).pharmacyItemType === 'SUPPLY' ? 'Insumo' : (p as any).pharmacyItemType === 'MEDICINE' ? 'Medicamento' : '';
           else if (t.id === 'trackStock' || t.id === 'taxIncluded' || t.id === 'isActive' || t.id === 'taxable' || t.id === 'sendToKitchen') {
             row[t.id] = (p as any)[t.id] ? 'SI' : 'NO';
