@@ -86,6 +86,28 @@ export class PrintAuditService {
           where: { id: documentId, businessId },
           select: { id: true },
         }));
+      case 'WARRANTY_CERTIFICATE':
+        return !!(await this.prisma.posWarranty.findFirst({
+          where: { id: documentId, businessId },
+          select: { id: true },
+        }));
+      case 'WARRANTY_CLAIM_ACT':
+        return !!(await this.prisma.posWarrantyClaim.findFirst({
+          where: { id: documentId, businessId },
+          select: { id: true },
+        }));
+      case 'WARRANTY_SHIPPING_LIST': {
+        const unit = await this.prisma.posWarrantyDamagedUnit.findFirst({
+          where: { id: documentId, businessId },
+          select: { id: true },
+        });
+        if (unit) return true;
+        const claim = await this.prisma.posWarrantyClaim.findFirst({
+          where: { id: documentId, businessId },
+          select: { id: true },
+        });
+        return !!claim;
+      }
       default:
         return false;
     }

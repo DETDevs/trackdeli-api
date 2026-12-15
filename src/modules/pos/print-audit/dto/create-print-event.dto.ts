@@ -19,6 +19,9 @@ export const VALID_DOCUMENT_TYPES = [
   'SUPPLIER_PAYMENT',
   'SALE_RETURN',
   'PRESALE_TICKET',
+  'WARRANTY_CERTIFICATE',
+  'WARRANTY_CLAIM_ACT',
+  'WARRANTY_SHIPPING_LIST',
 ] as const;
 
 export type PrintDocumentType = typeof VALID_DOCUMENT_TYPES[number];

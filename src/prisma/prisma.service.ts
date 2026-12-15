@@ -2390,6 +2390,7 @@ WHERE a."customerId" = c."id"
       await this.ensureBusinessesMigratedToIndustries();
       await this.ensurePharmacyItemTypeSchema();
       await this.ensureWarrantyReplacementPolicySchema();
+      await this.ensureWarrantyReportsSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -9593,6 +9594,56 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 375a - Advertencia sincronizando esquema política de reemplazos: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 378a — Garantías: trazabilidad de quién envió la unidad dañada al proveedor
+   * (sentById, sentByName) e índice por fecha de envío al proveedor.
+   * DDL aditivo e idempotente dentro de una transacción con advisory lock 340026.
+   */
+  private async ensureWarrantyReportsSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340026);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_warranty_damaged_units"
+            ADD COLUMN IF NOT EXISTS "sentById" TEXT,
+            ADD COLUMN IF NOT EXISTS "sentByName" VARCHAR(120);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            DO $$ BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM information_schema.table_constraints
+                WHERE constraint_name = 'pos_warranty_damaged_units_sentById_fkey'
+              ) THEN
+                ALTER TABLE "pos_warranty_damaged_units"
+                ADD CONSTRAINT "pos_warranty_damaged_units_sentById_fkey"
+                FOREIGN KEY ("sentById") REFERENCES "users"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE;
+              END IF;
+            END $$;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_warranty_damaged_units_businessId_sentToSupplierAt_idx"
+            ON "pos_warranty_damaged_units"("businessId", "sentToSupplierAt");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 378a - Columnas sentById/sentByName e índice de envío al proveedor sincronizados',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 378a - Advertencia sincronizando esquema reportes de garantías: ${err?.message || err}`,
       );
       throw err;
     }
