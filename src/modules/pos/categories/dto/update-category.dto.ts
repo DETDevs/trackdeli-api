@@ -10,7 +10,7 @@ import {
   MaxLength,
 } from 'class-validator';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
-import { WARRANTY_UNITS } from '../../../../common/utils/warranty.util';
+import { WARRANTY_UNITS, WarrantyUnit } from '../../../../common/utils/warranty.util';
 
 export class UpdateCategoryDto {
   @IsOptional()
@@ -51,8 +51,8 @@ export class UpdateCategoryDto {
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null && v !== undefined)
-  @IsIn(WARRANTY_UNITS, { message: 'La unidad de garantía debe ser DAYS o MONTHS.' })
-  warrantyUnit?: 'DAYS' | 'MONTHS' | null;
+  @IsIn(WARRANTY_UNITS, { message: 'La unidad de garantía debe ser DAYS, MONTHS o YEARS.' })
+  warrantyUnit?: WarrantyUnit | null;
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null && v !== undefined)

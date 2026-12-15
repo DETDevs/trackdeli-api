@@ -9,6 +9,7 @@ import { UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import {
+  formatWarrantyDurationLabel,
   normalizeWarrantyTerms,
   normalizeWarrantyUnit,
   validateWarrantyConfig,
@@ -103,6 +104,10 @@ export class CategoriesService {
         warrantyEnabled: Boolean((cat as any).warrantyEnabled),
         warrantyDuration: (cat as any).warrantyDuration ?? null,
         warrantyUnit: (cat as any).warrantyUnit ?? null,
+        warrantyDurationLabel: formatWarrantyDurationLabel(
+          (cat as any).warrantyDuration,
+          (cat as any).warrantyUnit,
+        ),
         warrantyTerms: (cat as any).warrantyTerms ?? null,
         warrantyRequiresSerial: Boolean((cat as any).warrantyRequiresSerial),
         isMedicineCategory: (cat as any).isMedicineCategory !== false,
@@ -126,6 +131,7 @@ export class CategoriesService {
       warrantyEnabled: false,
       warrantyDuration: null,
       warrantyUnit: null,
+      warrantyDurationLabel: null,
       warrantyTerms: null,
       warrantyRequiresSerial: false,
       isMedicineCategory: true,

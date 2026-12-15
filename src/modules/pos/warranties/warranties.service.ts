@@ -9,6 +9,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import {
   computeWarrantyEndsAt,
+  formatWarrantyDurationLabel,
   formatWarrantyNumber,
   normalizeSerialNumber,
   resolveEffectiveWarranty,
@@ -69,6 +70,7 @@ export function formatWarrantySummary(w: any) {
     unitPriceSnapshot: w.unitPriceSnapshot != null ? Number(w.unitPriceSnapshot) : 0,
     warrantyDuration: w.warrantyDuration,
     warrantyUnit: w.warrantyUnit,
+    warrantyDurationLabel: formatWarrantyDurationLabel(w.warrantyDuration, w.warrantyUnit),
     warrantyTermsSnapshot: w.warrantyTermsSnapshot ?? null,
     serialNumber: w.serialNumber ?? null,
     customerId: w.customerId ?? null,

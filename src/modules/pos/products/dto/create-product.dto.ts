@@ -1,7 +1,7 @@
 import { IsString, MinLength, IsOptional, IsNumber, Min, Max, IsBoolean, IsNotEmpty, IsIn, MaxLength, IsInt, ValidateIf } from 'class-validator';
 import { SanitizeText } from '../../../../common/decorators/sanitize-text.decorator';
 import { IsValidExpiryDate } from '../../../../common/utils/expiry-date.util';
-import { WARRANTY_UNITS } from '../../../../common/utils/warranty.util';
+import { WARRANTY_UNITS, WarrantyUnit } from '../../../../common/utils/warranty.util';
 
 export class CreateProductDto {
   @SanitizeText()
@@ -225,8 +225,8 @@ export class CreateProductDto {
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null && v !== undefined)
-  @IsIn(WARRANTY_UNITS, { message: 'La unidad de garantía debe ser DAYS o MONTHS.' })
-  warrantyUnit?: 'DAYS' | 'MONTHS' | null;
+  @IsIn(WARRANTY_UNITS, { message: 'La unidad de garantía debe ser DAYS, MONTHS o YEARS.' })
+  warrantyUnit?: WarrantyUnit | null;
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null && v !== undefined)

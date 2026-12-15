@@ -1,8 +1,19 @@
 import { BadRequestException } from '@nestjs/common';
 
 export const WARRANTY_PREFIX = 'GAR';
-export const WARRANTY_UNITS = ['DAYS', 'MONTHS'] as const;
+export const WARRANTY_UNITS = ['DAYS', 'MONTHS', 'YEARS'] as const;
 export type WarrantyUnit = (typeof WARRANTY_UNITS)[number];
+
+export const WARRANTY_DURATION_LIMITS: Record<
+  WarrantyUnit,
+  { min: number; max: number; maxFormatted: string; pluralLabel: string }
+> = {
+  DAYS: { min: 1, max: 3650, maxFormatted: '3,650', pluralLabel: 'días' },
+  MONTHS: { min: 1, max: 120, maxFormatted: '120', pluralLabel: 'meses' },
+  YEARS: { min: 1, max: 10, maxFormatted: '10', pluralLabel: 'años' },
+};
+
+const MANAGUA_UTC_OFFSET_MS = 6 * 60 * 60 * 1000; // America/Managua (UTC-6 fijo)
 
 export const WARRANTY_REPLACEMENT_POLICIES = ['CONTINUE_ORIGINAL', 'RESTART'] as const;
 export type WarrantyReplacementPolicy = (typeof WARRANTY_REPLACEMENT_POLICIES)[number];
@@ -22,6 +33,7 @@ export interface EffectiveWarranty {
   enabled: boolean;
   duration: number | null;
   unit: WarrantyUnit | null;
+  durationLabel: string | null;
   terms: string | null;
   requiresSerial: boolean;
   inherited: boolean;
@@ -30,8 +42,31 @@ export interface EffectiveWarranty {
 export function normalizeWarrantyUnit(raw: unknown): WarrantyUnit | null {
   if (raw === undefined || raw === null) return null;
   const s = String(raw).trim().toUpperCase();
-  if (s === 'DAYS' || s === 'MONTHS') return s;
+  if (s === 'DAYS' || s === 'MONTHS' || s === 'YEARS') return s;
   return null;
+}
+
+/**
+ * Formatea el plazo de garantía en español (singular y plural):
+ * "1 día" / "30 días", "1 mes" / "6 meses", "1 año" / "2 años".
+ */
+export function formatWarrantyDurationLabel(
+  duration: number | null | undefined,
+  unit: string | null | undefined,
+): string | null {
+  if (duration === undefined || duration === null) return null;
+  const n = Math.trunc(Number(duration));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const normUnit = normalizeWarrantyUnit(unit);
+  if (!normUnit) return null;
+
+  if (normUnit === 'DAYS') {
+    return n === 1 ? '1 día' : `${n} días`;
+  }
+  if (normUnit === 'MONTHS') {
+    return n === 1 ? '1 mes' : `${n} meses`;
+  }
+  return n === 1 ? '1 año' : `${n} años`;
 }
 
 export function normalizeWarrantyTerms(raw: unknown): string | null {
@@ -82,6 +117,7 @@ export function resolveEffectiveWarranty(
       enabled: false,
       duration: null,
       unit: null,
+      durationLabel: null,
       terms: null,
       requiresSerial: false,
       inherited,
@@ -111,10 +147,12 @@ export function resolveEffectiveWarranty(
     ? Boolean(product!.warrantyRequiresSerial)
     : Boolean(category?.warrantyRequiresSerial);
 
+  const isEffectivelyEnabled = Boolean(enabled && duration !== null && unit !== null);
   return {
-    enabled: Boolean(enabled && duration !== null && unit !== null),
+    enabled: isEffectivelyEnabled,
     duration,
     unit,
+    durationLabel: isEffectivelyEnabled ? formatWarrantyDurationLabel(duration, unit) : null,
     terms,
     requiresSerial,
     inherited,
@@ -123,6 +161,7 @@ export function resolveEffectiveWarranty(
 
 /**
  * Valida la consistencia de los campos de garantía al guardar una categoría o un producto.
+ * Límites por unidad: DAYS 1..3,650 · MONTHS 1..120 · YEARS 1..10.
  */
 export function validateWarrantyConfig(
   resolved: {
@@ -139,9 +178,10 @@ export function validateWarrantyConfig(
       );
     }
   }
-  if (resolved.unit !== null && !normalizeWarrantyUnit(resolved.unit)) {
+  const normUnit = resolved.unit !== null ? normalizeWarrantyUnit(resolved.unit) : null;
+  if (resolved.unit !== null && !normUnit) {
     throw new BadRequestException(
-      `${contextLabel} debe usar unidad DAYS (días) o MONTHS (meses).`,
+      `${contextLabel} debe usar unidad DAYS (días), MONTHS (meses) o YEARS (años).`,
     );
   }
   if (resolved.enabled) {
@@ -150,9 +190,23 @@ export function validateWarrantyConfig(
         `${contextLabel} está activa, así que debés indicar una duración mayor a 0.`,
       );
     }
-    if (!normalizeWarrantyUnit(resolved.unit)) {
+    if (!normUnit) {
       throw new BadRequestException(
-        `${contextLabel} está activa, así que debés indicar la unidad (DAYS o MONTHS).`,
+        `${contextLabel} está activa, así que debés indicar la unidad (DAYS, MONTHS o YEARS).`,
+      );
+    }
+  }
+  if (resolved.duration !== null) {
+    if (normUnit) {
+      const limit = WARRANTY_DURATION_LIMITS[normUnit];
+      if (resolved.duration < limit.min || resolved.duration > limit.max) {
+        throw new BadRequestException(
+          `${contextLabel} en ${limit.pluralLabel} debe estar entre ${limit.min} y ${limit.maxFormatted} ${limit.pluralLabel}.`,
+        );
+      }
+    } else if (resolved.duration > WARRANTY_DURATION_LIMITS.DAYS.max) {
+      throw new BadRequestException(
+        `${contextLabel} no puede superar ${WARRANTY_DURATION_LIMITS.DAYS.maxFormatted} días.`,
       );
     }
   }
@@ -160,7 +214,10 @@ export function validateWarrantyConfig(
 
 /**
  * Calcula la fecha de vencimiento de una garantía a partir de `startsAt` + duración/unidad.
- * Para meses conserva el día del calendario (ajustando fin de mes si el mes destino tiene menos días).
+ * - DAYS: suma exacta de `duration * 86_400_000` ms.
+ * - MONTHS / YEARS: suma `duration` (o `duration * 12`) meses sobre el calendario de America/Managua (UTC-6),
+ *   conservando la hora local y ajustando fin de mes con `Math.min(origDay, lastDayOfTargetMonth)`
+ *   (ej.: 29/02/2028 + 1 año → 28/02/2029).
  */
 export function computeWarrantyEndsAt(
   startsAt: Date,
@@ -171,18 +228,20 @@ export function computeWarrantyEndsAt(
   if (unit === 'DAYS') {
     return new Date(start.getTime() + duration * 86_400_000);
   }
-  const targetYear = start.getUTCFullYear();
-  const targetMonth = start.getUTCMonth() + duration;
-  const origDay = start.getUTCDate();
+  const monthsToAdd = unit === 'YEARS' ? duration * 12 : duration;
+  const managuaWall = new Date(start.getTime() - MANAGUA_UTC_OFFSET_MS);
+  const origYear = managuaWall.getUTCFullYear();
+  const origMonth = managuaWall.getUTCMonth();
+  const origDay = managuaWall.getUTCDate();
   const firstOfTargetMonth = new Date(
     Date.UTC(
-      targetYear,
-      targetMonth,
+      origYear,
+      origMonth + monthsToAdd,
       1,
-      start.getUTCHours(),
-      start.getUTCMinutes(),
-      start.getUTCSeconds(),
-      start.getUTCMilliseconds(),
+      managuaWall.getUTCHours(),
+      managuaWall.getUTCMinutes(),
+      managuaWall.getUTCSeconds(),
+      managuaWall.getUTCMilliseconds(),
     ),
   );
   const lastDayOfTargetMonth = new Date(
@@ -193,7 +252,7 @@ export function computeWarrantyEndsAt(
     ),
   ).getUTCDate();
   firstOfTargetMonth.setUTCDate(Math.min(origDay, lastDayOfTargetMonth));
-  return firstOfTargetMonth;
+  return new Date(firstOfTargetMonth.getTime() + MANAGUA_UTC_OFFSET_MS);
 }
 
 export function formatWarrantyNumber(num: number): string {

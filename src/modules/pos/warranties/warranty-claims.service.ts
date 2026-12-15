@@ -14,6 +14,7 @@ import {
   formatClaimNumber,
   formatWarrantyNumber,
   normalizeSerialNumber,
+  normalizeWarrantyUnit,
   resolveEffectiveWarranty,
 } from '../../../common/utils/warranty.util';
 import { parseLocalDateToUtc } from '../../../common/utils/date.util';
@@ -818,7 +819,7 @@ export class WarrantyClaimsService {
         newEndsAt = computeWarrantyEndsAt(
           now,
           newDuration,
-          (newUnit === 'DAYS' ? 'DAYS' : 'MONTHS'),
+          normalizeWarrantyUnit(newUnit) ?? 'MONTHS',
         );
       }
 
