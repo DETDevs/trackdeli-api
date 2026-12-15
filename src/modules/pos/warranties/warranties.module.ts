@@ -6,11 +6,12 @@ import { AuditModule } from '../audit/audit.module';
 import { WarrantiesController } from './warranties.controller';
 import { WarrantiesService } from './warranties.service';
 import { WarrantyClaimsService } from './warranty-claims.service';
+import { WarrantyReportsService } from './warranty-reports.service';
 
 @Module({
   imports: [PrismaModule, BatchesModule, PoliciesModule, AuditModule],
   controllers: [WarrantiesController],
-  providers: [WarrantiesService, WarrantyClaimsService],
-  exports: [WarrantiesService, WarrantyClaimsService],
+  providers: [WarrantiesService, WarrantyClaimsService, WarrantyReportsService],
+  exports: [WarrantiesService, WarrantyClaimsService, WarrantyReportsService],
 })
 export class WarrantiesModule {}

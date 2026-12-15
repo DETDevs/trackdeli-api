@@ -31,6 +31,7 @@ import { BatchesService } from '../batches/batches.service';
 import { PoliciesService } from '../policies/policies.service';
 import { AuditService } from '../audit/audit.service';
 import { formatWarrantySummary, WarrantiesService } from './warranties.service';
+import { WarrantyReportsService } from './warranty-reports.service';
 import {
   ApproveWarrantyClaimDto,
   CreateWarrantyClaimDto,
@@ -67,6 +68,8 @@ export function formatDamagedUnit(u: any) {
     supplierNameSnapshot: u.supplierNameSnapshot ?? u.supplier?.name ?? null,
     status: u.status,
     sentToSupplierAt: u.sentToSupplierAt ?? null,
+    sentById: u.sentById ?? null,
+    sentByName: u.sentByName ?? null,
     sentReference: u.sentReference ?? null,
     sentNotes: u.sentNotes ?? null,
     resolvedAt: u.resolvedAt ?? null,
@@ -160,6 +163,7 @@ export class WarrantyClaimsService {
     private readonly batchesService: BatchesService,
     private readonly policiesService: PoliciesService,
     private readonly auditService: AuditService,
+    private readonly warrantyReportsService: WarrantyReportsService,
   ) {}
 
   private async allocateClaimNumber(
@@ -1518,6 +1522,7 @@ export class WarrantyClaimsService {
       }
 
       const now = new Date();
+      const actorName = await this.resolveActorName(tx, actor);
       const sentReference = dto.sentReference?.trim() || null;
       const sentNotes = dto.sentNotes?.trim() || null;
 
@@ -1526,6 +1531,8 @@ export class WarrantyClaimsService {
         data: {
           status: 'SENT_TO_SUPPLIER',
           sentToSupplierAt: now,
+          sentById: actor?.sub || null,
+          sentByName: actorName,
           sentReference,
           sentNotes,
           ...(overrideSupplier
@@ -2123,6 +2130,16 @@ export class WarrantyClaimsService {
       totalPendingCost = round2(totalPendingCost + Number(p.unitCost || 0));
     }
 
+    const additionalViews = await this.warrantyReportsService.buildAdditionalReportViews(
+      businessId,
+      {
+        fromDate,
+        toDate,
+        dateFilter,
+        topCustomersLimit: 50,
+      },
+    );
+
     return {
       period: {
         from: query.from?.trim() || null,
@@ -2157,6 +2174,7 @@ export class WarrantyClaimsService {
         realLossAmount,
         resolvedRejectedCount,
       },
+      ...additionalViews,
     };
   }
 }

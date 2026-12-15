@@ -662,6 +662,7 @@ model User {
   // 358b - Reclamos y unidades dañadas de garantías
   registeredWarrantyClaims     PosWarrantyClaim[]       @relation("WarrantyClaimRegisteredBy")
   decidedWarrantyClaims        PosWarrantyClaim[]       @relation("WarrantyClaimDecidedBy")
+  sentWarrantyDamagedUnits     PosWarrantyDamagedUnit[] @relation("WarrantyDamagedSentBy")
   resolvedWarrantyDamagedUnits PosWarrantyDamagedUnit[] @relation("WarrantyDamagedResolvedBy")
   receivedTransfers            StockTransfer[]     @relation("TransferReceivedBy")
   cancelledTransfers           StockTransfer[]     @relation("TransferCancelledBy")
@@ -4066,6 +4067,9 @@ model PosWarrantyDamagedUnit {
 
   status               String           @default("PENDING_SUPPLIER") @db.VarChar(30)
   sentToSupplierAt     DateTime?
+  sentById             String?
+  sentBy               User?            @relation("WarrantyDamagedSentBy", fields: [sentById], references: [id], onDelete: SetNull)
+  sentByName           String?          @db.VarChar(120)
   sentReference        String?          @db.VarChar(120)
   sentNotes            String?          @db.Text
 
@@ -4085,6 +4089,7 @@ model PosWarrantyDamagedUnit {
   @@index([businessId, status])
   @@index([businessId, supplierId])
   @@index([businessId, createdAt])
+  @@index([businessId, sentToSupplierAt])
   @@index([businessId, resolvedAt])
   @@map("pos_warranty_damaged_units")
 }

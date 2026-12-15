@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { Response } from 'express';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
@@ -11,6 +12,7 @@ import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { resolveBusinessId } from '../pos.utils';
 import { WarrantiesService } from './warranties.service';
 import { WarrantyClaimsService } from './warranty-claims.service';
+import { WarrantyReportsService } from './warranty-reports.service';
 import { ListWarrantiesQueryDto } from './dto/list-warranties-query.dto';
 import {
   ApproveWarrantyClaimDto,
@@ -24,6 +26,19 @@ import {
   SendDamagedUnitsDto,
   WarrantyReportsQueryDto,
 } from './dto/warranty-damaged-units.dto';
+import {
+  WarrantyCasesReportQueryDto,
+  WarrantyReportViewExportQueryDto,
+} from './dto/warranty-reports.dto';
+
+function buildContentDisposition(filename: string): string {
+  const ascii = filename
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7E]/g, '')
+    .replace(/["\\]/g, '_');
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+}
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, RolesGuard)
@@ -33,7 +48,67 @@ export class WarrantiesController {
   constructor(
     private readonly service: WarrantiesService,
     private readonly claimsService: WarrantyClaimsService,
+    private readonly reportsService: WarrantyReportsService,
   ) {}
+
+  // ── 378a: Reportes detallados y exportación de garantías (solo ENCARGADO / dueño / SUPERADMIN) ──
+  @Get('reports/cases')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async getCasesReport(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: WarrantyCasesReportQueryDto,
+    @Res() res: Response,
+  ) {
+    const businessId = resolveBusinessId(user, query.businessId);
+    const fmt = (query.format || 'json').trim().toLowerCase();
+
+    if (fmt === 'csv') {
+      const { filename, csvData } = await this.reportsService.exportCasesCsv(businessId, query);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', buildContentDisposition(filename));
+      res.send(csvData);
+      return;
+    }
+
+    if (fmt === 'xlsx') {
+      const { filename, buffer } = await this.reportsService.exportCasesXlsx(businessId, query);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader('Content-Disposition', buildContentDisposition(filename));
+      res.send(buffer);
+      return;
+    }
+
+    const report = await this.reportsService.getCasesReport(businessId, query);
+    res.json(report);
+  }
+
+  @Get('reports/export')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  async exportReportView(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: WarrantyReportViewExportQueryDto,
+    @Res() res: Response,
+  ) {
+    const businessId = resolveBusinessId(user, query.businessId);
+    const out = await this.reportsService.exportReportView(businessId, query);
+
+    if (out.format === 'xlsx') {
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader('Content-Disposition', buildContentDisposition(out.filename));
+      res.send(out.buffer);
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', buildContentDisposition(out.filename));
+    res.send(out.csvData);
+  }
 
   // ── 358b: Reportes de garantías (solo ENCARGADO / dueño / SUPERADMIN) ──
   @Get('reports')
@@ -108,6 +183,20 @@ export class WarrantiesController {
     @Query('businessId') qBid?: string,
   ) {
     return this.claimsService.findOneClaim(
+      resolveBusinessId(user, qBid),
+      id,
+      isCostHiddenRole(user.role),
+    );
+  }
+
+  @Get('claims/:id/timeline')
+  @Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  getClaimTimeline(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.reportsService.getClaimTimeline(
       resolveBusinessId(user, qBid),
       id,
       isCostHiddenRole(user.role),
