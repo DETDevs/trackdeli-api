@@ -181,6 +181,7 @@ enum StockMovementType {
   REGULARIZACION
   GARANTIA
   REPOSICION_GARANTIA
+  CORRECCION_COMPRA
 }
 
 enum PurchaseStatus {
@@ -613,6 +614,8 @@ model User {
 
   purchases             Purchase[]          @relation("UserPurchases")
   voidedPurchases       Purchase[]          @relation("UserVoidedPurchases")
+  correctedPurchases    Purchase[]          @relation("UserCorrectedPurchases")
+  purchaseRevisions     PurchaseRevision[]  @relation("UserPurchaseRevisions")
   inventoryAdjustments  InventoryAdjustment[] @relation("UserAdjustments")
   approvedInventoryAdjustments InventoryAdjustment[] @relation("UserApprovedAdjustments")
 
@@ -2022,7 +2025,14 @@ model Purchase {
   voidedById    String?
   voidedBy      User?          @relation("UserVoidedPurchases", fields: [voidedById], references: [id])
   voidReason    String?        @db.VarChar(500)
+  // 381a - Corrección de compras
+  revision             Int       @default(0)
+  correctedAt          DateTime?
+  correctedById        String?
+  correctedBy          User?     @relation("UserCorrectedPurchases", fields: [correctedById], references: [id], onDelete: SetNull)
+  lastCorrectionReason String?   @db.VarChar(300)
   items         PurchaseItem[]
+  revisions     PurchaseRevision[]
   costHistories ProductCostHistory[]
   payableAccount PayableAccount?
   createdAt     DateTime       @default(now())
@@ -2031,6 +2041,25 @@ model Purchase {
   @@index([businessId, purchaseDate])
   @@index([businessId, supplierId])
   @@map("pos_purchases")
+}
+
+model PurchaseRevision {
+  id               String   @id @default(uuid())
+  businessId       String
+  purchaseId       String
+  purchase         Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  revisionNumber   Int
+  reason           String   @db.VarChar(300)
+  correctedById    String?
+  correctedBy      User?    @relation("UserPurchaseRevisions", fields: [correctedById], references: [id], onDelete: SetNull)
+  correctedByName  String   @db.VarChar(120)
+  previousSnapshot Json
+  changesSummary   Json
+  createdAt        DateTime @default(now())
+
+  @@unique([purchaseId, revisionNumber])
+  @@index([businessId, purchaseId])
+  @@map("pos_purchase_revisions")
 }
 
 model PurchaseItem {

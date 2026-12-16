@@ -2392,6 +2392,7 @@ WHERE a."customerId" = c."id"
       await this.ensureWarrantyReplacementPolicySchema();
       await this.ensureWarrantyReportsSchema();
       await this.ensureServiceComboSchema();
+      await this.ensurePurchaseCorrectionSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -9715,6 +9716,95 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 380a - Advertencia sincronizando esquema servicios y combos: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 381a — Corrección de compras:
+   * Paso 1 (fuera de transacción que use el valor): agrega CORRECCION_COMPRA al enum StockMovementType.
+   * Paso 2 (transacción con advisory lock 340028): agrega columnas revision/correctedAt/correctedById/
+   * lastCorrectionReason en pos_purchases y crea tabla pos_purchase_revisions.
+   */
+  private async ensurePurchaseCorrectionSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340028);`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'CORRECCION_COMPRA';
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340028);`);
+      }
+
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340028);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_purchases"
+            ADD COLUMN IF NOT EXISTS "revision" INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS "correctedAt" TIMESTAMP(3),
+            ADD COLUMN IF NOT EXISTS "correctedById" TEXT,
+            ADD COLUMN IF NOT EXISTS "lastCorrectionReason" VARCHAR(300);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            DO $$ BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM information_schema.table_constraints
+                WHERE constraint_name = 'pos_purchases_correctedById_fkey'
+              ) THEN
+                ALTER TABLE "pos_purchases"
+                ADD CONSTRAINT "pos_purchases_correctedById_fkey"
+                FOREIGN KEY ("correctedById") REFERENCES "users"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE;
+              END IF;
+            END $$;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_purchase_revisions" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "purchaseId" TEXT NOT NULL,
+              "revisionNumber" INTEGER NOT NULL,
+              "reason" VARCHAR(300) NOT NULL,
+              "correctedById" TEXT,
+              "correctedByName" VARCHAR(120) NOT NULL,
+              "previousSnapshot" JSONB NOT NULL,
+              "changesSummary" JSONB NOT NULL,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_purchase_revisions_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_purchase_revisions_purchaseId_fkey"
+                FOREIGN KEY ("purchaseId") REFERENCES "pos_purchases"("id")
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_purchase_revisions_correctedById_fkey"
+                FOREIGN KEY ("correctedById") REFERENCES "users"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "pos_purchase_revisions_purchaseId_revisionNumber_key"
+            ON "pos_purchase_revisions"("purchaseId", "revisionNumber");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_purchase_revisions_businessId_purchaseId_idx"
+            ON "pos_purchase_revisions"("businessId", "purchaseId");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 381a - Enum CORRECCION_COMPRA, columnas de revisión en pos_purchases y tabla pos_purchase_revisions sincronizados',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 381a - Advertencia sincronizando esquema corrección de compras: ${err?.message || err}`,
       );
       throw err;
     }

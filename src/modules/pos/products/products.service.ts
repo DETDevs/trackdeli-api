@@ -31,6 +31,7 @@ import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
 import { computeMaxMakeable } from '../../../common/utils/recipe.util';
+import { getStockMovementTypeLabel } from '../../../common/utils/stock-movement.util';
 import {
   buildServiceComboResponseFields,
   ComboPricingMode,
@@ -2896,7 +2897,10 @@ export class ProductsService {
         unit: product.unit || 'UND',
         trackStock: product.trackStock,
       },
-      data,
+      data: data.map((m) => ({
+        ...m,
+        typeLabel: getStockMovementTypeLabel(m.type),
+      })),
       pagination: {
         page,
         limit,

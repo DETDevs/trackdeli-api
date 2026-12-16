@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   Post,
+  Put,
   Query,
   UseGuards,
   UseInterceptors,
@@ -21,6 +22,7 @@ import { PurchasesService } from './purchases.service';
 import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
+import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
@@ -50,6 +52,21 @@ export class PurchasesController {
     });
   }
 
+  @Get('check-invoice')
+  checkInvoice(
+    @CurrentUser() user: JwtPayload,
+    @Query('supplierId') supplierId?: string,
+    @Query('invoiceNumber') invoiceNumber?: string,
+    @Query('excludeId') excludeId?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.checkDuplicateInvoice(resolveBusinessId(user, qBid), {
+      supplierId,
+      invoiceNumber,
+      excludeId,
+    });
+  }
+
   @Post()
   @UseInterceptors(IdempotencyInterceptor)
   create(
@@ -58,6 +75,32 @@ export class PurchasesController {
     @Query('businessId') qBid?: string,
   ) {
     return this.service.create(dto, resolveBusinessId(user, qBid), user.sub);
+  }
+
+  @Get(':id/revisions')
+  getRevisions(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.getRevisions(id, resolveBusinessId(user, qBid));
+  }
+
+  @Put(':id')
+  @UseInterceptors(IdempotencyInterceptor)
+  correct(
+    @Param('id') id: string,
+    @Body() dto: CorrectPurchaseDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.correctPurchase(
+      id,
+      dto,
+      resolveBusinessId(user, qBid),
+      user.sub,
+      user.role,
+    );
   }
 
   @Get(':id')

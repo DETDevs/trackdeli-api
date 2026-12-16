@@ -24,6 +24,8 @@ import { BusinessProductsService } from '../../business-products/business-produc
 import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
+import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
+import { normalizePurchaseInvoiceNumber } from './purchase-invoice.util';
 import { buildBusinessDateRange } from '../../../common/utils/date.util';
 import {
   parseAndValidateDateInRange,
@@ -123,27 +125,25 @@ export class PurchasesService {
     }
 
     const trimmedInvoice = dto.invoiceNumber ? dto.invoiceNumber.trim() : null;
-    if (trimmedInvoice && dto.supplierId && !dto.force) {
-      const existing = await this.prisma.purchase.findFirst({
-        where: {
-          businessId,
-          supplierId: dto.supplierId,
-          invoiceNumber: trimmedInvoice,
-          status: PurchaseStatus.RECEIVED,
-        },
-      });
-      if (existing) {
-        throw new ConflictException({
-          statusCode: 409,
-          error: 'Conflict',
+    const duplicateInvoiceWarning = await this.findDuplicateInvoice(
+      this.prisma,
+      businessId,
+      dto.supplierId || null,
+      trimmedInvoice,
+    );
+    if (duplicateInvoiceWarning && !dto.force) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'DUPLICATE_PURCHASE_INVOICE',
+        message: {
           code: 'DUPLICATE_PURCHASE_INVOICE',
-          message: {
-            code: 'DUPLICATE_PURCHASE_INVOICE',
-            message: `Ya existe una compra registrada con la factura "${trimmedInvoice}" para este proveedor. Envíe "force: true" para registrarla de todos modos.`,
-            existingPurchaseId: existing.id,
-          },
-        });
-      }
+          message: `Ya existe una compra registrada con la factura "${duplicateInvoiceWarning.invoiceNumber}" para este proveedor. Envíe "force: true" para registrarla de todos modos.`,
+          existingPurchaseId: duplicateInvoiceWarning.purchaseId,
+          duplicateInvoiceWarning,
+        },
+        duplicateInvoiceWarning,
+      });
     }
 
     let calculatedTotalDec = new Prisma.Decimal(0);
@@ -626,6 +626,7 @@ export class PurchasesService {
         include: {
           supplier: true,
           createdBy: { select: { id: true, name: true, email: true } },
+          correctedBy: { select: { id: true, name: true, email: true } },
           items: { include: { product: true } },
           payableAccount: {
             include: {
@@ -641,7 +642,1360 @@ export class PurchasesService {
     });
 
     this.logger.log(`[create] Compra registrada: id=${result.id} factura=${trimmedInvoice} total=${calculatedTotalDec.toFixed(2)}`);
-    return this.formatPurchase(result);
+    const formatted = this.formatPurchase(result);
+    return duplicateInvoiceWarning
+      ? { ...formatted, duplicateInvoiceWarning }
+      : formatted;
+  }
+
+  /**
+   * 381a: Busca otra compra RECEIVED del mismo proveedor cuyo número de factura normalizado
+   * (trim, mayúsculas, sin espacios ni ceros a la izquierda) coincida.
+   * Vacío, "S/N", "SN" y "S-N" nunca se consideran duplicados.
+   */
+  private async findDuplicateInvoice(
+    db: PrismaService | Prisma.TransactionClient,
+    businessId: string,
+    supplierId: string | null | undefined,
+    invoiceNumber: string | null | undefined,
+    excludeId?: string,
+  ): Promise<{ purchaseId: string; invoiceNumber: string; date: Date; total: number } | null> {
+    if (!supplierId) return null;
+    const normalizedTarget = normalizePurchaseInvoiceNumber(invoiceNumber);
+    if (!normalizedTarget) return null;
+
+    const candidates = await db.purchase.findMany({
+      where: {
+        businessId,
+        supplierId,
+        status: PurchaseStatus.RECEIVED,
+        invoiceNumber: { not: null },
+        ...(excludeId ? { id: { not: excludeId } } : {}),
+      },
+      select: {
+        id: true,
+        invoiceNumber: true,
+        purchaseDate: true,
+        total: true,
+      },
+      orderBy: { purchaseDate: 'desc' },
+    });
+
+    for (const c of candidates) {
+      if (normalizePurchaseInvoiceNumber(c.invoiceNumber) === normalizedTarget) {
+        return {
+          purchaseId: c.id,
+          invoiceNumber: c.invoiceNumber || '',
+          date: c.purchaseDate,
+          total: Number(new Prisma.Decimal(c.total.toString()).toDecimalPlaces(2)),
+        };
+      }
+    }
+
+    return null;
+  }
+
+  async checkDuplicateInvoice(
+    businessId: string,
+    query: { supplierId?: string; invoiceNumber?: string; excludeId?: string },
+  ) {
+    const duplicate = await this.findDuplicateInvoice(
+      this.prisma,
+      businessId,
+      query.supplierId?.trim() || null,
+      query.invoiceNumber,
+      query.excludeId?.trim() || undefined,
+    );
+    return {
+      isDuplicate: Boolean(duplicate),
+      duplicate,
+    };
+  }
+
+  async getRevisions(purchaseId: string, businessId: string) {
+    const purchase = await this.prisma.purchase.findFirst({
+      where: { id: purchaseId, businessId },
+      select: { id: true, revision: true, invoiceNumber: true },
+    });
+    if (!purchase) {
+      throw new NotFoundException({
+        statusCode: 404,
+        error: 'Not Found',
+        code: 'PURCHASE_NOT_FOUND',
+        message: 'Compra no encontrada.',
+      });
+    }
+
+    const revisions = await this.prisma.purchaseRevision.findMany({
+      where: { purchaseId, businessId },
+      orderBy: { revisionNumber: 'asc' },
+    });
+
+    return {
+      purchaseId: purchase.id,
+      invoiceNumber: purchase.invoiceNumber,
+      currentRevision: purchase.revision,
+      revisions,
+    };
+  }
+
+  /**
+   * 381a: Corregir una compra en estado RECEIVED dentro de una sola transacción.
+   * Ajusta stock por diferencia (delta) por producto y lote, recalcula último costo preservando
+   * el costo original previo a la compra para futuras anulaciones, ajusta cuenta por pagar en crédito
+   * sin tocar pagos/caja/cierres, guarda historial en pos_purchase_revisions y audita PURCHASE_CORRECTED.
+   */
+  async correctPurchase(
+    id: string,
+    dto: CorrectPurchaseDto,
+    businessId: string,
+    userId: string,
+    userRole: string = UserRole.ENCARGADO,
+  ) {
+    const reason = (dto.reason || '').trim();
+    if (reason.length < 5 || reason.length > 300) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'CORRECTION_REASON_REQUIRED',
+        message: 'El motivo de la corrección es obligatorio y debe tener entre 5 y 300 caracteres.',
+      });
+    }
+
+    if (!dto.items || dto.items.length === 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'PURCHASE_ITEMS_REQUIRED',
+        message: 'La compra debe contener al menos un ítem.',
+      });
+    }
+
+    const parsedPurchaseDate = parseAndValidateDateInRange(dto.purchaseDate, {
+      fieldLabel: 'La fecha de compra',
+      preserveTime: true,
+      code: 'INVALID_PURCHASE_DATE',
+    });
+
+    const parsedDueDate = parseAndValidateDateInRange(dto.dueDate, {
+      fieldLabel: 'La fecha de vencimiento',
+      preserveTime: true,
+      code: 'INVALID_DUE_DATE',
+    });
+
+    const policies = await this.policiesService.get(businessId);
+
+    const { updatedPurchase, duplicateInvoiceWarning } = await this.prisma.$transaction(
+      async (tx) => {
+        // 1. Bloquear fila de la compra
+        await tx.$queryRaw`SELECT id FROM pos_purchases WHERE id = ${id} FOR UPDATE`;
+        const purchase = await tx.purchase.findFirst({
+          where: { id, businessId },
+          include: {
+            supplier: true,
+            createdBy: { select: { id: true, name: true, email: true } },
+            correctedBy: { select: { id: true, name: true, email: true } },
+            items: {
+              include: {
+                product: true,
+                presentation: true,
+                batches: {
+                  include: {
+                    _count: { select: { saleAllocations: true } },
+                  },
+                },
+              },
+              orderBy: { createdAt: 'asc' },
+            },
+            payableAccount: {
+              include: {
+                payments: {
+                  where: { isVoided: false },
+                },
+              },
+            },
+          },
+        });
+
+        if (!purchase) {
+          throw new NotFoundException({
+            statusCode: 404,
+            error: 'Not Found',
+            code: 'PURCHASE_NOT_FOUND',
+            message: 'Compra no encontrada.',
+          });
+        }
+
+        if (purchase.status !== PurchaseStatus.RECEIVED) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'PURCHASE_NOT_EDITABLE',
+            message:
+              'Solo se pueden corregir compras en estado Recibida. Una compra anulada no se puede corregir.',
+          });
+        }
+
+        // 2. Validar que condición de pago y anticipo no cambien
+        const isCredit = Boolean(purchase.payableAccount);
+        const currentCondition = isCredit ? 'CREDITO' : 'CONTADO';
+        if (dto.paymentCondition && dto.paymentCondition !== currentCondition) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'PURCHASE_CORRECTION_PAYMENT_CONDITION',
+            message:
+              'La forma de pago no se puede cambiar al corregir. Si se registró mal, anulá la compra y registrala de nuevo.',
+          });
+        }
+        if (dto.downPayment !== undefined && dto.downPayment !== null) {
+          const origDownPaymentObj = purchase.payableAccount?.payments.find(
+            (p) => p.notes === 'Anticipo compra',
+          );
+          const origDownPayment = origDownPaymentObj ? Number(origDownPaymentObj.amount) : 0;
+          if (Math.abs(Number(dto.downPayment) - origDownPayment) > 0.005) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'PURCHASE_CORRECTION_PAYMENT_CONDITION',
+              message:
+                'La forma de pago no se puede cambiar al corregir. Si se registró mal, anulá la compra y registrala de nuevo.',
+            });
+          }
+        }
+
+        // 3. Validar cabecera (proveedor, factura duplicada)
+        const nextSupplierId =
+          dto.supplierId !== undefined ? dto.supplierId?.trim() || null : purchase.supplierId;
+        if (isCredit && !nextSupplierId) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'SUPPLIER_REQUIRED_FOR_CREDIT',
+            message: 'Debés especificar un proveedor para una compra a crédito.',
+          });
+        }
+        let nextSupplierName: string | null = purchase.supplier?.name || null;
+        if (nextSupplierId) {
+          const sup = await tx.supplier.findFirst({
+            where: { id: nextSupplierId, businessId },
+            select: { id: true, name: true },
+          });
+          if (!sup) {
+            throw new NotFoundException({
+              statusCode: 404,
+              error: 'Not Found',
+              code: 'SUPPLIER_NOT_FOUND',
+              message: 'Proveedor no encontrado en este negocio.',
+            });
+          }
+          nextSupplierName = sup.name;
+        } else {
+          nextSupplierName = null;
+        }
+
+        const nextInvoiceNumber =
+          dto.invoiceNumber !== undefined
+            ? dto.invoiceNumber?.trim() || null
+            : purchase.invoiceNumber;
+        const nextPurchaseDate = parsedPurchaseDate ?? purchase.purchaseDate;
+        const nextNotes =
+          dto.notes !== undefined ? dto.notes?.trim() || null : purchase.notes;
+        const nextDueDate =
+          isCredit && purchase.payableAccount
+            ? parsedDueDate ?? purchase.payableAccount.dueDate
+            : null;
+
+        const dupWarning = await this.findDuplicateInvoice(
+          tx,
+          businessId,
+          nextSupplierId,
+          nextInvoiceNumber,
+          purchase.id,
+        );
+        if (dupWarning && !dto.force) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'DUPLICATE_PURCHASE_INVOICE',
+            message: {
+              code: 'DUPLICATE_PURCHASE_INVOICE',
+              message: `Ya existe una compra registrada con la factura "${dupWarning.invoiceNumber}" para este proveedor. Envíe "force: true" para guardarla de todos modos.`,
+              existingPurchaseId: dupWarning.purchaseId,
+              duplicateInvoiceWarning: dupWarning,
+            },
+            duplicateInvoiceWarning: dupWarning,
+          });
+        }
+
+        // 4. Bloquear todos los productos afectados en orden determinista de ID (evitar deadlocks)
+        const allProductIds = Array.from(
+          new Set([
+            ...purchase.items.map((i) => i.productId),
+            ...dto.items.map((i) => i.productId),
+          ]),
+        ).sort();
+        for (const pid of allProductIds) {
+          await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${pid} FOR UPDATE`;
+        }
+
+        const [productsList, business, actorUser] = await Promise.all([
+          tx.product.findMany({
+            where: { id: { in: allProductIds }, businessId },
+          }),
+          tx.business.findUnique({
+            where: { id: businessId },
+            select: {
+              id: true,
+              tracksBatches: true,
+              autoUpdatePriceOnPurchase: true,
+              defaultMarkupPct: true,
+            },
+          }),
+          tx.user.findUnique({
+            where: { id: userId },
+            select: { id: true, name: true, email: true },
+          }),
+        ]);
+        const productMap = new Map(productsList.map((p) => [p.id, p]));
+        const originalProductIds = new Set(purchase.items.map((i) => i.productId));
+        const actorName = (actorUser?.name || actorUser?.email || 'Usuario').trim().slice(0, 120);
+
+        // 5. Validar y normalizar cada línea entrante
+        type NormalizedIncomingLine = {
+          requestedId: string | null;
+          productId: string;
+          product: any;
+          isTracked: boolean;
+          presentationId: string | null;
+          presentationName: string | null;
+          conversionFactor: number;
+          quantity: number;
+          baseQty: number;
+          unitCostDec: Prisma.Decimal;
+          baseUnitCostDec: Prisma.Decimal;
+          subtotalDec: Prisma.Decimal;
+          lotNumber: string | null;
+          expiryDate: Date | null;
+          updatePrice: boolean;
+          newPrice?: number;
+        };
+
+        const incomingLines: NormalizedIncomingLine[] = [];
+        let newTotalDec = new Prisma.Decimal(0);
+
+        for (let idx = 0; idx < dto.items.length; idx++) {
+          const item = dto.items[idx];
+          const product = productMap.get(item.productId);
+          if (!product) {
+            throw new NotFoundException({
+              statusCode: 404,
+              error: 'Not Found',
+              code: 'PRODUCT_NOT_FOUND',
+              message: `Producto con ID "${item.productId}" no encontrado.`,
+            });
+          }
+          if (!product.isActive && !originalProductIds.has(product.id)) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'PRODUCT_INACTIVE',
+              message: `El producto "${product.name}" está desactivado.`,
+            });
+          }
+          assertNotVariantParent(product);
+
+          const isTracked = this.batchesService.isTracked(business, product);
+          const parsedExpiryDate = parseAndValidateExpiryDate(item.expiryDate ?? undefined, {
+            itemIndex: idx + 1,
+            productName: product.name,
+          });
+          const rawLot = (item.lotNumber || item.batchNumber || '').trim();
+          if (isTracked && !parsedExpiryDate) {
+            throw new BadRequestException(
+              `El producto "${product.name}" tiene control de lotes activado; la fecha de vencimiento es obligatoria.`,
+            );
+          }
+
+          let presentationId: string | null = null;
+          let presentationName: string | null = null;
+          let conversionFactor = 1;
+          let validQty: number;
+
+          if (item.presentationId) {
+            const presentation = await tx.productPresentation.findFirst({
+              where: { id: item.presentationId, businessId, productId: product.id },
+            });
+            if (!presentation) {
+              throw new NotFoundException({
+                statusCode: 404,
+                error: 'Not Found',
+                code: 'PRESENTATION_NOT_FOUND',
+                message: `La presentación seleccionada no existe para "${product.name}".`,
+              });
+            }
+            if (!presentation.isActive) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'PRESENTATION_INACTIVE',
+                message: `La presentación "${presentation.name}" de "${product.name}" está desactivada.`,
+              });
+            }
+            validQty = validateProductQuantity(
+              presentation.name,
+              item.quantity,
+              product.name,
+              false,
+              false,
+            );
+            conversionFactor = Number(presentation.factor);
+            presentationId = presentation.id;
+            presentationName = presentation.name;
+          } else {
+            const prodUnitCode = (product.unit || 'UND').trim().toUpperCase();
+            const unitRow = await tx.posUnit.findUnique({
+              where: { businessId_code: { businessId, code: prodUnitCode } },
+              select: { allowsDecimals: true },
+            });
+            validQty = validateProductQuantity(
+              prodUnitCode,
+              item.quantity,
+              product.name,
+              false,
+              unitRow?.allowsDecimals,
+            );
+          }
+
+          const baseQty = round3(validQty * conversionFactor);
+          const factorDec = new Prisma.Decimal(conversionFactor);
+          const unitCostDec = new Prisma.Decimal(item.unitCost);
+          const baseUnitCostDec =
+            conversionFactor !== 1
+              ? unitCostDec.dividedBy(factorDec).toDecimalPlaces(4)
+              : unitCostDec;
+          const subtotalDec = new Prisma.Decimal(validQty).times(unitCostDec).toDecimalPlaces(2);
+          newTotalDec = newTotalDec.plus(subtotalDec);
+
+          incomingLines.push({
+            requestedId: item.id?.trim() || null,
+            productId: product.id,
+            product,
+            isTracked,
+            presentationId,
+            presentationName,
+            conversionFactor,
+            quantity: validQty,
+            baseQty,
+            unitCostDec,
+            baseUnitCostDec,
+            subtotalDec,
+            lotNumber: rawLot || null,
+            expiryDate: parsedExpiryDate,
+            updatePrice: Boolean(item.updatePrice),
+            newPrice: item.newPrice,
+          });
+        }
+        newTotalDec = newTotalDec.toDecimalPlaces(2);
+
+        // 6. Emparejar líneas entrantes con líneas originales
+        const remainingOld = [...purchase.items];
+        const matchedPairs: Array<{ oldItem: any; newLine: NormalizedIncomingLine }> = [];
+        const unmatchedIncoming: NormalizedIncomingLine[] = [];
+
+        // Paso A: match por id explícito
+        for (const line of incomingLines) {
+          if (line.requestedId) {
+            const idxOld = remainingOld.findIndex(
+              (o) => o.id === line.requestedId && o.productId === line.productId,
+            );
+            if (idxOld >= 0) {
+              const [oldItem] = remainingOld.splice(idxOld, 1);
+              matchedPairs.push({ oldItem, newLine: line });
+              continue;
+            }
+          }
+          unmatchedIncoming.push(line);
+        }
+
+        // Paso B: match por (productId, presentationId, lotNumber)
+        const stillUnmatched: NormalizedIncomingLine[] = [];
+        for (const line of unmatchedIncoming) {
+          const idxOld = remainingOld.findIndex(
+            (o) =>
+              o.productId === line.productId &&
+              (o.presentationId || null) === line.presentationId &&
+              (o.lotNumber || null) === line.lotNumber,
+          );
+          if (idxOld >= 0) {
+            const [oldItem] = remainingOld.splice(idxOld, 1);
+            matchedPairs.push({ oldItem, newLine: line });
+          } else {
+            stillUnmatched.push(line);
+          }
+        }
+
+        // Paso C: match por (productId, presentationId) o solo productId
+        const addedLines: NormalizedIncomingLine[] = [];
+        for (const line of stillUnmatched) {
+          let idxOld = remainingOld.findIndex(
+            (o) =>
+              o.productId === line.productId &&
+              (o.presentationId || null) === line.presentationId,
+          );
+          if (idxOld < 0) {
+            idxOld = remainingOld.findIndex((o) => o.productId === line.productId);
+          }
+          if (idxOld >= 0) {
+            const [oldItem] = remainingOld.splice(idxOld, 1);
+            matchedPairs.push({ oldItem, newLine: line });
+          } else {
+            addedLines.push(line);
+          }
+        }
+        const removedItems = remainingOld;
+
+        // 7. Detectar si no hubo cambios reales (400 PURCHASE_NO_CHANGES)
+        const toYmd = (d: Date | null | undefined) =>
+          d ? new Date(d).toISOString().slice(0, 10) : null;
+
+        const headerChanges: Record<string, { before: any; after: any }> = {};
+        if ((nextSupplierId || null) !== (purchase.supplierId || null)) {
+          headerChanges.supplierId = {
+            before: purchase.supplierId || null,
+            after: nextSupplierId || null,
+          };
+        }
+        if ((nextInvoiceNumber || null) !== (purchase.invoiceNumber || null)) {
+          headerChanges.invoiceNumber = {
+            before: purchase.invoiceNumber || null,
+            after: nextInvoiceNumber || null,
+          };
+        }
+        if (
+          parsedPurchaseDate &&
+          nextPurchaseDate.toISOString() !== purchase.purchaseDate.toISOString()
+        ) {
+          headerChanges.purchaseDate = {
+            before: purchase.purchaseDate.toISOString(),
+            after: nextPurchaseDate.toISOString(),
+          };
+        }
+        if ((nextNotes || null) !== (purchase.notes || null)) {
+          headerChanges.notes = {
+            before: purchase.notes || null,
+            after: nextNotes || null,
+          };
+        }
+        if (
+          isCredit &&
+          purchase.payableAccount &&
+          parsedDueDate &&
+          nextDueDate &&
+          nextDueDate.toISOString() !== purchase.payableAccount.dueDate.toISOString()
+        ) {
+          headerChanges.dueDate = {
+            before: purchase.payableAccount.dueDate.toISOString(),
+            after: nextDueDate.toISOString(),
+          };
+        }
+
+        const modifiedItemsSummary: any[] = [];
+        for (const { oldItem, newLine } of matchedPairs) {
+          const oldQty = Number(oldItem.quantity);
+          const oldUnitCost = Number(oldItem.unitCost);
+          const oldPresId = oldItem.presentationId || null;
+          const oldLot = oldItem.lotNumber || null;
+          const oldExp = toYmd(oldItem.expiryDate);
+          const newExp = toYmd(newLine.expiryDate);
+          const effectiveNewLot = newLine.lotNumber ?? (newLine.isTracked ? oldLot : null);
+
+          const changed =
+            Math.abs(newLine.quantity - oldQty) > 0.0005 ||
+            Math.abs(Number(newLine.unitCostDec) - oldUnitCost) > 0.00005 ||
+            oldPresId !== newLine.presentationId ||
+            oldLot !== effectiveNewLot ||
+            oldExp !== newExp ||
+            newLine.updatePrice;
+
+          if (changed) {
+            modifiedItemsSummary.push({
+              productId: newLine.productId,
+              productName: newLine.product.name,
+              before: {
+                quantity: oldQty,
+                unitCost: round3(oldUnitCost),
+                subtotal: Number(new Prisma.Decimal(oldItem.subtotal.toString()).toDecimalPlaces(2)),
+                presentationId: oldPresId,
+                presentationName: oldItem.presentationName || null,
+                lotNumber: oldLot,
+                expiryDate: oldExp,
+              },
+              after: {
+                quantity: newLine.quantity,
+                unitCost: Number(newLine.unitCostDec),
+                subtotal: Number(newLine.subtotalDec),
+                presentationId: newLine.presentationId,
+                presentationName: newLine.presentationName,
+                lotNumber: effectiveNewLot,
+                expiryDate: newExp,
+              },
+            });
+          }
+        }
+
+        if (
+          Object.keys(headerChanges).length === 0 &&
+          addedLines.length === 0 &&
+          removedItems.length === 0 &&
+          modifiedItemsSummary.length === 0
+        ) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'PURCHASE_NO_CHANGES',
+            message: 'No se detectaron cambios en la compra.',
+          });
+        }
+
+        // 8. Validar PayableAccount en compras a crédito antes de mutar
+        let paidTotalDec = new Prisma.Decimal(0);
+        if (isCredit && purchase.payableAccount) {
+          for (const p of purchase.payableAccount.payments) {
+            paidTotalDec = paidTotalDec.plus(new Prisma.Decimal(p.amount.toString()));
+          }
+          paidTotalDec = paidTotalDec.toDecimalPlaces(2);
+          if (newTotalDec.lt(paidTotalDec)) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'PURCHASE_CORRECTION_BELOW_PAID',
+              message: `El nuevo total (C$${newTotalDec.toFixed(2)}) no puede ser menor a lo ya abonado al proveedor (C$${paidTotalDec.toFixed(2)}). Anulá o ajustá los abonos primero.`,
+            });
+          }
+        }
+
+        // 9. Bloquear lotes afectados y validar stock negativo / lotes con salidas ANTES de mutar
+        const batchByOldItemId = new Map<string, any>();
+        const batchIdsToLock: string[] = [];
+
+        for (const oldItem of purchase.items) {
+          const prod = productMap.get(oldItem.productId);
+          if (!prod || !prod.trackStock || !this.batchesService.isTracked(business, prod)) continue;
+          let b = oldItem.batches?.[0] || null;
+          if (!b && oldItem.lotNumber) {
+            b = await tx.productBatch.findFirst({
+              where: { businessId, productId: prod.id, batchNumber: oldItem.lotNumber },
+              include: { _count: { select: { saleAllocations: true } } },
+            });
+          }
+          if (b) {
+            batchByOldItemId.set(oldItem.id, b);
+            batchIdsToLock.push(b.id);
+          }
+        }
+        for (const bid of Array.from(new Set(batchIdsToLock)).sort()) {
+          await tx.$queryRaw`SELECT id FROM pos_product_batches WHERE id = ${bid} FOR UPDATE`;
+        }
+        // Recargar cantidades frescas de lotes tras FOR UPDATE
+        if (batchIdsToLock.length > 0) {
+          const freshBatches = await tx.productBatch.findMany({
+            where: { id: { in: Array.from(new Set(batchIdsToLock)) } },
+            include: { _count: { select: { saleAllocations: true } } },
+          });
+          const freshMap = new Map(freshBatches.map((b) => [b.id, b]));
+          for (const [oldId, oldB] of batchByOldItemId.entries()) {
+            const fb = freshMap.get(oldB.id);
+            if (fb) batchByOldItemId.set(oldId, fb);
+          }
+        }
+
+        const negativeStockViolations: Array<{
+          productId: string;
+          productName: string;
+          stockActual: number;
+          cantidadQueSeQuitaria: number;
+          batchNumber?: string;
+        }> = [];
+
+        // 9a. Validación por lote en productos con control de lotes
+        for (const oldItem of removedItems) {
+          const prod = productMap.get(oldItem.productId);
+          if (!prod || !prod.trackStock || !this.batchesService.isTracked(business, prod)) continue;
+          const oldFactor = Number(oldItem.conversionFactor ?? 1);
+          const oldBaseQty = round3(Number(oldItem.quantity) * oldFactor);
+          const b = batchByOldItemId.get(oldItem.id);
+          if (b && Number(b.quantity) < oldBaseQty - 0.0005) {
+            negativeStockViolations.push({
+              productId: prod.id,
+              productName: prod.name,
+              stockActual: round3(Number(b.quantity)),
+              cantidadQueSeQuitaria: oldBaseQty,
+              batchNumber: b.batchNumber,
+            });
+          }
+        }
+
+        for (const { oldItem, newLine } of matchedPairs) {
+          if (!newLine.product.trackStock || !newLine.isTracked) continue;
+          const oldFactor = Number(oldItem.conversionFactor ?? 1);
+          const oldBaseQty = round3(Number(oldItem.quantity) * oldFactor);
+          const delta = round3(newLine.baseQty - oldBaseQty);
+          const b = batchByOldItemId.get(oldItem.id);
+
+          if (b) {
+            const hasSales =
+              (b._count?.saleAllocations || 0) > 0 || Number(b.quantity) < oldBaseQty - 0.0005;
+            const effectiveNewLot = newLine.lotNumber || b.batchNumber;
+            const lotChanged = effectiveNewLot !== b.batchNumber;
+            const expiryChanged = toYmd(newLine.expiryDate) !== toYmd(b.expiryDate);
+
+            if (hasSales && (lotChanged || expiryChanged)) {
+              throw new UnprocessableEntityException({
+                statusCode: 422,
+                error: 'Unprocessable Entity',
+                code: 'PURCHASE_BATCH_HAS_SALES',
+                message: `No se puede cambiar el número de lote ni la fecha de vencimiento de "${newLine.product.name}" (lote "${b.batchNumber}") porque ese lote ya tiene salidas registradas.`,
+              });
+            }
+
+            if (delta < 0 && Number(b.quantity) + delta < -0.0005) {
+              negativeStockViolations.push({
+                productId: newLine.productId,
+                productName: newLine.product.name,
+                stockActual: round3(Number(b.quantity)),
+                cantidadQueSeQuitaria: round3(Math.abs(delta)),
+                batchNumber: b.batchNumber,
+              });
+            }
+          }
+        }
+
+        // 9b. Validación por delta neto en productos SIN control de lotes
+        const nonBatchDeltaByProduct = new Map<string, number>();
+        for (const oldItem of purchase.items) {
+          const prod = productMap.get(oldItem.productId);
+          if (!prod || !prod.trackStock || this.batchesService.isTracked(business, prod)) continue;
+          const oldBaseQty = round3(Number(oldItem.quantity) * Number(oldItem.conversionFactor ?? 1));
+          nonBatchDeltaByProduct.set(
+            prod.id,
+            round3((nonBatchDeltaByProduct.get(prod.id) || 0) - oldBaseQty),
+          );
+        }
+        for (const line of incomingLines) {
+          if (!line.product.trackStock || line.isTracked) continue;
+          nonBatchDeltaByProduct.set(
+            line.productId,
+            round3((nonBatchDeltaByProduct.get(line.productId) || 0) + line.baseQty),
+          );
+        }
+
+        for (const [pid, netDelta] of nonBatchDeltaByProduct.entries()) {
+          if (netDelta < 0) {
+            const prod = productMap.get(pid)!;
+            const currentStock = round3(Number(prod.stock));
+            const resultingStock = round3(currentStock + netDelta);
+            if (resultingStock < 0 && !policies.allowNegativeStock) {
+              negativeStockViolations.push({
+                productId: prod.id,
+                productName: prod.name,
+                stockActual: currentStock,
+                cantidadQueSeQuitaria: round3(Math.abs(netDelta)),
+              });
+            }
+          }
+        }
+
+        if (negativeStockViolations.length > 0) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'PURCHASE_CORRECTION_NEGATIVE_STOCK',
+            message:
+              'La corrección dejaría stock negativo en uno o más productos. Revisá las cantidades ya vendidas.',
+            items: negativeStockViolations,
+          });
+        }
+
+        // 10. Construir snapshot previo y resumen de cambios
+        const nextRevision = (purchase.revision || 0) + 1;
+        const previousSnapshot = {
+          revision: purchase.revision || 0,
+          supplierId: purchase.supplierId,
+          supplierName: purchase.supplier?.name || null,
+          invoiceNumber: purchase.invoiceNumber,
+          purchaseDate: purchase.purchaseDate.toISOString(),
+          notes: purchase.notes,
+          total: Number(new Prisma.Decimal(purchase.total.toString()).toDecimalPlaces(2)),
+          paymentCondition: currentCondition,
+          dueDate: purchase.payableAccount?.dueDate
+            ? purchase.payableAccount.dueDate.toISOString()
+            : null,
+          items: purchase.items.map((i) => ({
+            id: i.id,
+            productId: i.productId,
+            productName: i.product?.name || '',
+            quantity: Number(i.quantity),
+            unitCost: Number(new Prisma.Decimal(i.unitCost.toString()).toDecimalPlaces(4)),
+            subtotal: Number(new Prisma.Decimal(i.subtotal.toString()).toDecimalPlaces(2)),
+            lotNumber: i.lotNumber || null,
+            expiryDate: toYmd(i.expiryDate),
+            presentationId: i.presentationId || null,
+            presentationName: i.presentationName || null,
+            conversionFactor: Number(i.conversionFactor ?? 1),
+          })),
+        };
+
+        const changesSummary = {
+          headerChanges,
+          addedItems: addedLines.map((l) => ({
+            productId: l.productId,
+            productName: l.product.name,
+            quantity: l.quantity,
+            unitCost: Number(l.unitCostDec),
+            subtotal: Number(l.subtotalDec),
+            presentationId: l.presentationId,
+            presentationName: l.presentationName,
+            lotNumber: l.lotNumber,
+            expiryDate: toYmd(l.expiryDate),
+          })),
+          removedItems: removedItems.map((i) => ({
+            productId: i.productId,
+            productName: i.product?.name || '',
+            quantity: Number(i.quantity),
+            unitCost: Number(new Prisma.Decimal(i.unitCost.toString()).toDecimalPlaces(4)),
+            subtotal: Number(new Prisma.Decimal(i.subtotal.toString()).toDecimalPlaces(2)),
+            presentationId: i.presentationId || null,
+            presentationName: i.presentationName || null,
+            lotNumber: i.lotNumber || null,
+            expiryDate: toYmd(i.expiryDate),
+          })),
+          modifiedItems: modifiedItemsSummary,
+          totalBefore: previousSnapshot.total,
+          totalAfter: Number(newTotalDec),
+          totalDelta: Number(
+            newTotalDec.minus(new Prisma.Decimal(purchase.total.toString())).toDecimalPlaces(2),
+          ),
+        };
+
+        const revConceptPrefix = `Corrección compra ${nextInvoiceNumber || purchase.id} (rev ${nextRevision}): ${reason}`;
+
+        // 11. Aplicar cambios en líneas, stock y lotes (por diferencia)
+        const assignedBatchesByProduct = new Map<string, Set<string>>();
+
+        // 11a. Líneas eliminadas
+        for (const oldItem of removedItems) {
+          const prod = productMap.get(oldItem.productId);
+          const oldBaseQty = round3(Number(oldItem.quantity) * Number(oldItem.conversionFactor ?? 1));
+
+          if (prod && prod.trackStock && this.batchesService.isTracked(business, prod)) {
+            const b = batchByOldItemId.get(oldItem.id);
+            const freshProdBefore = await tx.product.findUniqueOrThrow({
+              where: { id: prod.id },
+              select: { stock: true, cost: true },
+            });
+            const stockBefore = round3(Number(freshProdBefore.stock));
+
+            if (b) {
+              await tx.productBatch.update({
+                where: { id: b.id },
+                data: { quantity: { decrement: oldBaseQty } },
+              });
+              await this.batchesService.syncProductStock(tx, prod.id);
+            } else {
+              await this.batchesService.adjust(tx, {
+                businessId,
+                productId: prod.id,
+                delta: -oldBaseQty,
+              });
+            }
+
+            const freshProdAfter = await tx.product.findUniqueOrThrow({
+              where: { id: prod.id },
+              select: { stock: true },
+            });
+
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: prod.id,
+                userId,
+                type: StockMovementType.CORRECCION_COMPRA,
+                quantity: -oldBaseQty,
+                stockBefore,
+                stockAfter: round3(Number(freshProdAfter.stock)),
+                cost: oldItem.unitCost,
+                concept: revConceptPrefix,
+                reference: purchase.id,
+                batchId: b?.id || null,
+              },
+            });
+          }
+
+          await tx.purchaseItem.delete({ where: { id: oldItem.id } });
+        }
+
+        // 11b. Líneas emparejadas (modificadas o sin cambios)
+        for (const { oldItem, newLine } of matchedPairs) {
+          const oldBaseQty = round3(Number(oldItem.quantity) * Number(oldItem.conversionFactor ?? 1));
+          const delta = round3(newLine.baseQty - oldBaseQty);
+          let finalLot = newLine.lotNumber;
+
+          if (newLine.product.trackStock && newLine.isTracked) {
+            const b = batchByOldItemId.get(oldItem.id);
+            finalLot = newLine.lotNumber || b?.batchNumber || oldItem.lotNumber || null;
+
+            if (b) {
+              const freshProdBefore = await tx.product.findUniqueOrThrow({
+                where: { id: newLine.productId },
+                select: { stock: true },
+              });
+              const stockBefore = round3(Number(freshProdBefore.stock));
+              const hasSales =
+                (b._count?.saleAllocations || 0) > 0 || Number(b.quantity) < oldBaseQty - 0.0005;
+
+              const batchUpdateData: Record<string, any> = {
+                cost: newLine.baseUnitCostDec,
+              };
+              if (delta !== 0) {
+                batchUpdateData.quantity = round3(Number(b.quantity) + delta);
+              }
+              if (!hasSales) {
+                if (finalLot && finalLot !== b.batchNumber) {
+                  batchUpdateData.batchNumber = finalLot;
+                }
+                if (newLine.expiryDate) {
+                  batchUpdateData.expiryDate = newLine.expiryDate;
+                }
+              }
+
+              await tx.productBatch.update({
+                where: { id: b.id },
+                data: batchUpdateData,
+              });
+
+              if (delta !== 0) {
+                await this.batchesService.syncProductStock(tx, newLine.productId);
+                const freshProdAfter = await tx.product.findUniqueOrThrow({
+                  where: { id: newLine.productId },
+                  select: { stock: true },
+                });
+                await tx.stockMovement.create({
+                  data: {
+                    businessId,
+                    productId: newLine.productId,
+                    userId,
+                    type: StockMovementType.CORRECCION_COMPRA,
+                    quantity: delta,
+                    stockBefore,
+                    stockAfter: round3(Number(freshProdAfter.stock)),
+                    cost: newLine.baseUnitCostDec,
+                    concept: revConceptPrefix,
+                    reference: purchase.id,
+                    batchId: b.id,
+                  },
+                });
+              }
+            }
+          }
+
+          await tx.purchaseItem.update({
+            where: { id: oldItem.id },
+            data: {
+              quantity: newLine.quantity,
+              unitCost: newLine.unitCostDec,
+              subtotal: newLine.subtotalDec,
+              lotNumber: finalLot,
+              expiryDate: newLine.expiryDate,
+              presentationId: newLine.presentationId,
+              presentationName: newLine.presentationName,
+              conversionFactor: new Prisma.Decimal(newLine.conversionFactor),
+            },
+          });
+        }
+
+        // 11c. Líneas agregadas
+        for (const line of addedLines) {
+          let finalLot = line.lotNumber;
+          let isAutoGenerated = false;
+          if (line.isTracked && !finalLot) {
+            isAutoGenerated = true;
+            let assigned = assignedBatchesByProduct.get(line.productId);
+            if (!assigned) {
+              assigned = new Set<string>();
+              assignedBatchesByProduct.set(line.productId, assigned);
+            }
+            const basePrefix = this.generateBatchBasePrefix(dto.purchaseDate || nextPurchaseDate);
+            finalLot = await this.resolveAutoBatchNumber(
+              tx,
+              businessId,
+              line.productId,
+              basePrefix,
+              assigned,
+            );
+          }
+
+          const createdItem = await tx.purchaseItem.create({
+            data: {
+              purchaseId: purchase.id,
+              productId: line.productId,
+              quantity: line.quantity,
+              unitCost: line.unitCostDec,
+              subtotal: line.subtotalDec,
+              lotNumber: finalLot,
+              expiryDate: line.expiryDate,
+              presentationId: line.presentationId,
+              presentationName: line.presentationName,
+              conversionFactor: new Prisma.Decimal(line.conversionFactor),
+            },
+          });
+
+          if (line.product.trackStock && line.isTracked) {
+            const freshProdBefore = await tx.product.findUniqueOrThrow({
+              where: { id: line.productId },
+              select: { stock: true },
+            });
+            const stockBefore = round3(Number(freshProdBefore.stock));
+
+            let batch;
+            let currentLot = finalLot!;
+            let autoSuffix = 1;
+            while (true) {
+              try {
+                batch = await this.batchesService.receive(tx, {
+                  businessId,
+                  productId: line.productId,
+                  batchNumber: currentLot,
+                  expiryDate: line.expiryDate,
+                  qty: line.baseQty,
+                  cost: Number(line.baseUnitCostDec),
+                  purchaseItemId: createdItem.id,
+                });
+                break;
+              } catch (err: any) {
+                if (isAutoGenerated && err?.code === 'P2002' && autoSuffix < 100) {
+                  autoSuffix++;
+                  const basePrefix = this.generateBatchBasePrefix(
+                    dto.purchaseDate || nextPurchaseDate,
+                  );
+                  currentLot = `${basePrefix}-${autoSuffix}`;
+                  await tx.purchaseItem.update({
+                    where: { id: createdItem.id },
+                    data: { lotNumber: currentLot },
+                  });
+                  continue;
+                }
+                throw err;
+              }
+            }
+
+            const freshProdAfter = await tx.product.findUniqueOrThrow({
+              where: { id: line.productId },
+              select: { stock: true },
+            });
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: line.productId,
+                userId,
+                type: StockMovementType.CORRECCION_COMPRA,
+                quantity: line.baseQty,
+                stockBefore,
+                stockAfter: round3(Number(freshProdAfter.stock)),
+                cost: line.baseUnitCostDec,
+                concept: revConceptPrefix,
+                reference: purchase.id,
+                batchId: batch.id,
+              },
+            });
+          }
+        }
+
+        // 11d. Ajustes de stock para productos SIN lotes (1 movimiento limpio por producto afectado)
+        const latestBaseCostByProduct = new Map<string, Prisma.Decimal>();
+        const explicitPriceUpdateByProduct = new Map<
+          string,
+          { updatePrice: boolean; newPrice?: number }
+        >();
+        for (const line of incomingLines) {
+          latestBaseCostByProduct.set(line.productId, line.baseUnitCostDec);
+          if (line.updatePrice) {
+            explicitPriceUpdateByProduct.set(line.productId, {
+              updatePrice: true,
+              newPrice: line.newPrice,
+            });
+          }
+        }
+
+        for (const [pid, netDelta] of nonBatchDeltaByProduct.entries()) {
+          if (netDelta === 0) continue;
+          const freshProd = await tx.product.findUniqueOrThrow({
+            where: { id: pid },
+            select: { stock: true, cost: true },
+          });
+          const stockBefore = round3(Number(freshProd.stock));
+          const stockAfter = round3(stockBefore + netDelta);
+
+          await tx.product.update({
+            where: { id: pid },
+            data: { stock: { increment: netDelta } },
+          });
+
+          const movCost =
+            latestBaseCostByProduct.get(pid) ??
+            (freshProd.cost != null ? new Prisma.Decimal(freshProd.cost.toString()) : null);
+
+          await tx.stockMovement.create({
+            data: {
+              businessId,
+              productId: pid,
+              userId,
+              type: StockMovementType.CORRECCION_COMPRA,
+              quantity: netDelta,
+              stockBefore,
+              stockAfter,
+              cost: movCost,
+              concept: revConceptPrefix,
+              reference: purchase.id,
+              batchId: null,
+            },
+          });
+        }
+
+        // 12. Recalcular último costo de cada producto afectado (preservando el oldCost ORIGINAL previo a la compra)
+        const incomingProductIds = new Set(incomingLines.map((l) => l.productId));
+
+        for (const pid of allProductIds) {
+          const prod = productMap.get(pid)!;
+          const [lastCostHistory, firstPurchaseCostHistory] = await Promise.all([
+            tx.productCostHistory.findFirst({
+              where: { productId: pid },
+              orderBy: { date: 'desc' },
+            }),
+            tx.productCostHistory.findFirst({
+              where: { productId: pid, purchaseId: purchase.id },
+              orderBy: { date: 'asc' },
+            }),
+          ]);
+
+          const nextHistoryDate = new Date(
+            Math.max(Date.now(), (lastCostHistory?.date?.getTime() || 0) + 1),
+          );
+
+          if (incomingProductIds.has(pid)) {
+            const newBaseCostDec = latestBaseCostByProduct.get(pid)!;
+            const newBaseCostNum = Number(newBaseCostDec);
+            const wasInOriginal = originalProductIds.has(pid);
+            const hasLaterOtherPurchase =
+              Boolean(lastCostHistory) &&
+              lastCostHistory!.purchaseId !== purchase.id &&
+              (wasInOriginal || lastCostHistory!.date > purchase.purchaseDate);
+
+            const priceReq = explicitPriceUpdateByProduct.get(pid);
+            let newCalculatedPrice: number | null = null;
+            if (priceReq?.updatePrice) {
+              const effectiveMarkup =
+                prod.markupPct != null ? prod.markupPct : business?.defaultMarkupPct;
+              if (priceReq.newPrice != null && Number(priceReq.newPrice) >= 0) {
+                newCalculatedPrice = Number(priceReq.newPrice);
+              } else if (effectiveMarkup != null) {
+                newCalculatedPrice =
+                  Math.round(newBaseCostNum * (1 + effectiveMarkup / 100) * 100) / 100;
+              }
+            }
+
+            if (!hasLaterOtherPurchase) {
+              const currentCostNum = prod.cost != null ? Number(prod.cost) : null;
+              const costChanged =
+                currentCostNum === null || Math.abs(currentCostNum - newBaseCostNum) > 0.00005;
+
+              if (costChanged || newCalculatedPrice !== null) {
+                await tx.product.update({
+                  where: { id: pid },
+                  data: {
+                    ...(costChanged ? { cost: newBaseCostNum } : {}),
+                    ...(newCalculatedPrice !== null ? { price: newCalculatedPrice } : {}),
+                  },
+                });
+              }
+
+              if (costChanged) {
+                // Guardar como oldCost el costo ORIGINAL de antes de esta compra (para que anular vuelva a A)
+                const originalPrePurchaseOldCost = firstPurchaseCostHistory
+                  ? firstPurchaseCostHistory.oldCost
+                  : prod.cost != null
+                    ? new Prisma.Decimal(prod.cost.toString())
+                    : null;
+
+                await tx.productCostHistory.create({
+                  data: {
+                    businessId,
+                    productId: pid,
+                    oldCost: originalPrePurchaseOldCost,
+                    newCost: newBaseCostDec,
+                    purchaseId: purchase.id,
+                    date: nextHistoryDate,
+                    reason: `Corrección compra ${nextInvoiceNumber || purchase.id} (rev ${nextRevision})`,
+                  },
+                });
+              }
+
+              if (newCalculatedPrice !== null && newCalculatedPrice !== prod.price) {
+                await this.auditService.record(
+                  {
+                    businessId,
+                    userId,
+                    userRole,
+                    action: 'PRODUCT_PRICE_UPDATED',
+                    entityType: 'Product',
+                    entityId: pid,
+                    before: { price: prod.price, cost: currentCostNum },
+                    after: { price: newCalculatedPrice, cost: newBaseCostNum },
+                    reason: `Actualización de precio por corrección compra ${nextInvoiceNumber || purchase.id} (rev ${nextRevision})`,
+                  },
+                  tx,
+                );
+              }
+            } else if (newCalculatedPrice !== null && newCalculatedPrice !== prod.price) {
+              await tx.product.update({
+                where: { id: pid },
+                data: { price: newCalculatedPrice },
+              });
+            }
+          } else {
+            // Producto eliminado de la compra: si esta compra era el último costo, revertir al costo original previo
+            if (lastCostHistory && lastCostHistory.purchaseId === purchase.id) {
+              const originalOldCost = firstPurchaseCostHistory?.oldCost ?? lastCostHistory.oldCost;
+              if (originalOldCost !== null) {
+                await tx.product.update({
+                  where: { id: pid },
+                  data: { cost: Number(originalOldCost) },
+                });
+                await tx.productCostHistory.create({
+                  data: {
+                    businessId,
+                    productId: pid,
+                    oldCost: lastCostHistory.newCost,
+                    newCost: originalOldCost,
+                    purchaseId: purchase.id,
+                    date: nextHistoryDate,
+                    reason: `Reversión costo por eliminación en corrección compra ${nextInvoiceNumber || purchase.id} (rev ${nextRevision})`,
+                  },
+                });
+              }
+            }
+          }
+        }
+
+        // 380a: Recalcular padres SERVICE/CHARGED y COMBO/SUM afectados en la misma transacción
+        if (allProductIds.length > 0) {
+          await recalculateDependentParentsForComponents(tx, businessId, allProductIds);
+        }
+
+        // 13. Ajustar cuenta por pagar en compras a crédito (nunca tocar SupplierPayment, CashMovement ni cierres)
+        if (isCredit && purchase.payableAccount) {
+          const newBalance = newTotalDec.minus(paidTotalDec).toDecimalPlaces(2);
+          const newPayableStatus = newBalance.eq(0)
+            ? PayableAccountStatus.PAID
+            : paidTotalDec.gt(0)
+              ? PayableAccountStatus.PARTIALLY_PAID
+              : PayableAccountStatus.PENDING;
+
+          await tx.payableAccount.update({
+            where: { id: purchase.payableAccount.id },
+            data: {
+              supplierId: nextSupplierId!,
+              originalAmount: newTotalDec,
+              balance: newBalance,
+              status: newPayableStatus,
+              ...(nextDueDate ? { dueDate: nextDueDate } : {}),
+              notes: nextNotes,
+            },
+          });
+        }
+
+        // 14. Actualizar cabecera de la compra y guardar revisión
+        const now = new Date();
+        const savedPurchase = await tx.purchase.update({
+          where: { id: purchase.id },
+          data: {
+            supplierId: nextSupplierId,
+            invoiceNumber: nextInvoiceNumber,
+            purchaseDate: nextPurchaseDate,
+            notes: nextNotes,
+            total: newTotalDec,
+            revision: nextRevision,
+            correctedAt: now,
+            correctedById: userId,
+            lastCorrectionReason: reason,
+          },
+          include: {
+            supplier: true,
+            createdBy: { select: { id: true, name: true, email: true } },
+            correctedBy: { select: { id: true, name: true, email: true } },
+            voidedBy: { select: { id: true, name: true, email: true } },
+            items: { include: { product: true }, orderBy: { createdAt: 'asc' } },
+            payableAccount: {
+              include: {
+                payments: {
+                  include: {
+                    paidByUser: { select: { id: true, name: true } },
+                  },
+                },
+              },
+            },
+          },
+        });
+
+        await tx.purchaseRevision.create({
+          data: {
+            businessId,
+            purchaseId: purchase.id,
+            revisionNumber: nextRevision,
+            reason,
+            correctedById: userId,
+            correctedByName: actorName,
+            previousSnapshot: previousSnapshot as any,
+            changesSummary: changesSummary as any,
+          },
+        });
+
+        await this.auditService.record(
+          {
+            businessId,
+            userId,
+            userRole,
+            action: 'PURCHASE_CORRECTED',
+            entityType: 'Purchase',
+            entityId: purchase.id,
+            reason,
+            before: {
+              revision: purchase.revision || 0,
+              total: previousSnapshot.total,
+              itemsCount: purchase.items.length,
+            },
+            after: {
+              purchaseId: purchase.id,
+              revisionNumber: nextRevision,
+              reason,
+              total: Number(newTotalDec),
+              itemsCount: incomingLines.length,
+            },
+          },
+          tx as any,
+        );
+
+        return { updatedPurchase: savedPurchase, duplicateInvoiceWarning: dupWarning };
+      },
+    );
+
+    this.logger.log(
+      `[correctPurchase] Compra corregida: id=${id} rev=${updatedPurchase.revision} total=${Number(updatedPurchase.total).toFixed(2)}`,
+    );
+    const formatted = this.formatPurchase(updatedPurchase);
+    return duplicateInvoiceWarning
+      ? { ...formatted, duplicateInvoiceWarning }
+      : formatted;
   }
 
   async voidPurchase(id: string, businessId: string, userId: string, dto: VoidPurchaseDto) {
@@ -864,6 +2218,7 @@ export class PurchasesService {
         include: {
           supplier: true,
           createdBy: { select: { id: true, name: true, email: true } },
+          correctedBy: { select: { id: true, name: true, email: true } },
           voidedBy: { select: { id: true, name: true, email: true } },
           items: { include: { product: true } },
           payableAccount: {
@@ -933,6 +2288,7 @@ export class PurchasesService {
         include: {
           supplier: true,
           createdBy: { select: { id: true, name: true, email: true } },
+          correctedBy: { select: { id: true, name: true, email: true } },
           voidedBy: { select: { id: true, name: true, email: true } },
           items: { include: { product: true } },
           payableAccount: {
@@ -965,6 +2321,7 @@ export class PurchasesService {
       include: {
         supplier: true,
         createdBy: { select: { id: true, name: true, email: true } },
+        correctedBy: { select: { id: true, name: true, email: true } },
         voidedBy: { select: { id: true, name: true, email: true } },
         items: { include: { product: true } },
         payableAccount: {
@@ -1064,6 +2421,11 @@ export class PurchasesService {
   private formatPurchase(purchase: any) {
     return {
       ...purchase,
+      revision: purchase.revision ?? 0,
+      correctedAt: purchase.correctedAt ?? null,
+      correctedById: purchase.correctedById ?? null,
+      correctedByName: purchase.correctedBy?.name ?? purchase.correctedBy?.email ?? null,
+      lastCorrectionReason: purchase.lastCorrectionReason ?? null,
       total: Number(new Prisma.Decimal(purchase.total != null ? purchase.total.toString() : 0).toDecimalPlaces(2)),
       items: (purchase.items || []).map((i: any) => ({
         ...i,
