@@ -36,6 +36,7 @@ export interface LearnedCodeEntry {
 
 export type InvoiceLineMatchStatus = 'MATCHED' | 'SUGGESTED' | 'UNMATCHED';
 export type InvoiceLineMatchSource = 'LEARNED_CODE' | 'BARCODE' | 'SKU' | null;
+export type InvoiceCandidateMeasureCheck = 'OK' | 'UNKNOWN';
 
 export interface InvoiceLineCandidate {
   productId: string;
@@ -43,6 +44,8 @@ export interface InvoiceLineCandidate {
   sku: string | null;
   barcode: string | null;
   score: number;
+  measureCheck: InvoiceCandidateMeasureCheck;
+  note: string | null;
 }
 
 export interface MatchedInvoiceLine {
@@ -68,6 +71,12 @@ export interface MatchedInvoiceLine {
   presentationName: string | null;
   conversionFactor: number;
   candidates: InvoiceLineCandidate[];
+  sharedCandidateWith: number[];
+}
+
+export interface MatchInvoiceLinesResult {
+  lines: MatchedInvoiceLine[];
+  warnings: string[];
 }
 
 export function normalizeSupplierCode(code: string | null | undefined): string | null {
@@ -99,13 +108,21 @@ function stripDiacritics(str: string): string {
 
 /**
  * Limpia sufijos arancelarios típicos en facturas (ej. "--- 7318.14.00.00.00")
- * y normaliza texto para comparación en memoria.
+ * y normaliza texto para comparación en memoria (382d #6):
+ * - Sin tildes, minúsculas, guiones y puntos como espacio (conservando decimales 2.5)
+ * - Unifica espacio entre número y unidad ("500 MG" = "500MG" = "500 mg")
  */
 export function normalizeTextForMatch(raw: string): string {
   const withoutTariff = raw.replace(/\s*---\s*\d{4}(?:\.\d{2})+\s*$/g, ' ');
   return stripDiacritics(withoutTariff)
     .toLowerCase()
-    .replace(/[^a-z0-9/]+/g, ' ')
+    .replace(/(\d)\.(\d)/g, '$1__DEC__$2')
+    .replace(/[^a-z0-9/_]+/g, ' ')
+    .replace(/__DEC__/g, '.')
+    .replace(
+      /\b(\d+(?:\.\d+)?)\s+(mg|mcg|grs?|gr|g|kgs?|kilos?|lbs?|libras?|oz|onzas?|ml|cc|lts?|litros?|l|gal|mm|cm|mts?|metros?|m|w|watts?|v|volts?|a|amps?|pcs|pzas?|piezas?|unds?|unids?|tabs?|caps?)\b/g,
+      '$1$2',
+    )
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -128,7 +145,8 @@ function normalizeSupplierName(raw: string): string {
 function tokenize(norm: string): string[] {
   return norm
     .split(' ')
-    .filter((t) => t.length >= 2 || /^\d+$/.test(t));
+    .filter((t) => t.length >= 2 || /^\d+$/.test(t))
+    .map((t) => (/^[a-z]+$/.test(t) ? singularizeEs(t) : t));
 }
 
 function buildBigrams(str: string): Map<string, number> {
@@ -500,11 +518,878 @@ export function resolveInvoiceCostsAndChecks(
   };
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// 382d — Emparejamiento estricto por nombre: medidas por clase, tipo de producto,
+// variantes excluyentes, números sueltos y candidatos compartidos entre líneas.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+export const INVOICE_MATCH_MIN_SCORE_OK = 0.42;
+export const INVOICE_MATCH_MIN_BASE_SCORE_UNKNOWN = 0.55;
+export const INVOICE_MATCH_MAX_SCORE_UNKNOWN = 0.69;
+export const INVOICE_MATCH_MIN_COMMON_TOKENS_UNKNOWN = 2;
+
+type MeasureClass =
+  | 'dims'
+  | 'angle'
+  | 'power_w'
+  | 'voltage_v'
+  | 'current_a'
+  | 'concentration_pct'
+  | 'size'
+  | 'metric_len'
+  | 'metric_mass'
+  | 'imperial_mass'
+  | 'metric_vol'
+  | 'imperial_vol'
+  | 'pack'
+  | 'inch';
+
+export interface ExtractedMeasures {
+  classes: Record<MeasureClass, Map<string, string>>; // key -> label
+  looseNums: Set<string>;
+}
+
+const ALL_MEASURE_CLASSES: MeasureClass[] = [
+  'dims',
+  'inch',
+  'metric_len',
+  'metric_mass',
+  'imperial_mass',
+  'metric_vol',
+  'imperial_vol',
+  'concentration_pct',
+  'size',
+  'angle',
+  'pack',
+  'power_w',
+  'voltage_v',
+  'current_a',
+];
+
+const SPANISH_STOPWORDS = new Set([
+  'de',
+  'del',
+  'la',
+  'el',
+  'los',
+  'las',
+  'para',
+  'con',
+  'sin',
+  'por',
+  'en',
+  'al',
+  'un',
+  'una',
+  'unos',
+  'unas',
+  'y',
+  'o',
+  'p',
+]);
+
+// Palabras de envase / empaque / genéricas omitidas al identificar el tipo de producto (382d #3)
+const GENERIC_PACKAGING_WORDS = new Set([
+  'caja',
+  'bolsa',
+  'paquete',
+  'paq',
+  'pqt',
+  'und',
+  'unid',
+  'unidad',
+  'pcs',
+  'pza',
+  'pieza',
+  'kit',
+  'set',
+  'juego',
+  'jgo',
+  'pack',
+  'blister',
+  'frasco',
+  'botella',
+  'lata',
+  'bote',
+  'sobre',
+  'talla',
+  'talle',
+  'size',
+]);
+
+/**
+ * 382d — Constante ampliable de materiales y características genéricas excluidas
+ * al determinar el tipo de producto (palabra principal obligatoria).
+ */
+export const GENERIC_MATERIAL_AND_FEATURE_WORDS = new Set([
+  'pvc',
+  'cpvc',
+  'acero',
+  'inox',
+  'inoxidable',
+  'hierro',
+  'galvanizado',
+  'galvanizada',
+  'cobre',
+  'bronce',
+  'laton',
+  'aluminio',
+  'plastico',
+  'plastica',
+  'metal',
+  'metalico',
+  'metalica',
+  'madera',
+  'vidrio',
+  'goma',
+  'caucho',
+  'nylon',
+  'led',
+  'digital',
+  'electrico',
+  'electrica',
+  'manual',
+  'industrial',
+  'profesional',
+  'economico',
+  'economica',
+]);
+
+export interface ExclusiveVariantGroupConfig {
+  /** Diccionario término normalizado -> valor canónico dentro del grupo */
+  terms: Record<string, string>;
+  /**
+   * Valor implícito cuando un texto no menciona ningún término del grupo.
+   * Ej.: en dietVariant ("light"/"zero"/"diet" vs "regular"), un producto sin etiqueta
+   * se considera "regular" para que "COCA COLA ZERO 600ML" no sugiera "Coca-Cola 600 ml".
+   */
+  defaultWhenMissing?: string;
+}
+
+/**
+ * 382d #4 — Constante central y fácil de ampliar con grupos de variantes excluyentes
+ * multi-rubro (ferretería, farmacia, pulpería, ropa, repuestos, restaurante).
+ */
+export const EXCLUSIVE_VARIANT_GROUPS: Record<string, ExclusiveVariantGroupConfig> = {
+  connectorGender: {
+    terms: {
+      hembra: 'hembra',
+      hembras: 'hembra',
+      macho: 'macho',
+      machos: 'macho',
+    },
+  },
+  poleCount: {
+    terms: {
+      doble: 'doble',
+      dobles: 'doble',
+      sencillo: 'sencillo',
+      sencilla: 'sencillo',
+      sencillos: 'sencillo',
+      sencillas: 'sencillo',
+      simple: 'sencillo',
+      simples: 'sencillo',
+      triple: 'triple',
+      triples: 'triple',
+    },
+  },
+  side: {
+    terms: {
+      izq: 'izq',
+      izquierdo: 'izq',
+      izquierda: 'izq',
+      der: 'der',
+      derecho: 'der',
+      derecha: 'der',
+    },
+  },
+  color: {
+    terms: {
+      blanco: 'blanco',
+      blanca: 'blanco',
+      blancos: 'blanco',
+      blancas: 'blanco',
+      bl: 'blanco',
+      negro: 'negro',
+      negra: 'negro',
+      negros: 'negro',
+      negras: 'negro',
+      gris: 'gris',
+      grises: 'gris',
+      rojo: 'rojo',
+      roja: 'rojo',
+      rojos: 'rojo',
+      rojas: 'rojo',
+      azul: 'azul',
+      azules: 'azul',
+      verde: 'verde',
+      verdes: 'verde',
+      amarillo: 'amarillo',
+      amarilla: 'amarillo',
+      amarillos: 'amarillo',
+      amarillas: 'amarillo',
+      naranja: 'naranja',
+      rosado: 'rosado',
+      rosada: 'rosado',
+      rosa: 'rosado',
+      morado: 'morado',
+      morada: 'morado',
+      celeste: 'celeste',
+      beige: 'beige',
+      cafe: 'cafe',
+      marron: 'cafe',
+      plateado: 'plata',
+      plateada: 'plata',
+      plata: 'plata',
+      dorado: 'dorado',
+      dorada: 'dorado',
+      transparente: 'transparente',
+      cristal: 'transparente',
+    },
+  },
+  ageGroup: {
+    terms: {
+      adulto: 'adulto',
+      adultos: 'adulto',
+      nino: 'nino',
+      ninos: 'nino',
+      infantil: 'nino',
+      infantiles: 'nino',
+      pediatrico: 'nino',
+      pediatrica: 'nino',
+      junior: 'nino',
+      bebe: 'bebe',
+      bebes: 'bebe',
+    },
+  },
+  dietVariant: {
+    defaultWhenMissing: 'regular',
+    terms: {
+      light: 'light',
+      zero: 'zero',
+      cero: 'zero',
+      diet: 'diet',
+      dietetico: 'diet',
+      dietetica: 'diet',
+      sin_azucar: 'sin_azucar',
+      regular: 'regular',
+      normal: 'regular',
+      clasico: 'regular',
+      clasica: 'regular',
+      original: 'regular',
+    },
+  },
+  flavor: {
+    terms: {
+      fresa: 'fresa',
+      frutilla: 'fresa',
+      vainilla: 'vainilla',
+      chocolate: 'chocolate',
+      choco: 'chocolate',
+      limon: 'limon',
+      lima: 'lima',
+      naranja: 'naranja',
+      uva: 'uva',
+      manzana: 'manzana',
+      pina: 'pina',
+      mango: 'mango',
+      sandia: 'sandia',
+      coco: 'coco',
+      menta: 'menta',
+      canela: 'canela',
+      caramelo: 'caramelo',
+      mora: 'mora',
+      cereza: 'cereza',
+      durazno: 'durazno',
+      melocoton: 'durazno',
+      pera: 'pera',
+      banano: 'banano',
+      platano: 'banano',
+      maracuya: 'maracuya',
+      tamarindo: 'tamarindo',
+      jamaica: 'jamaica',
+      horchata: 'horchata',
+      cafe: 'cafe',
+      natural: 'natural',
+      queso: 'queso',
+      pollo: 'pollo',
+      res: 'res',
+      cerdo: 'cerdo',
+      picante: 'picante',
+    },
+  },
+};
+
+function singularizeEs(word: string): string {
+  if (word.length > 4 && /(?:r|l|n|d|z|j)es$/.test(word)) {
+    return word.slice(0, -2);
+  }
+  if (
+    word.length > 3 &&
+    word.endsWith('s') &&
+    !word.endsWith('ss') &&
+    !word.endsWith('is') &&
+    !word.endsWith('us') &&
+    !word.endsWith('es')
+  ) {
+    return word.slice(0, -1);
+  }
+  if (word.length > 4 && word.endsWith('es') && /[aeiou]es$/.test(word) === false) {
+    // Ej.: llaves -> llave, cables -> cable, bases -> base
+    if (/(?:v|l|b|c|g|t|p|m)es$/.test(word)) {
+      return word.slice(0, -1);
+    }
+  }
+  return word;
+}
+
+function parseNumberOrFraction(raw: string): number | null {
+  const s = raw.trim();
+  const mixed = s.match(/^(\d+)\s+(\d+)\s*\/\s*(\d+)$/);
+  if (mixed) {
+    const whole = Number(mixed[1]);
+    const num = Number(mixed[2]);
+    const den = Number(mixed[3]);
+    if (den > 0) return whole + num / den;
+    return null;
+  }
+  const frac = s.match(/^(\d+)\s*\/\s*(\d+)$/);
+  if (frac) {
+    const num = Number(frac[1]);
+    const den = Number(frac[2]);
+    if (den > 0) return num / den;
+    return null;
+  }
+  const dec = Number(s);
+  return Number.isFinite(dec) ? dec : null;
+}
+
+function canonicalNumKey(n: number): string {
+  return String(Math.round(n * 10000) / 10000);
+}
+
+function createEmptyMeasures(): ExtractedMeasures {
+  const classes = {} as Record<MeasureClass, Map<string, string>>;
+  for (const cls of ALL_MEASURE_CLASSES) {
+    classes[cls] = new Map<string, string>();
+  }
+  return { classes, looseNums: new Set<string>() };
+}
+
+function consumeMatches(
+  text: string,
+  regex: RegExp,
+  onMatch: (match: RegExpExecArray) => void,
+): string {
+  let out = '';
+  let lastIndex = 0;
+  let m: RegExpExecArray | null;
+  regex.lastIndex = 0;
+  while ((m = regex.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      regex.lastIndex++;
+      continue;
+    }
+    onMatch(m);
+    out += text.slice(lastIndex, m.index) + ' ';
+    lastIndex = m.index + m[0].length;
+  }
+  out += text.slice(lastIndex);
+  return out;
+}
+
+/**
+ * Extrae y normaliza medidas por clase desde el texto crudo (conservando " y ° antes de limpiar).
+ * Orden estricto:
+ * 1. Ángulos (90°, x 90°, (1/2")X90, CODO ... X90) — antes de dims para no confundir X90 con A X B.
+ * 2. Dimensiones A X B (2 X 4, 4X4, 1/2 X 3/4).
+ * 3. Eléctricas (W, V, A).
+ * 4. Métricas e imperiales con unidad (mm/cm/m, mg/g/kg, lb/oz, ml/l, gal).
+ * 5. Tamaño de paquete (10 PCS, 1 pieza, (100UND), X100).
+ * 6. Pulgadas y fracciones (2 1/2", 2 1/2, 1/2", 3/4, 18").
+ * 7. Números sueltos o códigos con dígitos restantes (600, 1200, KY715R).
+ */
+export function extractMeasures(rawText: string): ExtractedMeasures {
+  const result = createEmptyMeasures();
+  if (!rawText) return result;
+
+  const withoutTariff = rawText.replace(/\s*---\s*\d{4}(?:\.\d{2})+\s*$/g, ' ');
+  let work = stripDiacritics(withoutTariff)
+    .toLowerCase()
+    .replace(/[“”″]/g, '"')
+    .replace(/[º]/g, '°');
+
+  // 1a. Ángulos explícitos con ° o "grados" (opcionalmente precedidos de x)
+  work = consumeMatches(
+    work,
+    /(?:[x×]\s*)?(\d+(?:\.\d+)?)\s*(?:°|grados?)(?![a-z0-9])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.angle.set(canonicalNumKey(val), `${m[1]}°`);
+      }
+    },
+  );
+
+  // 1b. Ángulos pegados a X después de paréntesis (ej. (1/2")X90) o sin número a la izquierda (ej. CODO X90)
+  work = consumeMatches(
+    work,
+    /(?<=\))\s*[x×]\s*(\d+(?:\.\d+)?)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.angle.set(canonicalNumKey(val), `${m[1]}°`);
+      }
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?:(?<=^)|(?<=[^0-9"\s]\s+)|(?<=[^0-9"\s]))[x×](45|90|22\.5|30|60|180)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.angle.set(canonicalNumKey(val), `${m[1]}°`);
+      }
+    },
+  );
+
+  // 2. Dimensiones A X B (2 X 4, 4X4, 1/2 X 3/4)
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|pulg\.?)?\s*[x×]\s*(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(?:"|pulg\.?)?(?![a-z0-9/°])/g,
+    (m) => {
+      const a = parseNumberOrFraction(m[1]);
+      const b = parseNumberOrFraction(m[2]);
+      if (a != null && b != null && a > 0 && b > 0) {
+        const pair = [a, b].sort((x, y) => x - y);
+        const key = `${canonicalNumKey(pair[0])}x${canonicalNumKey(pair[1])}`;
+        result.classes.dims.set(key, `${m[1].trim()} × ${m[2].trim()}`);
+      }
+    },
+  );
+
+  // 3. Clases eléctricas: W, V, A y concentración (%)
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(?:watts?|w)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.power_w.set(canonicalNumKey(val), `${m[1]}W`);
+      }
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(?:volts?|voltios?|vac|vdc|v)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.voltage_v.set(canonicalNumKey(val), `${m[1]}V`);
+      }
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)(?:a(?![a-z0-9/])|\s+(?:amps?|amperios?)(?![a-z0-9/]))/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.current_a.set(canonicalNumKey(val), `${m[1]}A`);
+      }
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*%/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.concentration_pct.set(canonicalNumKey(val), `${m[1]}%`);
+      }
+    },
+  );
+
+  // 4. Peso, volumen y longitud (métrico e imperial, sin convertir entre sistemas)
+  // Primero fl oz para que no se confunda con oz de peso
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(?:fl\.?\s*oz|onzas?\s+fluidas?)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.imperial_vol.set(canonicalNumKey(val), `${m[1]} fl oz`);
+      }
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\s+\d+\/\d+|\/\d+|\.\d+)?)\s*(gal(?:ones?|on)?|gln?|gl)(?![a-z0-9/])/g,
+    (m) => {
+      const val = parseNumberOrFraction(m[1]);
+      if (val != null && val > 0) {
+        // 1 gal = 128 fl oz dentro de volumen imperial
+        result.classes.imperial_vol.set(
+          canonicalNumKey(val * 128),
+          `${m[1].trim()} gal`,
+        );
+      }
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(mm|cm|mts?|metros?|m)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      const u = m[2];
+      if (!Number.isFinite(val) || val <= 0) return;
+      const mult = u === 'mm' ? 1 : u === 'cm' ? 10 : 1000;
+      result.classes.metric_len.set(canonicalNumKey(val * mult), `${m[1]} ${u}`);
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(mcg|mg|gramos?|grs?|gr|g|kgs?|kilos?)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      const u = m[2];
+      if (!Number.isFinite(val) || val <= 0) return;
+      const mult =
+        u === 'mcg'
+          ? 0.001
+          : u === 'mg'
+            ? 1
+            : u.startsWith('k')
+              ? 1_000_000
+              : 1000;
+      result.classes.metric_mass.set(canonicalNumKey(val * mult), `${m[1]} ${u}`);
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(lbs?|libras?|oz|onzas?)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      const u = m[2];
+      if (!Number.isFinite(val) || val <= 0) return;
+      const mult = u.startsWith('l') ? 16 : 1; // normalizado a oz
+      result.classes.imperial_mass.set(canonicalNumKey(val * mult), `${m[1]} ${u}`);
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(ml|cc|lts?|litros?|l)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      const u = m[2];
+      if (!Number.isFinite(val) || val <= 0) return;
+      const mult = u === 'ml' || u === 'cc' ? 1 : 1000;
+      result.classes.metric_vol.set(canonicalNumKey(val * mult), `${m[1]} ${u}`);
+    },
+  );
+
+  // 5. Tamaño de paquete y conteo de farmacia: 10 PCS, (100UND), 1 pieza, 30 TAB, 60 CAPS, X30, X100
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+)\s*(pcs|pzas?|piezas?|unds?|unids?|unidades?|tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|sobres?|ampollas?)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.pack.set(canonicalNumKey(val), `${val} ${m[2]}`);
+      }
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9"])[x×]\s*(\d+)(?![a-z0-9/])/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.pack.set(canonicalNumKey(val), `x${val}`);
+      }
+    },
+  );
+
+  // 5b. Tallas de ropa y calzado (después de métricas para no confundir "2 L" ni "6 M")
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(?:talla|talle|size|calzado)\s*(?:no\.?|n°|#)?\s*(xxxs|xxs|xs|s|m|l|xl|xxl|xxxl|2xl|3xl|\d{1,2}(?:\.5)?)(?![a-z0-9/])/g,
+    (m) => {
+      const rawSize = m[1].toLowerCase();
+      const canon = rawSize === '2xl' ? 'xxl' : rawSize === '3xl' ? 'xxxl' : rawSize;
+      result.classes.size.set(canon, `Talla ${canon.toUpperCase()}`);
+    },
+  );
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/.-])(xxs|xs|s|m|l|xl|xxl|xxxl|2xl|3xl)(?![a-z0-9/.-])/g,
+    (m) => {
+      const rawSize = m[1].toLowerCase();
+      const canon = rawSize === '2xl' ? 'xxl' : rawSize === '3xl' ? 'xxxl' : rawSize;
+      result.classes.size.set(canon, `Talla ${canon.toUpperCase()}`);
+    },
+  );
+
+  // 6a. Mixtos en pulgadas/fracciones (2 1/2", 2 1/2) — antes que fracciones simples y enteros
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+)\s+(\d+)\s*\/\s*(\d+)\s*(?:"|pulg(?:adas?)?\.?)?(?![a-z0-9/])/g,
+    (m) => {
+      const whole = Number(m[1]);
+      const num = Number(m[2]);
+      const den = Number(m[3]);
+      if (den > 0) {
+        const val = whole + num / den;
+        result.classes.inch.set(canonicalNumKey(val), `${whole} ${num}/${den}"`);
+      }
+    },
+  );
+
+  // 6b. Fracciones simples (1/2, 3/4", 1/4, 1/8)
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+)\s*\/\s*(\d+)\s*(?:"|pulg(?:adas?)?\.?)?(?![a-z0-9/])/g,
+    (m) => {
+      const num = Number(m[1]);
+      const den = Number(m[2]);
+      if (den > 0) {
+        const val = num / den;
+        const hasQuote = m[0].includes('"') || m[0].includes('pulg');
+        result.classes.inch.set(
+          canonicalNumKey(val),
+          hasQuote ? `${num}/${den}"` : `${num}/${den}`,
+        );
+      }
+    },
+  );
+
+  // 6c. Números sueltos con comilla o pulg (2", 9", 18", 22")
+  work = consumeMatches(
+    work,
+    /(?<![a-z0-9/])(\d+(?:\.\d+)?)\s*(?:"|pulg(?:adas?)?\.?(?![a-z0-9/]))/g,
+    (m) => {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > 0) {
+        result.classes.inch.set(canonicalNumKey(val), `${m[1]}"`);
+      }
+    },
+  );
+
+  // 7. Números sueltos o códigos alfanuméricos con dígitos restantes (600, 1200, KY715R)
+  const remainingTokens = work
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0 && /\d/.test(t));
+
+  for (const tok of remainingTokens) {
+    result.looseNums.add(tok);
+  }
+
+  return result;
+}
+
+interface MeasureComparison {
+  status: 'OK' | 'UNKNOWN' | 'CONFLICT';
+  matchedLabels: string[];
+}
+
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const k of a) {
+    if (!b.has(k)) return false;
+  }
+  return true;
+}
+
+function compareMeasures(
+  lineM: ExtractedMeasures,
+  prodM: ExtractedMeasures,
+): MeasureComparison {
+  const matchedLabels: string[] = [];
+
+  for (const cls of ALL_MEASURE_CLASSES) {
+    const aMap = lineM.classes[cls];
+    const bMap = prodM.classes[cls];
+    if (aMap.size > 0 && bMap.size > 0) {
+      const aKeys = new Set(aMap.keys());
+      const bKeys = new Set(bMap.keys());
+      if (!setsEqual(aKeys, bKeys)) {
+        return { status: 'CONFLICT', matchedLabels: [] };
+      }
+      for (const label of aMap.values()) {
+        matchedLabels.push(label);
+      }
+    }
+  }
+
+  // Conflicto de números sueltos / códigos con dígitos (382d #3):
+  // si ambos lados traen números restantes y NO coincide ninguno, es conflicto.
+  if (lineM.looseNums.size > 0 && prodM.looseNums.size > 0) {
+    let anyMatch = false;
+    for (const num of lineM.looseNums) {
+      if (prodM.looseNums.has(num)) {
+        anyMatch = true;
+        break;
+      }
+    }
+    if (!anyMatch) {
+      return { status: 'CONFLICT', matchedLabels: [] };
+    }
+  }
+
+  if (matchedLabels.length > 0) {
+    return { status: 'OK', matchedLabels };
+  }
+  return { status: 'UNKNOWN', matchedLabels: [] };
+}
+
+/**
+ * 382d — Tipo de producto obligatorio multi-rubro:
+ * Toma el primer token alfabético significativo excluyendo stopwords, envases genéricos
+ * (salvo "caja" cuando es el producto mismo, ej. "CAJA 2 X 4 PVC", y no "CAJA DE..."/"CAJA X100")
+ * y materiales/características genéricas (GENERIC_MATERIAL_AND_FEATURE_WORDS).
+ */
+function extractPrimaryWord(normText: string): string | null {
+  const words = normText
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let fallback: string | null = null;
+
+  for (let i = 0; i < words.length; i++) {
+    const rawW = words[i];
+    if (!/^[a-z]+$/.test(rawW)) continue;
+    if (SPANISH_STOPWORDS.has(rawW)) continue;
+    if (rawW.length < 3) continue;
+    const sing = singularizeEs(rawW);
+
+    if (
+      GENERIC_MATERIAL_AND_FEATURE_WORDS.has(rawW) ||
+      GENERIC_MATERIAL_AND_FEATURE_WORDS.has(sing)
+    ) {
+      if (!fallback) fallback = sing;
+      continue;
+    }
+
+    const isPackaging =
+      GENERIC_PACKAGING_WORDS.has(rawW) || GENERIC_PACKAGING_WORDS.has(sing);
+    if (isPackaging) {
+      const nextTok = words[i + 1] || '';
+      const isCajaAsProduct =
+        i === 0 &&
+        sing === 'caja' &&
+        nextTok !== 'de' &&
+        nextTok !== 'del' &&
+        nextTok !== 'con' &&
+        !/^x\d+$/.test(nextTok);
+      if (!isCajaAsProduct) {
+        if (!fallback) fallback = sing;
+        continue;
+      }
+    }
+
+    return sing;
+  }
+
+  return fallback;
+}
+
+function extractSignificantTokens(normText: string): Set<string> {
+  const set = new Set<string>();
+  const rawTokens = normText
+    .replace(/[^a-z0-9/]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  for (const tok of rawTokens) {
+    if (tok.length < 2 && !/^\d+$/.test(tok)) continue;
+    if (SPANISH_STOPWORDS.has(tok)) continue;
+    if (/^[a-z]+$/.test(tok)) {
+      set.add(singularizeEs(tok));
+    } else {
+      set.add(tok);
+    }
+  }
+  return set;
+}
+
+function extractVariantValues(normText: string): Map<string, Set<string>> {
+  const result = new Map<string, Set<string>>();
+  const phraseNorm = normText.replace(/\bsin\s+azucar\b/g, 'sin_azucar');
+  const words = phraseNorm
+    .replace(/[^a-z0-9_]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  for (const [groupName, cfg] of Object.entries(EXCLUSIVE_VARIANT_GROUPS)) {
+    for (const w of words) {
+      const canon = cfg.terms[w];
+      if (canon) {
+        let s = result.get(groupName);
+        if (!s) {
+          s = new Set<string>();
+          result.set(groupName, s);
+        }
+        s.add(canon);
+      }
+    }
+  }
+  return result;
+}
+
+function hasVariantConflict(
+  varsA: Map<string, Set<string>>,
+  varsB: Map<string, Set<string>>,
+): boolean {
+  for (const [groupName, cfg] of Object.entries(EXCLUSIVE_VARIANT_GROUPS)) {
+    const rawA = varsA.get(groupName);
+    const rawB = varsB.get(groupName);
+
+    const setA =
+      rawA && rawA.size > 0
+        ? rawA
+        : cfg.defaultWhenMissing && rawB && rawB.size > 0
+          ? new Set([cfg.defaultWhenMissing])
+          : null;
+    const setB =
+      rawB && rawB.size > 0
+        ? rawB
+        : cfg.defaultWhenMissing && rawA && rawA.size > 0
+          ? new Set([cfg.defaultWhenMissing])
+          : null;
+
+    if (!setA || !setB) continue;
+
+    let overlap = false;
+    for (const v of setA) {
+      if (setB.has(v)) {
+        overlap = true;
+        break;
+      }
+    }
+    if (!overlap) return true;
+  }
+  return false;
+}
+
+function formatLineNumberListEs(nums: number[]): string {
+  const sorted = [...nums].sort((a, b) => a - b);
+  if (sorted.length <= 1) return sorted.join('');
+  if (sorted.length === 2) return `${sorted[0]} y ${sorted[1]}`;
+  return `${sorted.slice(0, -1).join(', ')} y ${sorted[sorted.length - 1]}`;
+}
+
 interface IndexedProduct {
   product: CatalogProductItem;
   normName: string;
   tokens: Set<string>;
-  numTokens: Set<string>;
+  significantTokens: Set<string>;
+  measures: ExtractedMeasures;
+  variants: Map<string, Set<string>>;
   bigrams: Map<string, number>;
   bigramSize: number;
 }
@@ -514,7 +1399,8 @@ interface IndexedProduct {
  * 1. Código aprendido del proveedor (ignorando si apunta a producto inactivo)
  * 2. Código de barras (presentación o producto)
  * 3. Código interno / SKU (presentación o producto)
- * 4. Nombre parecido en memoria (top 3 con puntaje, nunca autoasigna)
+ * 4. Nombre parecido en memoria (reglas estrictas 382d: tipo de producto, medidas por clase,
+ *    variantes excluyentes, números sueltos, UNKNOWN estricto y top 3 sin autoasignar)
  */
 export function matchInvoiceLinesWithCatalog(params: {
   rawLines: RawAiInvoiceLine[];
@@ -522,7 +1408,7 @@ export function matchInvoiceLinesWithCatalog(params: {
   activeProducts: CatalogProductItem[];
   learnedCodes: LearnedCodeEntry[];
   businessTracksBatches: boolean;
-}): MatchedInvoiceLine[] {
+}): MatchInvoiceLinesResult {
   const { rawLines, lineCosts, activeProducts, learnedCodes, businessTracksBatches } = params;
 
   const productById = new Map<string, CatalogProductItem>();
@@ -556,7 +1442,9 @@ export function matchInvoiceLinesWithCatalog(params: {
     const normName = normalizeTextForMatch(prod.name);
     const tokList = tokenize(normName);
     const tokens = new Set(tokList);
-    const numTokens = new Set(tokList.filter((t) => /\d/.test(t)));
+    const significantTokens = extractSignificantTokens(normName);
+    const measures = extractMeasures(prod.name);
+    const variants = extractVariantValues(normName);
     const bigrams = buildBigrams(normName);
     const bigramSize = Array.from(bigrams.values()).reduce((a, b) => a + b, 0);
 
@@ -564,7 +1452,9 @@ export function matchInvoiceLinesWithCatalog(params: {
       product: prod,
       normName,
       tokens,
-      numTokens,
+      significantTokens,
+      measures,
+      variants,
       bigrams,
       bigramSize,
     });
@@ -579,7 +1469,7 @@ export function matchInvoiceLinesWithCatalog(params: {
     learnedMap.set(normCode, entry);
   }
 
-  return rawLines.map((line, index): MatchedInvoiceLine => {
+  const matchedLines = rawLines.map((line, index): MatchedInvoiceLine => {
     const cost = lineCosts[index];
     const normSupplierCode = normalizeSupplierCode(line.supplierCode);
     const normBarcode = line.barcode?.trim().toUpperCase() || null;
@@ -662,13 +1552,17 @@ export function matchInvoiceLinesWithCatalog(params: {
       }
     }
 
-    // 4. Nombre parecido (solo sugerencias, top 3 con puntaje, nunca autoasigna)
+    // 4. Nombre parecido estricto (382d: solo sugerencias, top 3 con puntaje, nunca autoasigna)
     if (!matchedProduct && indexedProducts.length > 0) {
-      const normDesc = normalizeTextForMatch(line.description || '');
+      const rawDesc = line.description || '';
+      const normDesc = normalizeTextForMatch(rawDesc);
       if (normDesc.length >= 2) {
+        const descPrimaryWord = extractPrimaryWord(normDesc);
         const descTokensList = tokenize(normDesc);
         const descTokens = new Set(descTokensList);
-        const descNumTokens = new Set(descTokensList.filter((t) => /\d/.test(t)));
+        const descSignificantTokens = extractSignificantTokens(normDesc);
+        const descMeasures = extractMeasures(rawDesc);
+        const descVariants = extractVariantValues(normDesc);
         const descBigrams = buildBigrams(normDesc);
         const descBgSize = Array.from(descBigrams.values()).reduce((a, b) => a + b, 0);
 
@@ -677,6 +1571,23 @@ export function matchInvoiceLinesWithCatalog(params: {
         for (const item of indexedProducts) {
           if (!item.normName) continue;
 
+          // 4a. Tipo de producto obligatorio (382d): primer token significativo (sin envases/materiales/características)
+          if (descPrimaryWord && !item.significantTokens.has(descPrimaryWord)) {
+            continue;
+          }
+
+          // 4b. Variantes/colores/sabores/diet/edad mutuamente excluyentes -> descartar
+          if (hasVariantConflict(descVariants, item.variants)) {
+            continue;
+          }
+
+          // 4c. Comparar medidas solo dentro de la misma clase + conflicto de números sueltos
+          const measureComp = compareMeasures(descMeasures, item.measures);
+          if (measureComp.status === 'CONFLICT') {
+            continue;
+          }
+
+          // 4d. Puntaje base de similitud
           let commonTokens = 0;
           for (const tok of descTokens) {
             if (item.tokens.has(tok)) commonTokens++;
@@ -695,29 +1606,47 @@ export function matchInvoiceLinesWithCatalog(params: {
             item.bigramSize,
           );
 
-          let score = jaccard * 0.45 + containment * 0.25 + dice * 0.3;
+          const baseScore = jaccard * 0.45 + containment * 0.25 + dice * 0.3;
 
-          // Pequeño bono o penalización por coincidencia de medidas numéricas (ej. 1/2, 100, 280ml)
-          if (descNumTokens.size > 0 && item.numTokens.size > 0) {
-            let numMatch = 0;
-            for (const nt of descNumTokens) {
-              if (item.numTokens.has(nt)) numMatch++;
+          if (measureComp.status === 'OK') {
+            const finalScore = Math.min(1, baseScore + 0.08);
+            if (finalScore >= INVOICE_MATCH_MIN_SCORE_OK) {
+              scored.push({
+                productId: item.product.id,
+                name: item.product.name,
+                sku: item.product.sku,
+                barcode: item.product.barcode,
+                score: round2(finalScore),
+                measureCheck: 'OK',
+                note: `Misma medida: ${measureComp.matchedLabels.join(', ')}`,
+              });
             }
-            if (numMatch > 0) {
-              score = Math.min(1, score + 0.08);
-            } else {
-              score = Math.max(0, score - 0.08);
+          } else {
+            // 382d #5: UNKNOWN estricto -> >= 2 tokens significativos en común (salvo descripciones cortas de 1-2 tokens) + puntaje base >= 0.55 + tope 0.69
+            let commonSignificant = 0;
+            for (const tok of descSignificantTokens) {
+              if (item.significantTokens.has(tok)) commonSignificant++;
             }
-          }
+            const isShortDesc = descSignificantTokens.size <= 2;
+            const passesTokenCount =
+              isShortDesc ||
+              commonSignificant >= INVOICE_MATCH_MIN_COMMON_TOKENS_UNKNOWN;
 
-          if (score >= 0.42) {
-            scored.push({
-              productId: item.product.id,
-              name: item.product.name,
-              sku: item.product.sku,
-              barcode: item.product.barcode,
-              score: round2(score),
-            });
+            if (
+              passesTokenCount &&
+              baseScore >= INVOICE_MATCH_MIN_BASE_SCORE_UNKNOWN
+            ) {
+              const cappedScore = Math.min(INVOICE_MATCH_MAX_SCORE_UNKNOWN, baseScore);
+              scored.push({
+                productId: item.product.id,
+                name: item.product.name,
+                sku: item.product.sku,
+                barcode: item.product.barcode,
+                score: round2(cappedScore),
+                measureCheck: 'UNKNOWN',
+                note: 'No se pudo comparar la medida',
+              });
+            }
           }
         }
 
@@ -756,6 +1685,55 @@ export function matchInvoiceLinesWithCatalog(params: {
       presentationName: matchedPres ? matchedPres.name : null,
       conversionFactor: matchedPres ? matchedPres.factor : 1,
       candidates,
+      sharedCandidateWith: [],
     };
   });
+
+  // 5. Detección de candidatos compartidos entre líneas y MATCHED por códigos distintos (382d #3)
+  const warnings: string[] = [];
+
+  const suggestedByTopProduct = new Map<string, number[]>();
+  const matchedByProduct = new Map<string, { lineNumbers: number[]; distinctCodes: Set<string> }>();
+
+  for (const line of matchedLines) {
+    if (line.matchStatus === 'SUGGESTED' && line.candidates.length > 0) {
+      const topPid = line.candidates[0].productId;
+      const arr = suggestedByTopProduct.get(topPid) || [];
+      arr.push(line.lineNumber);
+      suggestedByTopProduct.set(topPid, arr);
+    } else if (line.matchStatus === 'MATCHED' && line.productId) {
+      const entry = matchedByProduct.get(line.productId) || {
+        lineNumbers: [],
+        distinctCodes: new Set<string>(),
+      };
+      entry.lineNumbers.push(line.lineNumber);
+      const normCode = normalizeSupplierCode(line.supplierCode || line.barcode);
+      if (normCode) entry.distinctCodes.add(normCode);
+      matchedByProduct.set(line.productId, entry);
+    }
+  }
+
+  for (const lineNums of suggestedByTopProduct.values()) {
+    if (lineNums.length >= 2) {
+      for (const ln of lineNums) {
+        const target = matchedLines[ln - 1];
+        if (target) {
+          target.sharedCandidateWith = lineNums.filter((other) => other !== ln);
+        }
+      }
+      warnings.push(
+        `Las líneas ${formatLineNumberListEs(lineNums)} sugieren el mismo producto. Revisá que no sean medidas o variantes distintas.`,
+      );
+    }
+  }
+
+  for (const info of matchedByProduct.values()) {
+    if (info.lineNumbers.length >= 2 && info.distinctCodes.size >= 2) {
+      warnings.push(
+        `Las líneas ${formatLineNumberListEs(info.lineNumbers)} quedaron emparejadas al mismo producto por códigos distintos. Revisá que no sean medidas o variantes distintas.`,
+      );
+    }
+  }
+
+  return { lines: matchedLines, warnings };
 }
