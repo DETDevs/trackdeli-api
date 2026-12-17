@@ -80,11 +80,14 @@ export class PurchasesController {
     @UploadedFiles() files: UploadedInvoiceFilesMap | undefined,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Query('supplierId') qSupplierId?: string,
+    @Body('supplierId') bodySupplierId?: string,
   ) {
     return this.invoiceScanService.scanInvoice(
       files,
       resolveBusinessId(user, qBid),
       user.sub,
+      qSupplierId || bodySupplierId,
     );
   }
 
