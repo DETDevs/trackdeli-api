@@ -6,7 +6,7 @@
 export interface InvoiceFileInput {
   buffer: Buffer;
   mimeType: string;
-  detectedPages: number;
+  detectedPages?: number;
 }
 
 export interface RawAiInvoiceLine {
@@ -61,7 +61,7 @@ export interface InvoiceReaderOutput {
 
 export interface InvoiceReader {
   readonly providerName: string;
-  read(file: InvoiceFileInput): Promise<InvoiceReaderOutput>;
+  read(files: InvoiceFileInput[]): Promise<InvoiceReaderOutput>;
 }
 
 export const RETRYABLE_INVOICE_AI_ERROR_CODES = new Set([
