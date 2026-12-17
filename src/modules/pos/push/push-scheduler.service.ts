@@ -26,6 +26,7 @@ import {
   PUSH_MORNING_CRON_LOCK_ID,
   PushCategory,
 } from './push.constants';
+import { withDedicatedTryAdvisoryLock } from '../../../common/utils/advisory-lock.util';
 import { PushService } from './push.service';
 
 export interface SchedulerRunSummary {
@@ -150,42 +151,44 @@ export class PushSchedulerService {
       errors: 0,
     };
 
-    const lockRows = await this.prisma.$queryRaw<{ locked: boolean }[]>`
-      SELECT pg_try_advisory_lock(${PUSH_MORNING_CRON_LOCK_ID}::int) AS locked
-    `;
-    if (!lockRows[0]?.locked) {
+    const lockRun = await withDedicatedTryAdvisoryLock(
+      {
+        lockId: PUSH_MORNING_CRON_LOCK_ID,
+        jobName: 'PushSchedulerService.runMorningAlerts',
+        logger: this.logger,
+      },
+      async () => {
+        // 300f: retención de 60 días del historial de avisos bajo el mismo candado de las 8:00 AM
+        await this.pushService.cleanupOldUserNotifications();
+
+        const todayManagua = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
+        summary.dateManagua = todayManagua;
+
+        await this.iterateActivePosBusinesses(
+          async (businessId) => {
+            await this.checkExpiringBatches(businessId, todayManagua, summary);
+            await this.checkCreditDueTomorrow(businessId, todayManagua, summary);
+            await this.checkCreditNewlyOverdue(businessId, todayManagua, summary);
+            await this.checkPayablesDueSoon(businessId, todayManagua, summary);
+            await this.checkSubscriptionDueIn3Days(businessId, referenceDate, summary);
+          },
+          summary,
+          targetBusinessIds,
+        );
+
+        this.logger.log(
+          `[PushSchedulerService] Tarea 8:00 AM (${todayManagua}) completada: negocios=${summary.businessesProcessed}, errores=${summary.errors}`,
+        );
+        return summary;
+      },
+    );
+
+    if (!lockRun.acquired) {
       summary.skipped = 'LOCK_HELD_BY_ANOTHER_INSTANCE';
       return summary;
     }
 
-    try {
-      // 300f: retención de 60 días del historial de avisos bajo el mismo candado de las 8:00 AM
-      await this.pushService.cleanupOldUserNotifications();
-
-      const todayManagua = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
-      summary.dateManagua = todayManagua;
-
-      await this.iterateActivePosBusinesses(
-        async (businessId) => {
-          await this.checkExpiringBatches(businessId, todayManagua, summary);
-          await this.checkCreditDueTomorrow(businessId, todayManagua, summary);
-          await this.checkCreditNewlyOverdue(businessId, todayManagua, summary);
-          await this.checkPayablesDueSoon(businessId, todayManagua, summary);
-          await this.checkSubscriptionDueIn3Days(businessId, referenceDate, summary);
-        },
-        summary,
-        targetBusinessIds,
-      );
-
-      this.logger.log(
-        `[PushSchedulerService] Tarea 8:00 AM (${todayManagua}) completada: negocios=${summary.businessesProcessed}, errores=${summary.errors}`,
-      );
-      return summary;
-    } finally {
-      await this.prisma.$executeRaw`
-        SELECT pg_advisory_unlock(${PUSH_MORNING_CRON_LOCK_ID}::int)
-      `.catch(() => {});
-    }
+    return lockRun.result;
   }
 
   /**
@@ -505,61 +508,63 @@ export class PushSchedulerService {
       return summary;
     }
 
-    const lockRows = await this.prisma.$queryRaw<{ locked: boolean }[]>`
-      SELECT pg_try_advisory_lock(${PUSH_EVENING_CRON_LOCK_ID}::int) AS locked
-    `;
-    if (!lockRows[0]?.locked) {
+    const lockRun = await withDedicatedTryAdvisoryLock(
+      {
+        lockId: PUSH_EVENING_CRON_LOCK_ID,
+        jobName: 'PushSchedulerService.runEveningSummary',
+        logger: this.logger,
+      },
+      async () => {
+        const todayManagua = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
+        summary.dateManagua = todayManagua;
+
+        await this.iterateActivePosBusinesses(
+          async (businessId) => {
+            // Reutiliza los mismos números del reporte oficial del API (ReportsService.getSalesSummary)
+            const report = await this.reportsService.getSalesSummary(
+              businessId,
+              undefined,
+              todayManagua,
+              todayManagua,
+            );
+            const totalSales = Number(report?.totalSales || 0);
+            const totalRevenue = Number(report?.totalRevenue || 0);
+
+            const salesLabel = totalSales === 1 ? 'venta' : 'ventas';
+            const body = `Hoy: C$ ${this.formatMoney(totalRevenue)} en ${totalSales} ${salesLabel}`;
+
+            const res = await this.pushService.send({
+              businessId,
+              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+              category: PushCategory.RESUMEN_DIA,
+              title: 'Resumen del día',
+              body,
+              data: {
+                category: PushCategory.RESUMEN_DIA,
+                screen: 'reports_daily',
+                id: todayManagua,
+              },
+              dedupeKey: `resumen_dia:${businessId}:${todayManagua}`,
+              dedupeWindowMinutes: 1440,
+            });
+            this.trackResult(summary, PushCategory.RESUMEN_DIA, res);
+          },
+          summary,
+          targetBusinessIds,
+        );
+
+        this.logger.log(
+          `[PushSchedulerService] Resumen diario 20:00 (${todayManagua}) completado: negocios=${summary.businessesProcessed}, errores=${summary.errors}`,
+        );
+        return summary;
+      },
+    );
+
+    if (!lockRun.acquired) {
       summary.skipped = 'LOCK_HELD_BY_ANOTHER_INSTANCE';
       return summary;
     }
 
-    try {
-      const todayManagua = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
-      summary.dateManagua = todayManagua;
-
-      await this.iterateActivePosBusinesses(
-        async (businessId) => {
-          // Reutiliza los mismos números del reporte oficial del API (ReportsService.getSalesSummary)
-          const report = await this.reportsService.getSalesSummary(
-            businessId,
-            undefined,
-            todayManagua,
-            todayManagua,
-          );
-          const totalSales = Number(report?.totalSales || 0);
-          const totalRevenue = Number(report?.totalRevenue || 0);
-
-          const salesLabel = totalSales === 1 ? 'venta' : 'ventas';
-          const body = `Hoy: C$ ${this.formatMoney(totalRevenue)} en ${totalSales} ${salesLabel}`;
-
-          const res = await this.pushService.send({
-            businessId,
-            roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
-            category: PushCategory.RESUMEN_DIA,
-            title: 'Resumen del día',
-            body,
-            data: {
-              category: PushCategory.RESUMEN_DIA,
-              screen: 'reports_daily',
-              id: todayManagua,
-            },
-            dedupeKey: `resumen_dia:${businessId}:${todayManagua}`,
-            dedupeWindowMinutes: 1440,
-          });
-          this.trackResult(summary, PushCategory.RESUMEN_DIA, res);
-        },
-        summary,
-        targetBusinessIds,
-      );
-
-      this.logger.log(
-        `[PushSchedulerService] Resumen diario 20:00 (${todayManagua}) completado: negocios=${summary.businessesProcessed}, errores=${summary.errors}`,
-      );
-      return summary;
-    } finally {
-      await this.prisma.$executeRaw`
-        SELECT pg_advisory_unlock(${PUSH_EVENING_CRON_LOCK_ID}::int)
-      `.catch(() => {});
-    }
+    return lockRun.result;
   }
 }

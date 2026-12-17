@@ -15,6 +15,24 @@ import { slugify } from '../common/utils/slug.util';
 import { traceContext } from '../common/trace-context';
 import { calculateDueDate } from '../modules/superadmin/utils/membership-billing.util';
 
+const DEFAULT_STARTUP_LOCK_TIMEOUT_MS = 60_000;
+const MIN_STARTUP_LOCK_TX_TIMEOUT_MS = 180_000;
+
+class StartupAdvisoryLockTimeoutError extends Error {
+  constructor(
+    public readonly lockId: number,
+    public readonly stepName: string,
+    public readonly lockTimeoutMs: number,
+    cause?: unknown,
+  ) {
+    const detail = cause instanceof Error ? cause.message : String(cause ?? '');
+    super(
+      `[PrismaService] Timeout esperando candado de arranque [lockId=${lockId}] en ${stepName} tras ${lockTimeoutMs}ms (55P03)${detail ? `: ${detail}` : ''}`,
+    );
+    this.name = 'StartupAdvisoryLockTimeoutError';
+  }
+}
+
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit {
   private readonly logger = new Logger(PrismaService.name);
@@ -63,7 +81,93 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
       this.logger.error(`Prisma Error: ${e.message}`);
     });
 
-    await this.ensureSchemaSynced();
+    try {
+      await this.ensureSchemaSynced();
+    } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) {
+        this.logger.error(
+          `[PrismaService] Arranque abortado por lock_timeout [lockId=${err.lockId}] en ${err.stepName}. Terminando proceso (exit 1) para conservar la versión anterior.`,
+        );
+        await this.$disconnect().catch(() => {});
+        process.exit(1);
+      }
+      throw err;
+    }
+  }
+
+  private resolveStartupLockTimeoutMs(overrideMs?: number): number {
+    if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs >= 500) {
+      return Math.floor(overrideMs);
+    }
+    const rawEnv = process.env.STARTUP_LOCK_TIMEOUT_MS;
+    if (rawEnv && rawEnv.trim()) {
+      const parsed = parseInt(rawEnv.trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 500) {
+        return parsed;
+      }
+    }
+    return DEFAULT_STARTUP_LOCK_TIMEOUT_MS;
+  }
+
+  private isPostgresLockTimeoutError(err: any): boolean {
+    const pgCode = err?.meta?.code ?? err?.code;
+    if (pgCode === '55P03') return true;
+    const msg = String(err?.message || '');
+    return /55P03|canceling statement due to lock timeout|lock timeout/i.test(msg);
+  }
+
+  /**
+   * 384a — Ejecuta un paso de arranque bajo pg_advisory_xact_lock dentro de una sola transacción.
+   * PostgreSQL libera el candado automáticamente al hacer commit o rollback en la misma conexión,
+   * eliminando cualquier fuga de candados en conexiones idle del pool.
+   */
+  private async withAdvisoryLock<T>(
+    lockId: number,
+    stepName: string,
+    fn: (tx: Prisma.TransactionClient) => Promise<T>,
+    options: {
+      critical?: boolean;
+      lockTimeoutMs?: number;
+      txTimeoutMs?: number;
+    } = {},
+  ): Promise<T | undefined> {
+    const critical = options.critical ?? true;
+    const lockTimeoutMs = this.resolveStartupLockTimeoutMs(options.lockTimeoutMs);
+    const txTimeoutMs = Math.max(
+      MIN_STARTUP_LOCK_TX_TIMEOUT_MS,
+      options.txTimeoutMs ?? MIN_STARTUP_LOCK_TX_TIMEOUT_MS,
+      lockTimeoutMs + 30_000,
+    );
+    const maxWait = Math.max(30_000, lockTimeoutMs);
+
+    try {
+      return await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`);
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${lockId})`);
+          return await fn(tx);
+        },
+        { timeout: txTimeoutMs, maxWait },
+      );
+    } catch (err: any) {
+      if (this.isPostgresLockTimeoutError(err)) {
+        if (critical) {
+          const timeoutErr = new StartupAdvisoryLockTimeoutError(
+            lockId,
+            stepName,
+            lockTimeoutMs,
+            err,
+          );
+          this.logger.error(timeoutErr.message);
+          throw timeoutErr;
+        }
+        this.logger.warn(
+          `[PrismaService] ⚠️ Timeout esperando candado de arranque [lockId=${lockId}] en ${stepName} tras ${lockTimeoutMs}ms (55P03); paso no crítico, el arranque continúa.`,
+        );
+        return undefined;
+      }
+      throw err;
+    }
   }
 
   private async ensureSchemaSynced() {
@@ -2401,6 +2505,9 @@ WHERE a."customerId" = c."id"
       await this.ensurePosPaymentsBackfilled();
       await this.ensureSalonZonesBackfilled();
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) {
+        throw err;
+      }
       this.logger.warn(`[PrismaService] Advertencia general en auto-sincronización de esquema: ${err.message}`);
     }
   }
@@ -3913,54 +4020,50 @@ WHERE a."customerId" = c."id"
   private async ensureSalesChannelsSchema(): Promise<void> {
     try {
       // 1. Candado de asesoría PostgreSQL (221001) para arranque concurrente seguro
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(221001)`);
-      try {
+      await this.withAdvisoryLock(
+        221001,
+        'ensureSalesChannelsSchema',
+        async (tx) => {
         // PosPaymentMethod enum - fuera de multi-transacción para compatibilidad Postgres
-        await this.$executeRawUnsafe(`
-          DO $$ BEGIN
-            ALTER TYPE "PosPaymentMethod" ADD VALUE IF NOT EXISTS 'PEDIDOSYA_APP';
-          EXCEPTION
-            WHEN duplicate_object THEN null;
-          END $$;
-        `);
+        await tx.$executeRawUnsafe(`ALTER TYPE "PosPaymentMethod" ADD VALUE IF NOT EXISTS 'PEDIDOSYA_APP'`);
 
         // 2. Columnas en businesses
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "deliveryChannelEnabled" BOOLEAN NOT NULL DEFAULT false`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "pedidosYaChannelEnabled" BOOLEAN NOT NULL DEFAULT false`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "deliveryDefaultFee" DOUBLE PRECISION NOT NULL DEFAULT 0`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "deliveryTaxable" BOOLEAN`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "deliveryRequireDriver" BOOLEAN NOT NULL DEFAULT false`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "pedidosYaCommissionPct" DOUBLE PRECISION NOT NULL DEFAULT 27`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "pedidosYaTaxPct" DOUBLE PRECISION NOT NULL DEFAULT 7`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "pedidosYaPriceMode" VARCHAR(30) NOT NULL DEFAULT 'MANTENER_GANANCIA'`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "pedidosYaRounding" VARCHAR(30) NOT NULL DEFAULT 'REDONDEO_1'`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "pedidosYaCapAtListPrice" BOOLEAN NOT NULL DEFAULT false`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "pedidosYaRequireOrderNumber" BOOLEAN NOT NULL DEFAULT true`,
         );
 
         // 3. Tabla pos_pedidosya_settlements
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_pedidosya_settlements" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -3982,59 +4085,59 @@ WHERE a."customerId" = c."id"
           )
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_pedidosya_settlements_businessId_depositDate_idx"
           ON "pos_pedidosya_settlements"("businessId", "depositDate");
         `);
 
         // 4. Columnas en pos_sales
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "deliveryFee" DOUBLE PRECISION NOT NULL DEFAULT 0`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "deliveryAddress" VARCHAR(300)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "deliveryPhone" VARCHAR(30)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "deliveryReference" VARCHAR(300)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "deliveryDriverId" TEXT`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "deliveryDriverName" VARCHAR(100)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaOrderNumber" VARCHAR(50)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaPaymentMode" VARCHAR(20)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaCommissionPct" DOUBLE PRECISION`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaTaxPct" DOUBLE PRECISION`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaCommissionAmount" DOUBLE PRECISION`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaTaxAmount" DOUBLE PRECISION`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaNetPayout" DOUBLE PRECISION`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaSettlementStatus" VARCHAR(20) DEFAULT 'PENDIENTE'`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "pedidosYaSettlementId" TEXT`,
         );
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (
               SELECT 1 FROM pg_constraint WHERE conname = 'pos_sales_pedidosYaSettlementId_fkey'
@@ -4046,17 +4149,17 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_sales_businessId_pedidosYaSettlementStatus_idx"
           ON "pos_sales"("businessId", "pedidosYaSettlementStatus");
         `);
 
         // Recrear índice único liberando órdenes canceladas, anuladas o devueltas
         try {
-          await this.$executeRawUnsafe(`
+          await tx.$executeRawUnsafe(`
             DROP INDEX IF EXISTS "pos_sales_business_pedidosya_order_idx";
           `);
-          await this.$executeRawUnsafe(`
+          await tx.$executeRawUnsafe(`
             CREATE UNIQUE INDEX IF NOT EXISTS "pos_sales_business_pedidosya_order_idx"
             ON "pos_sales"("businessId", "pedidosYaOrderNumber")
             WHERE "pedidosYaOrderNumber" IS NOT NULL AND "status" NOT IN ('CANCELLED', 'VOIDED', 'RETURNED');
@@ -4067,10 +4170,10 @@ WHERE a."customerId" = c."id"
         }
 
         this.logger.log('[PrismaService] ✓ 221a - Esquema de canales de venta (Domicilio, PedidosYa y Liquidaciones) sincronizado');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(221001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠ 221a - Advertencia sincronizando esquema de canales de venta: ${err.message}`);
     }
   }
@@ -4091,38 +4194,40 @@ WHERE a."customerId" = c."id"
    */
   private async ensureCashCloseAuthSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(230001)`);
-      try {
+      await this.withAdvisoryLock(
+        230001,
+        'ensureCashCloseAuthSchema',
+        async (tx) => {
         // 1. Columnas en pos_policies
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_policies" ADD COLUMN IF NOT EXISTS "cashCloseDiscrepancyPolicy" VARCHAR(20) NOT NULL DEFAULT 'AUTORIZACION'`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_policies" ADD COLUMN IF NOT EXISTS "cashCloseTolerance" DECIMAL(12,2) NOT NULL DEFAULT 0`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_policies" ADD COLUMN IF NOT EXISTS "cashCloseMaxRecounts" INTEGER NOT NULL DEFAULT 1`,
         );
 
         // 2. Columnas en pos_cash_registers
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_cash_registers" ADD COLUMN IF NOT EXISTS "recountAttempts" INTEGER NOT NULL DEFAULT 0`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_cash_registers" ADD COLUMN IF NOT EXISTS "discrepancyReason" VARCHAR(100)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_cash_registers" ADD COLUMN IF NOT EXISTS "discrepancyNote" TEXT`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_cash_registers" ADD COLUMN IF NOT EXISTS "discrepancyAuthorizedById" TEXT`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_cash_registers" ADD COLUMN IF NOT EXISTS "discrepancyAuthorizedAt" TIMESTAMP(3)`,
         );
 
         // 3. FK a users si no existe (limpiando primero referencias huérfanas de bases existentes)
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (
               SELECT 1 FROM pg_constraint WHERE conname = 'pos_cash_registers_discrepancyAuthorizedById_fkey'
@@ -4140,14 +4245,14 @@ WHERE a."customerId" = c."id"
         `);
 
         // 4. Índice
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_cash_registers_discrepancyAuthorizedById_idx"
           ON "pos_cash_registers"("discrepancyAuthorizedById");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(230001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠ 230a - Advertencia sincronizando esquema de autorización de cierre de caja: ${err.message}`);
     }
   }
@@ -4162,30 +4267,32 @@ WHERE a."customerId" = c."id"
    */
   private async ensureDeviceCashRegisterSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(231001)`);
-      try {
-        await this.$executeRawUnsafe(
+      await this.withAdvisoryLock(
+        231001,
+        'ensureDeviceCashRegisterSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_cash_registers" ADD COLUMN IF NOT EXISTS "deviceId" VARCHAR(100)`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_cash_registers" ADD COLUMN IF NOT EXISTS "deviceName" VARCHAR(150)`,
         );
 
         // Índice único parcial para garantizar un único turno OPEN por computadora
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_cash_registers_business_device_open_idx"
           ON "pos_cash_registers"("businessId", "deviceId")
           WHERE "deviceId" IS NOT NULL AND "status" = 'OPEN';
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_cash_registers_businessId_deviceId_idx"
           ON "pos_cash_registers"("businessId", "deviceId");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(231001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠ 231a - Advertencia sincronizando esquema de turnos por computadora: ${err.message}`);
     }
   }
@@ -4199,10 +4306,12 @@ WHERE a."customerId" = c."id"
    */
   private async ensureMultiBranchSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(240001)`);
-      try {
+      await this.withAdvisoryLock(
+        240001,
+        'ensureMultiBranchSchema',
+        async (tx) => {
         // 1. Tabla organizations
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "organizations" (
             "id" TEXT NOT NULL,
             "name" VARCHAR(150) NOT NULL,
@@ -4213,12 +4322,12 @@ WHERE a."customerId" = c."id"
         `);
 
         // 2. Columna organization_id en businesses
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "businesses" ADD COLUMN IF NOT EXISTS "organization_id" TEXT;
         `);
 
         // Constraint FK businesses -> organizations
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (
               SELECT 1 FROM pg_constraint WHERE conname = 'businesses_organization_id_fkey'
@@ -4230,12 +4339,12 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "businesses_organization_id_idx" ON "businesses"("organization_id");
         `);
 
         // 3. Tabla user_business_access
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "user_business_access" (
             "id" TEXT NOT NULL,
             "user_id" TEXT NOT NULL,
@@ -4249,17 +4358,17 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "user_business_access_user_id_idx" ON "user_business_access"("user_id");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "user_business_access_business_id_idx" ON "user_business_access"("business_id");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(240001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 240a - Advertencia sincronizando esquema multi-sucursal: ${err.message}`);
     }
   }
@@ -4272,15 +4381,17 @@ WHERE a."customerId" = c."id"
    */
   private async ensureMultiBranchPhase1Schema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340001)`);
-      try {
+      await this.withAdvisoryLock(
+        340001,
+        'ensureMultiBranchPhase1Schema',
+        async (tx) => {
         // 1. Columna role opcional en user_business_access
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "user_business_access" ADD COLUMN IF NOT EXISTS "role" "UserRole";
         `);
 
         // 2. Tabla organization_owners
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "organization_owners" (
             "id" TEXT NOT NULL,
             "organization_id" TEXT NOT NULL,
@@ -4294,17 +4405,17 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "organization_owners_organization_id_idx" ON "organization_owners"("organization_id");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "organization_owners_user_id_idx" ON "organization_owners"("user_id");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 341a - Advertencia sincronizando esquema sucursales fase 1: ${err.message}`);
     }
   }
@@ -4316,9 +4427,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureDeviceBranchSeriesSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340007)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        340007,
+        'ensureDeviceBranchSeriesSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_device_branch_series" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -4336,17 +4449,17 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_device_branch_series_businessId_idx" ON "pos_device_branch_series"("businessId");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_device_branch_series_homeBusinessId_idx" ON "pos_device_branch_series"("homeBusinessId");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340007)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 341g - Advertencia sincronizando esquema pos_device_branch_series: ${err.message}`);
     }
   }
@@ -4362,57 +4475,59 @@ WHERE a."customerId" = c."id"
    */
   private async ensureSharedCatalogSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340002)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        340002,
+        'ensureSharedCatalogSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "organizations"
           ADD COLUMN IF NOT EXISTS "shared_catalog_enabled" BOOLEAN NOT NULL DEFAULT false;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_products"
           ADD COLUMN IF NOT EXISTS "shared_product_id" TEXT,
           ADD COLUMN IF NOT EXISTS "price_overridden" BOOLEAN NOT NULL DEFAULT false;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_categories"
           ADD COLUMN IF NOT EXISTS "shared_category_id" TEXT;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_product_presentations"
           ADD COLUMN IF NOT EXISTS "shared_presentation_id" TEXT,
           ADD COLUMN IF NOT EXISTS "price_overridden" BOOLEAN NOT NULL DEFAULT false;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_products_business_shared_product_uq"
           ON "pos_products"("businessId", "shared_product_id")
           WHERE "shared_product_id" IS NOT NULL;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_categories_business_shared_category_uq"
           ON "pos_categories"("businessId", "shared_category_id")
           WHERE "shared_category_id" IS NOT NULL;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_product_presentations_product_shared_pres_uq"
           ON "pos_product_presentations"("productId", "shared_presentation_id")
           WHERE "shared_presentation_id" IS NOT NULL;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_products_shared_product_id_idx"
           ON "pos_products"("shared_product_id")
           WHERE "shared_product_id" IS NOT NULL;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340002)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 342a - Advertencia sincronizando esquema catálogo compartido: ${err.message}`);
     }
   }
@@ -4424,15 +4539,17 @@ WHERE a."customerId" = c."id"
    */
   private async ensureInventoryTrackingBatchSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340008)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        340008,
+        'ensureInventoryTrackingBatchSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'REGULARIZACION';
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340008)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 344b - Advertencia sincronizando enum StockMovementType.REGULARIZACION: ${err.message}`);
     }
   }
@@ -4447,9 +4564,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureStockTransfersSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340003)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        340003,
+        'ensureStockTransfersSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'StockTransferStatus') THEN
               CREATE TYPE "StockTransferStatus" AS ENUM ('IN_TRANSIT', 'RECEIVED', 'RECEIVED_WITH_DIFF', 'CANCELLED');
@@ -4457,12 +4576,12 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "organizations"
           ADD COLUMN IF NOT EXISTS "transfer_counter" INTEGER NOT NULL DEFAULT 0;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_stock_transfers" (
             "id" TEXT NOT NULL,
             "organization_id" TEXT NOT NULL,
@@ -4491,24 +4610,24 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_stock_transfers_organization_id_transfer_number_key"
           ON "pos_stock_transfers"("organization_id", "transfer_number");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_stock_transfers_from_business_id_status_created_at_idx"
           ON "pos_stock_transfers"("from_business_id", "status", "created_at");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_stock_transfers_to_business_id_status_created_at_idx"
           ON "pos_stock_transfers"("to_business_id", "status", "created_at");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_stock_transfers_organization_id_created_at_idx"
           ON "pos_stock_transfers"("organization_id", "created_at");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_stock_transfer_items" (
             "id" TEXT NOT NULL,
             "transfer_id" TEXT NOT NULL,
@@ -4531,18 +4650,18 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_stock_transfer_items_transfer_id_from_product_id_key"
           ON "pos_stock_transfer_items"("transfer_id", "from_product_id");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_stock_transfer_items_transfer_id_idx"
           ON "pos_stock_transfer_items"("transfer_id");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340003)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 343a - Advertencia sincronizando esquema de traslados: ${err.message}`);
     }
   }
@@ -4554,14 +4673,16 @@ WHERE a."customerId" = c."id"
    */
   private async ensureOrganizationIndustrySchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340009)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        340009,
+        'ensureOrganizationIndustrySchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "organizations"
           ADD COLUMN IF NOT EXISTS "industry_id" TEXT;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (
               SELECT 1 FROM pg_constraint WHERE conname = 'organizations_industry_id_fkey'
@@ -4574,14 +4695,14 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "organizations_industry_id_idx"
           ON "organizations"("industry_id");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340009)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 345a - Advertencia sincronizando organizations.industry_id: ${err.message}`);
     }
   }
@@ -4594,10 +4715,12 @@ WHERE a."customerId" = c."id"
    */
   private async ensureCommercialAgreementsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(244001)`);
-      try {
+      await this.withAdvisoryLock(
+        244001,
+        'ensureCommercialAgreementsSchema',
+        async (tx) => {
         // 1. Enums
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'CommercialSaleModality') THEN
               CREATE TYPE "CommercialSaleModality" AS ENUM ('MEMBRESIA_MENSUAL', 'PAGO_UNICO_SISTEMA', 'COMBO_COMPLETO', 'COMBO_PARCIAL');
@@ -4621,7 +4744,7 @@ WHERE a."customerId" = c."id"
         `);
 
         // 2. Tabla business_commercial_agreements
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "business_commercial_agreements" (
             "id" TEXT NOT NULL,
             "business_id" TEXT NOT NULL,
@@ -4651,12 +4774,12 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "business_commercial_agreements_business_id_idx" ON "business_commercial_agreements"("business_id");
         `);
 
         // 3. Tabla commercial_installments
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "commercial_installments" (
             "id" TEXT NOT NULL,
             "agreement_id" TEXT NOT NULL,
@@ -4673,12 +4796,12 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "commercial_installments_agreement_id_idx" ON "commercial_installments"("agreement_id");
         `);
 
         // 4. Tabla commercial_payments
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "commercial_payments" (
             "id" TEXT NOT NULL,
             "agreement_id" TEXT NOT NULL,
@@ -4701,12 +4824,12 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "commercial_payments_agreement_id_idx" ON "commercial_payments"("agreement_id");
         `);
 
         // 5. Tabla commercial_equipment
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "commercial_equipment" (
             "id" TEXT NOT NULL,
             "agreement_id" TEXT NOT NULL,
@@ -4729,21 +4852,21 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "commercial_equipment_agreement_id_idx" ON "commercial_equipment"("agreement_id");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "commercial_equipment_business_id_idx" ON "commercial_equipment"("business_id");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "commercial_equipment_serial_number_idx" ON "commercial_equipment"("serial_number");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(244001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 244a - Advertencia sincronizando esquema de acuerdos comerciales: ${err.message}`);
     }
   }
@@ -4755,17 +4878,19 @@ WHERE a."customerId" = c."id"
    */
   private async ensureSaleItemCostSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(247002)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        247002,
+        'ensureSaleItemCostSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_sale_items"
             ADD COLUMN IF NOT EXISTS "unit_cost" NUMERIC,
             ADD COLUMN IF NOT EXISTS "cost_source" VARCHAR(20);
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(247002)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 247c - Advertencia sincronizando esquema de costo histórico en pos_sale_items: ${err.message}`);
     }
   }
@@ -4776,16 +4901,18 @@ WHERE a."customerId" = c."id"
    */
   private async ensurePosPoliciesRequireShiftSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(251001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        251001,
+        'ensurePosPoliciesRequireShiftSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_policies"
             ADD COLUMN IF NOT EXISTS "requireOpenShiftToSell" BOOLEAN NOT NULL DEFAULT true;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(251001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 251a - Advertencia sincronizando requireOpenShiftToSell en pos_policies: ${err.message}`);
     }
   }
@@ -4796,17 +4923,19 @@ WHERE a."customerId" = c."id"
    */
   private async ensureProductDiscountSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(292001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        292001,
+        'ensureProductDiscountSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_products"
             ADD COLUMN IF NOT EXISTS "allow_discount" BOOLEAN NOT NULL DEFAULT true,
             ADD COLUMN IF NOT EXISTS "promo_discount_pct" DOUBLE PRECISION;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(292001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 292a - Advertencia sincronizando descuentos en pos_products: ${err.message}`);
     }
   }
@@ -4818,9 +4947,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureMembershipTypeSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(252002)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        252002,
+        'ensureMembershipTypeSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'MembershipType') THEN
@@ -4828,14 +4959,14 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "memberships"
             ADD COLUMN IF NOT EXISTS "type" "MembershipType" NOT NULL DEFAULT 'PAID';
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(252002)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 252b - Advertencia sincronizando type en memberships: ${err.message}`);
     }
   }
@@ -4846,18 +4977,20 @@ WHERE a."customerId" = c."id"
    */
   private async ensureTipsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(263001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        263001,
+        'ensureTipsSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_policies"
             ADD COLUMN IF NOT EXISTS "tipEnabled" BOOLEAN NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS "tipDefaultPercent" DECIMAL(5,2) NOT NULL DEFAULT 10;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_sales"
             ADD COLUMN IF NOT EXISTS "waiterId" TEXT;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_sales_waiterId_fkey') THEN
@@ -4867,24 +5000,24 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_sales_waiterId_idx" ON "pos_sales"("waiterId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_table_orders"
             ADD COLUMN IF NOT EXISTS "tipMode" VARCHAR(20),
             ADD COLUMN IF NOT EXISTS "tipPercent" DECIMAL(5,2),
             ADD COLUMN IF NOT EXISTS "tipAmount" DECIMAL(12,2),
             ADD COLUMN IF NOT EXISTS "tipCurrency" VARCHAR(10);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "order_sub_accounts"
             ADD COLUMN IF NOT EXISTS "tipMode" VARCHAR(20),
             ADD COLUMN IF NOT EXISTS "tipPercent" DECIMAL(5,2),
             ADD COLUMN IF NOT EXISTS "tipAmount" DECIMAL(12,2),
             ADD COLUMN IF NOT EXISTS "tipCurrency" VARCHAR(10);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_sale_tips" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -4905,19 +5038,19 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_sale_tips_pkey" PRIMARY KEY ("id")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_sale_tips_saleId_key" ON "pos_sale_tips"("saleId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_sale_tips_businessId_createdAt_idx" ON "pos_sale_tips"("businessId", "createdAt");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_sale_tips_businessId_waiterId_idx" ON "pos_sale_tips"("businessId", "waiterId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_sale_tips_cashRegisterId_idx" ON "pos_sale_tips"("cashRegisterId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_sale_tips_businessId_fkey') THEN
@@ -4937,10 +5070,10 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(263001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 263a - Advertencia sincronizando esquema de propinas: ${err.message}`);
     }
   }
@@ -4951,9 +5084,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureTipsControlSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(319001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        319001,
+        'ensureTipsControlSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_tip_payouts" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -4969,19 +5104,19 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_tip_payouts_pkey" PRIMARY KEY ("id")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_tip_payouts_businessId_clientRequestId_key"
             ON "pos_tip_payouts"("businessId", "clientRequestId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_tip_payouts_businessId_waiterId_idx"
             ON "pos_tip_payouts"("businessId", "waiterId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_tip_payouts_cashRegisterId_idx"
             ON "pos_tip_payouts"("cashRegisterId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_tip_payouts_businessId_fkey') THEN
@@ -5001,7 +5136,7 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_sale_tips"
             ADD COLUMN IF NOT EXISTS "createdById" TEXT,
             ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3),
@@ -5010,11 +5145,11 @@ WHERE a."customerId" = c."id"
             ADD COLUMN IF NOT EXISTS "paidById" TEXT,
             ADD COLUMN IF NOT EXISTS "payoutId" TEXT;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_sale_tips_payoutId_idx"
             ON "pos_sale_tips"("payoutId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_sale_tips_payoutId_fkey') THEN
@@ -5024,10 +5159,10 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(319001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 319a - Advertencia sincronizando esquema de control de propinas: ${err.message}`);
     }
   }
@@ -5039,16 +5174,18 @@ WHERE a."customerId" = c."id"
    */
   private async ensurePreventaBaseSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(320001)`);
-      try {
-        await this.$executeRawUnsafe(`ALTER TYPE "BusinessProductType" ADD VALUE IF NOT EXISTS 'PREVENTA'`);
-        await this.$executeRawUnsafe(`ALTER TYPE "UserRole" ADD VALUE IF NOT EXISTS 'PREVENTISTA'`);
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        320001,
+        'ensurePreventaBaseSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`ALTER TYPE "BusinessProductType" ADD VALUE IF NOT EXISTS 'PREVENTA'`);
+        await tx.$executeRawUnsafe(`ALTER TYPE "UserRole" ADD VALUE IF NOT EXISTS 'PREVENTISTA'`);
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
             ADD COLUMN IF NOT EXISTS "preventaMonthlyFee" DECIMAL(10,2) DEFAULT 30,
             ADD COLUMN IF NOT EXISTS "maxRouteSellers" INTEGER DEFAULT 4;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_preventa_settings" (
             "businessId" TEXT NOT NULL,
             "defaultDeliveryDaysOffset" INTEGER NOT NULL DEFAULT 2,
@@ -5067,7 +5204,7 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_preventa_settings_pkey" PRIMARY KEY ("businessId")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preventa_settings_businessId_fkey') THEN
@@ -5077,10 +5214,10 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(320001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 320a - Advertencia sincronizando esquema base de preventa: ${err.message}`);
     }
   }
@@ -5091,9 +5228,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensurePreventaRoutesAndVisitsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(321001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        321001,
+        'ensurePreventaRoutesAndVisitsSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_routes" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -5109,13 +5248,13 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_routes_pkey" PRIMARY KEY ("id")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_routes_businessId_isActive_idx" ON "pos_routes"("businessId", "isActive");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_routes_businessId_sellerId_idx" ON "pos_routes"("businessId", "sellerId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_routes_businessId_fkey') THEN
@@ -5131,7 +5270,7 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "customers"
             ADD COLUMN IF NOT EXISTS "contactName" VARCHAR(120),
             ADD COLUMN IF NOT EXISTS "whatsapp" VARCHAR(30),
@@ -5146,19 +5285,19 @@ WHERE a."customerId" = c."id"
             ADD COLUMN IF NOT EXISTS "isPendingReview" BOOLEAN NOT NULL DEFAULT false,
             ADD COLUMN IF NOT EXISTS "createdById" TEXT;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "customers_businessId_routeId_idx" ON "customers"("businessId", "routeId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "customers_businessId_assignedSellerId_idx" ON "customers"("businessId", "assignedSellerId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "customers_businessId_isPendingReview_idx" ON "customers"("businessId", "isPendingReview");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "customers_businessId_ruc_idx" ON "customers"("businessId", "ruc");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'customers_routeId_fkey') THEN
@@ -5174,7 +5313,7 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_route_visits" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -5192,19 +5331,19 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_route_visits_pkey" PRIMARY KEY ("id")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_route_visits_businessId_clientRequestId_key"
             ON "pos_route_visits"("businessId", "clientRequestId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_route_visits_businessId_sellerId_visitDate_idx"
             ON "pos_route_visits"("businessId", "sellerId", "visitDate");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_route_visits_businessId_customerId_visitDate_idx"
             ON "pos_route_visits"("businessId", "customerId", "visitDate");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_route_visits_businessId_fkey') THEN
@@ -5229,10 +5368,10 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(321001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 321a - Advertencia sincronizando esquema de rutas/visitas de preventa: ${err.message}`);
     }
   }
@@ -5244,16 +5383,18 @@ WHERE a."customerId" = c."id"
    */
   private async ensurePreordersSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(322001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        322001,
+        'ensurePreordersSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_preorder_counters" (
             "businessId" TEXT NOT NULL,
             "lastNumber" INTEGER NOT NULL DEFAULT 0,
             CONSTRAINT "pos_preorder_counters_pkey" PRIMARY KEY ("businessId")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_counters_businessId_fkey') THEN
@@ -5264,7 +5405,7 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_preorders" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -5293,23 +5434,23 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_preorders_pkey" PRIMARY KEY ("id")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_preorders_businessId_orderNumber_key"
             ON "pos_preorders"("businessId", "orderNumber");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_preorders_businessId_clientRequestId_key"
             ON "pos_preorders"("businessId", "clientRequestId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_preorders_businessId_deliveryDate_status_idx"
             ON "pos_preorders"("businessId", "deliveryDate", "status");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_preorders_businessId_sellerId_createdAt_idx"
             ON "pos_preorders"("businessId", "sellerId", "createdAt");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorders_businessId_fkey') THEN
@@ -5335,7 +5476,7 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_preorder_items" (
             "id" TEXT NOT NULL,
             "preorderId" TEXT NOT NULL,
@@ -5359,13 +5500,13 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_preorder_items_pkey" PRIMARY KEY ("id")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_preorder_items_preorderId_idx" ON "pos_preorder_items"("preorderId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_preorder_items_productId_idx" ON "pos_preorder_items"("productId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_items_preorderId_fkey') THEN
@@ -5386,7 +5527,7 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_preorder_events" (
             "id" TEXT NOT NULL,
             "preorderId" TEXT NOT NULL,
@@ -5401,11 +5542,11 @@ WHERE a."customerId" = c."id"
             CONSTRAINT "pos_preorder_events_pkey" PRIMARY KEY ("id")
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_preorder_events_preorderId_createdAt_idx"
             ON "pos_preorder_events"("preorderId", "createdAt");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_preorder_events_preorderId_fkey') THEN
@@ -5416,19 +5557,19 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_route_visits"
             ADD COLUMN IF NOT EXISTS "preorderId" TEXT;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_receipt_links"
             ADD COLUMN IF NOT EXISTS "preorderId" TEXT;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_receipt_links_preorderId_key"
             ON "pos_receipt_links"("preorderId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_receipt_links_preorderId_fkey') THEN
@@ -5440,7 +5581,7 @@ WHERE a."customerId" = c."id"
         `);
 
         // Recálculo combinado al arrancar (PresaleTicket PENDING + PosPreorder RAISED/PREPARING/READY)
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           UPDATE pos_products p
           SET "reservedStock" = COALESCE((
             SELECT SUM(ti."reservedQty")
@@ -5457,10 +5598,10 @@ WHERE a."customerId" = c."id"
               AND po.status IN ('RAISED', 'PREPARING', 'READY')
           ), 0);
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(322001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 322a - Advertencia sincronizando esquema de pedidos de preventa: ${err.message}`);
     }
   }
@@ -5471,20 +5612,22 @@ WHERE a."customerId" = c."id"
    */
   private async ensurePreorderDeliverySchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(323001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        323001,
+        'ensurePreorderDeliverySchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_preorders"
           ADD COLUMN IF NOT EXISTS "deliveryClientRequestId" VARCHAR(100);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_preorders_businessId_deliveryClientRequestId_key"
           ON "pos_preorders"("businessId", "deliveryClientRequestId");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(323001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 323a - Advertencia sincronizando esquema de entrega de preventa: ${err.message}`);
     }
   }
@@ -5496,20 +5639,22 @@ WHERE a."customerId" = c."id"
    */
   private async ensureOfflineLoginSettingsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(326001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        326001,
+        'ensureOfflineLoginSettingsSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "offlineLoginEnabled" BOOLEAN NOT NULL DEFAULT true;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "maxOfflineDays" INTEGER NOT NULL DEFAULT 3;
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(326001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 326a - Advertencia sincronizando esquema offline fase 1: ${err.message}`);
     }
   }
@@ -5522,33 +5667,35 @@ WHERE a."customerId" = c."id"
    */
   private async ensureOfflinePhase2Schema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(332001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        332001,
+        'ensureOfflinePhase2Schema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_devices"
           ADD COLUMN IF NOT EXISTS "offlineSeriesPrefix" VARCHAR(16),
           ADD COLUMN IF NOT EXISTS "offlineInvoiceCounter" INTEGER NOT NULL DEFAULT 1;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_devices_business_offline_series_prefix_uq"
           ON "pos_devices"("businessId", "offlineSeriesPrefix")
           WHERE "offlineSeriesPrefix" IS NOT NULL;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "offlineCapabilities" JSONB;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_sales"
           ADD COLUMN IF NOT EXISTS "offlineSeriesPrefix" VARCHAR(16),
           ADD COLUMN IF NOT EXISTS "offlineInvoiceSeq" INTEGER;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_sales_business_offline_series_seq_uq"
           ON "pos_sales"("businessId", "offlineSeriesPrefix", "offlineInvoiceSeq")
           WHERE "offlineSeriesPrefix" IS NOT NULL AND "offlineInvoiceSeq" IS NOT NULL;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_cash_registers"
           ADD COLUMN IF NOT EXISTS "openedOffline" BOOLEAN NOT NULL DEFAULT false,
           ADD COLUMN IF NOT EXISTS "closedOffline" BOOLEAN NOT NULL DEFAULT false,
@@ -5557,7 +5704,7 @@ WHERE a."customerId" = c."id"
           ADD COLUMN IF NOT EXISTS "needsReview" BOOLEAN NOT NULL DEFAULT false,
           ADD COLUMN IF NOT EXISTS "reviewReason" TEXT;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_offline_operations" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -5578,19 +5725,19 @@ WHERE a."customerId" = c."id"
               FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_offline_operations_businessId_clientRequestId_key"
           ON "pos_offline_operations"("businessId", "clientRequestId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_offline_operations_businessId_deviceId_localId_idx"
           ON "pos_offline_operations"("businessId", "deviceId", "localId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_offline_operations_businessId_deviceId_createdAt_idx"
           ON "pos_offline_operations"("businessId", "deviceId", "createdAt");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_offline_review_items" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -5616,18 +5763,18 @@ WHERE a."customerId" = c."id"
               FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_offline_review_items_businessId_status_createdAt_idx"
           ON "pos_offline_review_items"("businessId", "status", "createdAt");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_offline_review_items_businessId_entityType_entityId_idx"
           ON "pos_offline_review_items"("businessId", "entityType", "entityId");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(332001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 332a - Advertencia sincronizando esquema offline fase 2: ${err.message}`);
     }
   }
@@ -5639,9 +5786,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureOfflinePhase3Schema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(335001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        335001,
+        'ensureOfflinePhase3Schema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_device_barcode_blocks" (
             "id" TEXT NOT NULL,
             "business_id" TEXT NOT NULL,
@@ -5658,27 +5807,27 @@ WHERE a."customerId" = c."id"
               FOREIGN KEY ("business_id") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
           );
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_range_uq"
           ON "pos_device_barcode_blocks"("business_id", "range_start", "range_end");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_dev_req_uq"
           ON "pos_device_barcode_blocks"("business_id", "device_id", "request_id")
           WHERE "request_id" IS NOT NULL;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_dev_status_idx"
           ON "pos_device_barcode_blocks"("business_id", "device_id", "status");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_device_barcode_blocks_biz_dev_range_idx"
           ON "pos_device_barcode_blocks"("business_id", "device_id", "range_start", "range_end");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(335001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 335a - Advertencia sincronizando esquema offline fase 3: ${err.message}`);
     }
   }
@@ -5690,16 +5839,18 @@ WHERE a."customerId" = c."id"
    */
   private async ensureOfflinePhase4Schema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(336001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        336001,
+        'ensureOfflinePhase4Schema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_credit_accounts_biz_cust_status_idx"
           ON "pos_credit_accounts"("businessId", "customerId", "status");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(336001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 336a - Advertencia sincronizando esquema offline fase 4: ${err.message}`);
     }
   }
@@ -5711,36 +5862,38 @@ WHERE a."customerId" = c."id"
    */
   private async ensureProductOwnBillingSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(328001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        328001,
+        'ensureProductOwnBillingSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "billingMode" VARCHAR(20) NOT NULL DEFAULT 'WITH_MEMBERSHIP';
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "ownBillingAnchorDay" INTEGER;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "ownPeriodStart" TIMESTAMP(3);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "ownPeriodEnd" TIMESTAMP(3);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "memberships"
           ADD COLUMN IF NOT EXISTS "productType" "BusinessProductType";
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "memberships_businessId_productType_idx"
           ON "memberships"("businessId", "productType");
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(328001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 328a - Advertencia sincronizando esquema de cobro propio por producto: ${err.message}`);
     }
   }
@@ -5752,31 +5905,33 @@ WHERE a."customerId" = c."id"
    */
   private async ensureProductTrialAndFirstActivatedSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(331001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        331001,
+        'ensureProductTrialAndFirstActivatedSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "firstActivatedAt" TIMESTAMP(3);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "isProductTrial" BOOLEAN NOT NULL DEFAULT false;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "productTrialEndsAt" TIMESTAMP(3);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "postTrialBillingMode" VARCHAR(20);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
           ADD COLUMN IF NOT EXISTS "trialUsedAt" TIMESTAMP(3);
         `);
         // Backfill idempotente solo donde firstActivatedAt es NULL:
         // usa el primer pago válido que incluya ese producto o, si no existe, activatedAt actual.
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           UPDATE "business_product_subscriptions" s
           SET "firstActivatedAt" = COALESCE(
             (
@@ -5798,10 +5953,10 @@ WHERE a."customerId" = c."id"
               )
             );
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(331001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[PrismaService] ⚠️ 331a - Advertencia sincronizando esquema de detalle y prueba por producto: ${err.message}`);
     }
   }
@@ -5812,16 +5967,18 @@ WHERE a."customerId" = c."id"
    */
   private async ensureCustomerDeliveryReferenceSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(265001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        265001,
+        'ensureCustomerDeliveryReferenceSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "customers"
             ADD COLUMN IF NOT EXISTS "deliveryReference" VARCHAR(300);
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(265001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠️ 265a - Advertencia sincronizando deliveryReference en customers: ${err.message}`,
       );
@@ -5838,9 +5995,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureQuotesSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(266001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        266001,
+        'ensureQuotesSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_quote_counters" (
             "businessId" TEXT NOT NULL,
             "lastNumber" INTEGER NOT NULL DEFAULT 0,
@@ -5849,7 +6008,7 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_quotes" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -5900,26 +6059,26 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE UNIQUE INDEX IF NOT EXISTS "pos_quotes_businessId_quoteNumber_key" ON "pos_quotes"("businessId", "quoteNumber");`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE UNIQUE INDEX IF NOT EXISTS "pos_quotes_businessId_clientRequestId_key" ON "pos_quotes"("businessId", "clientRequestId");`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE UNIQUE INDEX IF NOT EXISTS "pos_quotes_convertedSaleId_key" ON "pos_quotes"("convertedSaleId");`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE INDEX IF NOT EXISTS "pos_quotes_businessId_status_expiresAt_idx" ON "pos_quotes"("businessId", "status", "expiresAt");`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE INDEX IF NOT EXISTS "pos_quotes_businessId_createdById_idx" ON "pos_quotes"("businessId", "createdById");`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE INDEX IF NOT EXISTS "pos_quotes_businessId_customerId_idx" ON "pos_quotes"("businessId", "customerId");`,
         );
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_quote_items" (
             "id" TEXT NOT NULL,
             "quoteId" TEXT NOT NULL,
@@ -5949,20 +6108,20 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE INDEX IF NOT EXISTS "pos_quote_items_quoteId_sortOrder_idx" ON "pos_quote_items"("quoteId", "sortOrder");`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE INDEX IF NOT EXISTS "pos_quote_items_productId_idx" ON "pos_quote_items"("productId");`,
         );
 
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `ALTER TABLE "pos_sales" ADD COLUMN IF NOT EXISTS "quoteId" TEXT;`,
         );
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `CREATE UNIQUE INDEX IF NOT EXISTS "pos_sales_quoteId_key" ON "pos_sales"("quoteId");`,
         );
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_sales_quoteId_fkey') THEN
               ALTER TABLE "pos_sales"
@@ -5973,10 +6132,10 @@ WHERE a."customerId" = c."id"
         `);
 
         this.logger.log('[PrismaService] ✓ 266a - Esquema de proformas POS sincronizado');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(266001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 266a - Advertencia sincronizando esquema de proformas POS: ${err.message}`,
       );
@@ -5985,34 +6144,36 @@ WHERE a."customerId" = c."id"
 
   private async ensureQuoteReceiptLinksSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(266002)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        266002,
+        'ensureQuoteReceiptLinksSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_receipt_links"
             ALTER COLUMN "saleId" DROP NOT NULL;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_receipt_links"
             ADD COLUMN IF NOT EXISTS "quoteId" TEXT;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_receipt_links"
             ADD COLUMN IF NOT EXISTS "documentKind" VARCHAR(10) NOT NULL DEFAULT 'SALE';
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           UPDATE "pos_receipt_links"
             SET "documentKind" = 'SALE'
             WHERE "saleId" IS NOT NULL AND ("documentKind" IS NULL OR "documentKind" = '');
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_receipt_links_quoteId_key"
             ON "pos_receipt_links"("quoteId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_receipt_links_documentKind_idx"
             ON "pos_receipt_links"("documentKind");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_receipt_links_quoteId_fkey') THEN
               ALTER TABLE "pos_receipt_links"
@@ -6021,7 +6182,7 @@ WHERE a."customerId" = c."id"
             END IF;
           END $$;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pos_receipt_links_document_target_check') THEN
               ALTER TABLE "pos_receipt_links"
@@ -6036,10 +6197,10 @@ WHERE a."customerId" = c."id"
         `);
 
         this.logger.log('[PrismaService] ✓ 266b - Esquema de enlaces públicos para proformas sincronizado');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(266002)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 266b - Advertencia sincronizando enlaces públicos para proformas: ${err.message}`,
       );
@@ -6052,15 +6213,17 @@ WHERE a."customerId" = c."id"
    */
   private async ensureWebUserCashRegisterSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(270001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        270001,
+        'ensureWebUserCashRegisterSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_cash_registers"
             ADD COLUMN IF NOT EXISTS "registerSource" VARCHAR(20) NOT NULL DEFAULT 'DESKTOP';
         `);
 
         // Backfill idempotente para turnos existentes a partir de pos_devices y deviceName
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           UPDATE "pos_cash_registers" r
           SET "registerSource" = 'WEB'
           WHERE r."registerSource" = 'DESKTOP'
@@ -6077,7 +6240,7 @@ WHERE a."customerId" = c."id"
             );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           UPDATE "pos_cash_registers" r
           SET "registerSource" = 'MOBILE'
           WHERE r."registerSource" = 'DESKTOP'
@@ -6091,31 +6254,31 @@ WHERE a."customerId" = c."id"
         `);
 
         // Ajustar índice único por dispositivo para que aplique solo a equipos físicos (DESKTOP / MOBILE)
-        const devIdxRows: Array<{ indexdef: string }> = await this.$queryRawUnsafe(`
+        const devIdxRows: Array<{ indexdef: string }> = await tx.$queryRawUnsafe(`
           SELECT indexdef
           FROM pg_indexes
           WHERE schemaname = current_schema()
             AND indexname = 'pos_cash_registers_business_device_open_idx'
         `);
         if (!devIdxRows.length || !devIdxRows[0].indexdef.includes('registerSource')) {
-          await this.$executeRawUnsafe(`
+          await tx.$executeRawUnsafe(`
             DROP INDEX IF EXISTS "pos_cash_registers_business_device_open_idx";
           `);
-          await this.$executeRawUnsafe(`
+          await tx.$executeRawUnsafe(`
             CREATE UNIQUE INDEX IF NOT EXISTS "pos_cash_registers_business_device_open_idx"
             ON "pos_cash_registers"("businessId", "deviceId")
             WHERE "deviceId" IS NOT NULL AND "status" = 'OPEN' AND "registerSource" <> 'WEB';
           `);
         }
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_cash_registers_business_cashier_source_status_idx"
           ON "pos_cash_registers"("businessId", "cashierId", "registerSource", "status");
         `);
 
         // Verificar si existen turnos web abiertos duplicados del mismo usuario antes de crear el índice único
         const dupWebShifts: Array<{ businessId: string; cashierId: string; cnt: number }> =
-          await this.$queryRawUnsafe(`
+          await tx.$queryRawUnsafe(`
             SELECT "businessId", "cashierId", COUNT(*)::int AS cnt
             FROM "pos_cash_registers"
             WHERE "status" = 'OPEN' AND "registerSource" = 'WEB'
@@ -6125,7 +6288,7 @@ WHERE a."customerId" = c."id"
           `);
 
         if (dupWebShifts.length === 0) {
-          await this.$executeRawUnsafe(`
+          await tx.$executeRawUnsafe(`
             CREATE UNIQUE INDEX IF NOT EXISTS "pos_cash_registers_business_cashier_web_open_idx"
             ON "pos_cash_registers"("businessId", "cashierId")
             WHERE "status" = 'OPEN' AND "registerSource" = 'WEB';
@@ -6137,10 +6300,10 @@ WHERE a."customerId" = c."id"
         }
 
         this.logger.log('[PrismaService] ✓ 270a - Esquema de turnos web por usuario sincronizado');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(270001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 270a - Advertencia sincronizando esquema de turnos web por usuario: ${err.message}`,
       );
@@ -6155,14 +6318,16 @@ WHERE a."customerId" = c."id"
    */
   private async ensureMobileDevicesSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(2770100)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        2770100,
+        'ensureMobileDevicesSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_product_subscriptions"
             ADD COLUMN IF NOT EXISTS "maxMobileDevices" INTEGER NOT NULL DEFAULT 0;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_mobile_pairing_codes" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -6179,12 +6344,12 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_mobile_pairing_codes_businessId_isUsed_idx"
             ON "pos_mobile_pairing_codes"("businessId", "isUsed");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_mobile_pairing_codes_codeHash_idx"
             ON "pos_mobile_pairing_codes"("codeHash");
         `);
@@ -6192,10 +6357,10 @@ WHERE a."customerId" = c."id"
         this.logger.log(
           '[PrismaService] ✓ 277a - Columnas y tablas para app móvil sincronizadas (maxMobileDevices, pos_mobile_pairing_codes).',
         );
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(2770100)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 277a - Advertencia sincronizando esquema de app móvil: ${err.message}`,
       );
@@ -6208,14 +6373,16 @@ WHERE a."customerId" = c."id"
    */
   private async ensureDeviceArchiveSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(2970100)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        2970100,
+        'ensureDeviceArchiveSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_devices"
             ADD COLUMN IF NOT EXISTS "archivedAt" TIMESTAMP(3);
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_devices_businessId_archivedAt_idx"
             ON "pos_devices"("businessId", "archivedAt");
         `);
@@ -6223,10 +6390,10 @@ WHERE a."customerId" = c."id"
         this.logger.log(
           '[PrismaService] ✓ 297a - Columna archivedAt e índice de pos_devices sincronizados.',
         );
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(2970100)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 297a - Advertencia sincronizando esquema de archivado de equipos: ${err.message}`,
       );
@@ -6240,9 +6407,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensurePushNotificationsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(3000100)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        3000100,
+        'ensurePushNotificationsSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_push_tokens" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -6261,28 +6430,28 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_tokens_deviceId_key"
             ON "pos_push_tokens"("deviceId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_tokens_token_key"
             ON "pos_push_tokens"("token");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_push_tokens_businessId_idx"
             ON "pos_push_tokens"("businessId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_push_tokens_userId_idx"
             ON "pos_push_tokens"("userId");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_push_tokens_businessId_isActive_idx"
             ON "pos_push_tokens"("businessId", "isActive");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_push_preferences" (
             "id" TEXT NOT NULL,
             "userId" TEXT NOT NULL,
@@ -6296,16 +6465,16 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_preferences_userId_category_key"
             ON "pos_push_preferences"("userId", "category");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_push_preferences_userId_idx"
             ON "pos_push_preferences"("userId");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_push_log" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -6320,20 +6489,20 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_push_log_businessId_createdAt_idx"
             ON "pos_push_log"("businessId", "createdAt");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_push_log_businessId_dedupeKey_createdAt_idx"
             ON "pos_push_log"("businessId", "dedupeKey", "createdAt");
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_push_log_createdAt_idx"
             ON "pos_push_log"("createdAt");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_user_notifications" (
             "id" TEXT NOT NULL,
             "businessId" TEXT NOT NULL,
@@ -6348,16 +6517,16 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_user_notifications_biz_user_created_idx"
             ON "pos_user_notifications"("businessId", "userId", "createdAt" DESC, "id" DESC);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_user_notifications_biz_user_unread_idx"
             ON "pos_user_notifications"("businessId", "userId")
             WHERE "readAt" IS NULL;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_user_notifications_createdAt_idx"
             ON "pos_user_notifications"("createdAt");
         `);
@@ -6365,10 +6534,10 @@ WHERE a."customerId" = c."id"
         this.logger.log(
           '[PrismaService] ✓ 300a/300f - Tablas e índices de notificaciones push sincronizados (pos_push_tokens, pos_push_preferences, pos_push_log, pos_user_notifications).',
         );
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(3000100)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 300a - Advertencia sincronizando esquema de notificaciones push: ${err.message}`,
       );
@@ -6381,9 +6550,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureTableOrderBillsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(267001)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        267001,
+        'ensureTableOrderBillsSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_table_orders"
             ADD COLUMN IF NOT EXISTS "bill_status" VARCHAR(20) NOT NULL DEFAULT 'NONE',
             ADD COLUMN IF NOT EXISTS "bill_requested_at" TIMESTAMP(3),
@@ -6391,7 +6562,7 @@ WHERE a."customerId" = c."id"
             ADD COLUMN IF NOT EXISTS "bill_version" INTEGER NOT NULL DEFAULT 0;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "table_order_bills" (
             "id" TEXT NOT NULL,
             "business_id" TEXT NOT NULL,
@@ -6416,26 +6587,26 @@ WHERE a."customerId" = c."id"
           );
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE UNIQUE INDEX IF NOT EXISTS "table_order_bills_business_id_client_request_id_key"
             ON "table_order_bills"("business_id", "client_request_id");
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "table_order_bills_table_order_id_created_at_idx"
             ON "table_order_bills"("table_order_id", "created_at" DESC);
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "table_order_bills_business_id_table_order_id_idx"
             ON "table_order_bills"("business_id", "table_order_id");
         `);
 
         this.logger.log('[PrismaService] ✓ 267a - Esquema de cuentas de mesa (table_order_bills) sincronizado');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(267001)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 267a - Advertencia sincronizando esquema de cuentas de mesa: ${err.message}`,
       );
@@ -7167,20 +7338,22 @@ WHERE a."customerId" = c."id"
    */
   private async ensureFieldHelpTextColumn(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(3010100)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        3010100,
+        'ensureFieldHelpTextColumn',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "industry_field_templates"
             ADD COLUMN IF NOT EXISTS "helpText" VARCHAR(255);
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "product_field_definitions"
             ADD COLUMN IF NOT EXISTS "helpText" VARCHAR(255);
         `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(3010100)`).catch(() => undefined);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[301a DDL] ⚠ Advertencia al verificar columna helpText: ${err.message}`);
     }
   }
@@ -7191,9 +7364,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureRepuestosMotosIndustrySeeded(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(3010101)`);
-      try {
-        const industry = await (this as any).industry.upsert({
+      await this.withAdvisoryLock(
+        3010101,
+        'ensureRepuestosMotosIndustrySeeded',
+        async (tx) => {
+        const industry = await (tx as any).industry.upsert({
           where: { code: 'repuestos_motos' },
           update: {
             name: 'Repuestos de motos',
@@ -7299,7 +7474,7 @@ WHERE a."customerId" = c."id"
         ];
 
         for (const field of motoPartsFields) {
-          await (this as any).industryFieldTemplate.upsert({
+          await (tx as any).industryFieldTemplate.upsert({
             where: {
               industryId_key: {
                 industryId: industry.id,
@@ -7334,9 +7509,8 @@ WHERE a."customerId" = c."id"
         }
 
         this.logger.log('[301a Seed] ✓ Industria "Repuestos de motos" y sus 6 campos verificados.');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(3010101)`).catch(() => undefined);
-      }
+        }, { critical: false },
+      );
     } catch (err: any) {
       this.logger.warn(`[301a Seed] ⚠ Advertencia en seed de Repuestos de motos: ${err.message}`);
     }
@@ -7353,19 +7527,21 @@ WHERE a."customerId" = c."id"
    */
   private async ensureCommercial302aSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(3020100)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        3020100,
+        'ensureCommercial302aSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "business_commercial_agreements"
             ALTER COLUMN "maintenance_fee_nio" SET DEFAULT 555;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "commercial_installments"
             ADD COLUMN IF NOT EXISTS "payment_id" TEXT;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$ BEGIN
             IF NOT EXISTS (
               SELECT 1 FROM pg_constraint
@@ -7379,12 +7555,12 @@ WHERE a."customerId" = c."id"
           END $$;
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "commercial_payments"
             ADD COLUMN IF NOT EXISTS "currency" VARCHAR(10) NOT NULL DEFAULT 'USD';
         `);
 
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "commercial_equipment"
             ADD COLUMN IF NOT EXISTS "name" VARCHAR(150);
         `);
@@ -7399,7 +7575,7 @@ WHERE a."customerId" = c."id"
           defaultGraceDays: 3,
         });
 
-        await this.$executeRawUnsafe(
+        await tx.$executeRawUnsafe(
           `
           INSERT INTO "platform_settings" ("key", "value", "description", "updatedAt")
           VALUES ($1, $2, $3, NOW())
@@ -7411,10 +7587,10 @@ WHERE a."customerId" = c."id"
         );
 
         this.logger.log('[302a Schema] ✓ Esquema comercial 302a y precios de referencia verificados.');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(3020100)`).catch(() => undefined);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[302a Schema] ⚠ Advertencia al verificar esquema comercial 302a: ${err.message}`);
     }
   }
@@ -7425,9 +7601,11 @@ WHERE a."customerId" = c."id"
    */
   private async ensureBarcodeSequenceSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(3030100)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        3030100,
+        'ensureBarcodeSequenceSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           CREATE TABLE IF NOT EXISTS "pos_barcode_sequences" (
             "business_id" TEXT NOT NULL,
             "last_number" BIGINT NOT NULL DEFAULT 0,
@@ -7440,10 +7618,10 @@ WHERE a."customerId" = c."id"
         `);
 
         this.logger.log('[303a Schema] ✓ Tabla pos_barcode_sequences verificada.');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(3030100)`).catch(() => undefined);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[303a Schema] ⚠ Advertencia al verificar pos_barcode_sequences: ${err.message}`);
     }
   }
@@ -7454,17 +7632,19 @@ WHERE a."customerId" = c."id"
    */
   private async ensureProductBaseUnitNameSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(3060100)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        3060100,
+        'ensureProductBaseUnitNameSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_products"
             ADD COLUMN IF NOT EXISTS "base_unit_name" VARCHAR(50);
         `);
         this.logger.log('[306a Schema] ✓ Columna pos_products.base_unit_name verificada.');
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(3060100)`).catch(() => undefined);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(`[306a Schema] ⚠ Advertencia al verificar base_unit_name: ${err.message}`);
     }
   }
@@ -8207,17 +8387,19 @@ WHERE a."customerId" = c."id"
    */
   private async ensureComboRecipeAndPresaleReservationsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340010)`);
-      try {
-        await this.$executeRawUnsafe(`
+      await this.withAdvisoryLock(
+        340010,
+        'ensureComboRecipeAndPresaleReservationsSchema',
+        async (tx) => {
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_sale_items"
           ADD COLUMN IF NOT EXISTS "recipeBreakdown" JSONB;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_presale_ticket_items"
           ADD COLUMN IF NOT EXISTS "reservedComponents" JSONB;
         `);
-        await this.$executeRawUnsafe(`
+        await tx.$executeRawUnsafe(`
           DO $$
           BEGIN
             IF to_regclass('public.pos_preorder_items') IS NOT NULL AND to_regclass('public.pos_preorders') IS NOT NULL THEN
@@ -8272,10 +8454,10 @@ WHERE a."customerId" = c."id"
         this.logger.log(
           '[PrismaService] ✓ 356a - recipeBreakdown, reservedComponents y reconciliación de reservedStock sincronizados',
         );
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340010)`);
-      }
+        },
+      );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) throw err;
       this.logger.warn(
         `[PrismaService] ⚠ 356a - Advertencia sincronizando recipeBreakdown y reservedComponents: ${err?.message || err}`,
       );
@@ -8493,21 +8675,16 @@ WHERE a."customerId" = c."id"
    */
   private async ensureWarrantiesClaimsSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340013);`);
-      try {
-        await this.$executeRawUnsafe(`
-          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'GARANTIA';
-        `);
-        await this.$executeRawUnsafe(`
-          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'REPOSICION_GARANTIA';
-        `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340013);`);
-      }
-
-      await this.$transaction(
+      await this.withAdvisoryLock(
+        340013,
+        'ensureWarrantiesClaimsSchema',
         async (tx) => {
-          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340013);`);
+          await tx.$executeRawUnsafe(`
+            ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'GARANTIA';
+          `);
+          await tx.$executeRawUnsafe(`
+            ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'REPOSICION_GARANTIA';
+          `);
 
           await tx.$executeRawUnsafe(`
             CREATE TABLE IF NOT EXISTS "pos_warranty_claim_counters" (
@@ -8644,9 +8821,11 @@ WHERE a."customerId" = c."id"
             '[PrismaService] ✓ 358b - Esquema de Reclamos y Unidades Dañadas de Garantías (enum + tablas) sincronizado',
           );
         },
-        { maxWait: 10000, timeout: 60000 },
       );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) {
+        throw err;
+      }
       this.logger.warn(
         `[PrismaService] ⚠ 358b - Advertencia sincronizando esquema de Reclamos de Garantías: ${err?.message || err}`,
       );
@@ -8660,20 +8839,13 @@ WHERE a."customerId" = c."id"
    */
   private async ensureCobrosBaseSchema(): Promise<void> {
     try {
-      // 1) Enum fuera de transacción con advisory lock de sesión (PostgreSQL)
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340014);`);
-      try {
-        await this.$executeRawUnsafe(`
-          ALTER TYPE "BusinessProductType" ADD VALUE IF NOT EXISTS 'COBROS';
-        `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340014);`);
-      }
-
-      // 2) Columnas y tabla dentro de transacción con advisory lock transaccional 340014
-      await this.$transaction(
+      await this.withAdvisoryLock(
+        340014,
+        'ensureCobrosBaseSchema',
         async (tx) => {
-          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340014);`);
+          await tx.$executeRawUnsafe(`
+            ALTER TYPE "BusinessProductType" ADD VALUE IF NOT EXISTS 'COBROS';
+          `);
 
           await tx.$executeRawUnsafe(`
             ALTER TABLE "business_product_subscriptions"
@@ -8724,9 +8896,11 @@ WHERE a."customerId" = c."id"
             '[PrismaService] ✓ 360a - Esquema base de NEXOL Cobros (enum COBROS, cobrosVertical y cobros_settings) sincronizado',
           );
         },
-        { maxWait: 10000, timeout: 60000 },
       );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) {
+        throw err;
+      }
       this.logger.warn(
         `[PrismaService] ⚠ 360a - Advertencia sincronizando esquema base de NEXOL Cobros: ${err?.message || err}`,
       );
@@ -9732,18 +9906,13 @@ WHERE a."customerId" = c."id"
    */
   private async ensurePurchaseCorrectionSchema(): Promise<void> {
     try {
-      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340028);`);
-      try {
-        await this.$executeRawUnsafe(`
-          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'CORRECCION_COMPRA';
-        `);
-      } finally {
-        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340028);`);
-      }
-
-      await this.$transaction(
+      await this.withAdvisoryLock(
+        340028,
+        'ensurePurchaseCorrectionSchema',
         async (tx) => {
-          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340028);`);
+          await tx.$executeRawUnsafe(`
+            ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'CORRECCION_COMPRA';
+          `);
 
           await tx.$executeRawUnsafe(`
             ALTER TABLE "pos_purchases"
@@ -9803,9 +9972,11 @@ WHERE a."customerId" = c."id"
             '[PrismaService] ✓ 381a - Enum CORRECCION_COMPRA, columnas de revisión en pos_purchases y tabla pos_purchase_revisions sincronizados',
           );
         },
-        { maxWait: 10000, timeout: 60000 },
       );
     } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) {
+        throw err;
+      }
       this.logger.warn(
         `[PrismaService] ⚠ 381a - Advertencia sincronizando esquema corrección de compras: ${err?.message || err}`,
       );

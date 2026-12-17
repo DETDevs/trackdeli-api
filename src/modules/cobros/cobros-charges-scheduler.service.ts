@@ -20,6 +20,7 @@ import {
   getDaysInMonth,
 } from '../../common/utils/date.util';
 import { COBROS_DAILY_CHARGES_CRON_LOCK_ID } from '../../common/utils/cobros.util';
+import { withDedicatedTryAdvisoryLock } from '../../common/utils/advisory-lock.util';
 import { CobrosChargesService } from './cobros-charges.service';
 
 const COBROS_CRON_BATCH_SIZE = 50;
@@ -79,69 +80,71 @@ export class CobrosChargesSchedulerService {
       errors: 0,
     };
 
-    const lockRows = await this.prisma.$queryRaw<Array<{ locked: boolean }>>`
-      SELECT pg_try_advisory_lock(${COBROS_DAILY_CHARGES_CRON_LOCK_ID}::int) AS locked
-    `;
-    if (!lockRows[0]?.locked) {
+    const lockRun = await withDedicatedTryAdvisoryLock(
+      {
+        lockId: COBROS_DAILY_CHARGES_CRON_LOCK_ID,
+        jobName: 'CobrosChargesSchedulerService.runDailyGenerationForAllBusinesses',
+        logger: this.logger,
+      },
+      async () => {
+        let cursorId: string | undefined = undefined;
+        while (true) {
+          const subs = await this.prisma.businessProductSubscription.findMany({
+            where: {
+              productType: BusinessProductType.COBROS,
+              status: BusinessProductStatus.ACTIVE,
+              business: { isActive: true },
+            },
+            select: { id: true, businessId: true },
+            orderBy: { id: 'asc' },
+            take: COBROS_CRON_BATCH_SIZE,
+            ...(cursorId ? { skip: 1, cursor: { id: cursorId } } : {}),
+          });
+
+          if (subs.length === 0) break;
+
+          for (const sub of subs) {
+            try {
+              const active = await this.businessProductsService.isActive(
+                sub.businessId,
+                BusinessProductType.COBROS,
+                referenceDate,
+              );
+              if (!active) continue;
+
+              const res = await this.chargesService.generateMonthlyCharges(
+                sub.businessId,
+                period,
+                null,
+              );
+              summary.businessesProcessed++;
+              summary.created += res.created;
+              summary.skippedCharges += res.skipped;
+            } catch (err: any) {
+              summary.errors++;
+              this.logger.warn(
+                `[CobrosChargesSchedulerService] Error en negocio ${sub.businessId}: ${err?.message || 'desconocido'}`,
+              );
+            }
+          }
+
+          if (subs.length < COBROS_CRON_BATCH_SIZE) break;
+          cursorId = subs[subs.length - 1].id;
+        }
+
+        this.logger.log(
+          `[CobrosChargesSchedulerService] Cron diario 00:15 (${dateManagua}, período ${period}): negocios=${summary.businessesProcessed}, creados=${summary.created}, existentes=${summary.skippedCharges}, errores=${summary.errors}`,
+        );
+        return summary;
+      },
+    );
+
+    if (!lockRun.acquired) {
       summary.skipped = 'LOCK_HELD_BY_ANOTHER_INSTANCE';
       return summary;
     }
 
-    try {
-      let cursorId: string | undefined = undefined;
-      while (true) {
-        const subs = await this.prisma.businessProductSubscription.findMany({
-          where: {
-            productType: BusinessProductType.COBROS,
-            status: BusinessProductStatus.ACTIVE,
-            business: { isActive: true },
-          },
-          select: { id: true, businessId: true },
-          orderBy: { id: 'asc' },
-          take: COBROS_CRON_BATCH_SIZE,
-          ...(cursorId ? { skip: 1, cursor: { id: cursorId } } : {}),
-        });
-
-        if (subs.length === 0) break;
-
-        for (const sub of subs) {
-          try {
-            const active = await this.businessProductsService.isActive(
-              sub.businessId,
-              BusinessProductType.COBROS,
-              referenceDate,
-            );
-            if (!active) continue;
-
-            const res = await this.chargesService.generateMonthlyCharges(
-              sub.businessId,
-              period,
-              null,
-            );
-            summary.businessesProcessed++;
-            summary.created += res.created;
-            summary.skippedCharges += res.skipped;
-          } catch (err: any) {
-            summary.errors++;
-            this.logger.warn(
-              `[CobrosChargesSchedulerService] Error en negocio ${sub.businessId}: ${err?.message || 'desconocido'}`,
-            );
-          }
-        }
-
-        if (subs.length < COBROS_CRON_BATCH_SIZE) break;
-        cursorId = subs[subs.length - 1].id;
-      }
-
-      this.logger.log(
-        `[CobrosChargesSchedulerService] Cron diario 00:15 (${dateManagua}, período ${period}): negocios=${summary.businessesProcessed}, creados=${summary.created}, existentes=${summary.skippedCharges}, errores=${summary.errors}`,
-      );
-      return summary;
-    } finally {
-      await this.prisma.$executeRaw`
-        SELECT pg_advisory_unlock(${COBROS_DAILY_CHARGES_CRON_LOCK_ID}::int)
-      `.catch(() => {});
-    }
+    return lockRun.result;
   }
 
   /**
@@ -200,10 +203,48 @@ export class CobrosChargesSchedulerService {
       );
     }
 
-    const lockRows = await this.prisma.$queryRaw<Array<{ locked: boolean }>>`
-      SELECT pg_try_advisory_lock(${COBROS_DAILY_CHARGES_CRON_LOCK_ID}::int) AS locked
-    `;
-    if (!lockRows[0]?.locked) {
+    const lockRun = await withDedicatedTryAdvisoryLock(
+      {
+        lockId: COBROS_DAILY_CHARGES_CRON_LOCK_ID,
+        jobName: 'CobrosChargesSchedulerService.runDailyGenerationForSingleBusiness',
+        logger: this.logger,
+      },
+      async () => {
+        const res = await this.chargesService.generateMonthlyCharges(
+          businessId,
+          period,
+          actor.sub ?? null,
+        );
+
+        if (actor?.sub) {
+          await this.auditService.record({
+            businessId,
+            userId: actor.sub,
+            userRole: actor.role || UserRole.SUPERADMIN,
+            action: 'COBROS_CHARGES_DAILY_CRON_MANUAL',
+            entityType: 'CobrosCharge',
+            after: {
+              businessId,
+              dateManagua,
+              period,
+              created: res.created,
+              skipped: res.skipped,
+            },
+            reason: `Ejecución manual de cron diario de cargos (${period})`,
+          });
+        }
+
+        return {
+          businessId,
+          dateManagua,
+          period,
+          created: res.created,
+          skippedCharges: res.skipped,
+        };
+      },
+    );
+
+    if (!lockRun.acquired) {
       return {
         businessId,
         dateManagua,
@@ -214,42 +255,6 @@ export class CobrosChargesSchedulerService {
       };
     }
 
-    try {
-      const res = await this.chargesService.generateMonthlyCharges(
-        businessId,
-        period,
-        actor.sub ?? null,
-      );
-
-      if (actor?.sub) {
-        await this.auditService.record({
-          businessId,
-          userId: actor.sub,
-          userRole: actor.role || UserRole.SUPERADMIN,
-          action: 'COBROS_CHARGES_DAILY_CRON_MANUAL',
-          entityType: 'CobrosCharge',
-          after: {
-            businessId,
-            dateManagua,
-            period,
-            created: res.created,
-            skipped: res.skipped,
-          },
-          reason: `Ejecución manual de cron diario de cargos (${period})`,
-        });
-      }
-
-      return {
-        businessId,
-        dateManagua,
-        period,
-        created: res.created,
-        skippedCharges: res.skipped,
-      };
-    } finally {
-      await this.prisma.$executeRaw`
-        SELECT pg_advisory_unlock(${COBROS_DAILY_CHARGES_CRON_LOCK_ID}::int)
-      `.catch(() => {});
-    }
+    return lockRun.result;
   }
 }
