@@ -6,7 +6,7 @@ import {
   Post,
   Put,
   Query,
-  UploadedFile,
+  UploadedFiles,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -26,6 +26,7 @@ import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
 import { InvoiceScanService } from './ai/invoice-scan.service';
 import { InvoiceScanFileInterceptor } from './ai/invoice-scan-file.interceptor';
+import { UploadedInvoiceFilesMap } from './ai/invoice-file.util';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
@@ -76,12 +77,12 @@ export class PurchasesController {
   @Post('scan-invoice')
   @UseInterceptors(InvoiceScanFileInterceptor)
   scanInvoice(
-    @UploadedFile() file: Express.Multer.File,
+    @UploadedFiles() files: UploadedInvoiceFilesMap | undefined,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
   ) {
     return this.invoiceScanService.scanInvoice(
-      file,
+      files,
       resolveBusinessId(user, qBid),
       user.sub,
     );

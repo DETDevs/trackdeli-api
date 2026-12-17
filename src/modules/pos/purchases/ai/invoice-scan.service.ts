@@ -24,7 +24,10 @@ import {
 } from './invoice-reader.interface';
 import { GeminiInvoiceReader } from './gemini-invoice.reader';
 import { ClaudeInvoiceReader } from './claude-invoice.reader';
-import { validateInvoiceFileBuffer } from './invoice-file.util';
+import {
+  UploadedInvoiceFilesMap,
+  validateInvoiceFiles,
+} from './invoice-file.util';
 import {
   CatalogProductItem,
   INVOICE_MATCH_MAX_PRODUCTS,
@@ -59,7 +62,11 @@ export class InvoiceScanService {
   }
 
   async scanInvoice(
-    file: Express.Multer.File | undefined,
+    uploadedFiles:
+      | Express.Multer.File
+      | Express.Multer.File[]
+      | UploadedInvoiceFilesMap
+      | undefined,
     businessId: string,
     userId: string,
   ) {
@@ -89,9 +96,10 @@ export class InvoiceScanService {
       });
     }
 
-    // 2. Validar archivo en memoria (tipo por magic bytes, <= 10 MB, PDF <= 5 páginas si es determinable).
-    // Un archivo rechazado aquí NO consume el límite diario.
-    const validatedFile = validateInvoiceFileBuffer(file);
+    // 2. Validar 1 archivo (`file`) o hasta 6 archivos ordenados (`files`) en memoria
+    // (tipo por magic bytes, <= 10 MB c/u, <= 12 MB totales, PDF <= 5 págs., <= 10 págs. totales).
+    // Cualquier rechazo aquí NO consume el límite diario.
+    const validatedBatch = validateInvoiceFiles(uploadedFiles);
 
     // 3. Verificar límite diario en zona horaria America/Managua contando SOLO lecturas con status = 'OK'
     const dailyLimit = Math.max(1, Number(business.aiInvoiceScanDailyLimit || 30));
@@ -130,11 +138,13 @@ export class InvoiceScanService {
     let readerOutput;
 
     try {
-      readerOutput = await reader.read({
-        buffer: validatedFile.buffer,
-        mimeType: validatedFile.mimeType,
-        detectedPages: validatedFile.detectedPages,
-      });
+      readerOutput = await reader.read(
+        validatedBatch.files.map((f) => ({
+          buffer: f.buffer,
+          mimeType: f.mimeType,
+          detectedPages: f.detectedPages,
+        })),
+      );
     } catch (err: any) {
       if (err instanceof InvoiceReaderError) {
         const errorCode = err.code.slice(0, 60);
@@ -148,7 +158,7 @@ export class InvoiceScanService {
                 userId,
                 provider: err.provider,
                 model: err.model,
-                pages: validatedFile.detectedPages,
+                pages: validatedBatch.totalPages,
                 inputTokens: err.inputTokens,
                 outputTokens: err.outputTokens,
                 thoughtsTokens: err.thoughtsTokens,
@@ -187,6 +197,9 @@ export class InvoiceScanService {
             scanId: savedScanId ?? null,
             status: 'ERROR',
             errorCode,
+            filesCount: validatedBatch.filesCount,
+            pages: validatedBatch.totalPages,
+            totalBytes: validatedBatch.totalBytes,
             durationMs: err.durationMs,
             totalTokens: err.totalTokens,
             estimatedCostUsd: err.estimatedCostUsd,
@@ -228,7 +241,7 @@ export class InvoiceScanService {
             userId,
             provider: reader.providerName,
             model: (process.env.INVOICE_AI_MODEL_GEMINI || 'gemini-2.5-flash').trim(),
-            pages: validatedFile.detectedPages,
+            pages: validatedBatch.totalPages,
             inputTokens: null,
             outputTokens: null,
             thoughtsTokens: null,
@@ -252,6 +265,9 @@ export class InvoiceScanService {
           scanId: savedFallback?.id ?? null,
           status: 'ERROR',
           errorCode: 'INVOICE_AI_UNAVAILABLE',
+          filesCount: validatedBatch.filesCount,
+          pages: validatedBatch.totalPages,
+          totalBytes: validatedBatch.totalBytes,
           durationMs: fallbackDurationMs,
           totalTokens: null,
           estimatedCostUsd: null,
@@ -282,7 +298,7 @@ export class InvoiceScanService {
         userId,
         provider: readerOutput.provider,
         model: readerOutput.model,
-        pages: validatedFile.detectedPages,
+        pages: validatedBatch.totalPages,
         inputTokens: readerOutput.inputTokens,
         outputTokens: readerOutput.outputTokens,
         thoughtsTokens: readerOutput.thoughtsTokens,
@@ -308,6 +324,9 @@ export class InvoiceScanService {
         scanId: scanRecord.id,
         status: 'OK',
         errorCode: null,
+        filesCount: validatedBatch.filesCount,
+        pages: validatedBatch.totalPages,
+        totalBytes: validatedBatch.totalBytes,
         durationMs: readerOutput.durationMs,
         totalTokens: readerOutput.totalTokens,
         estimatedCostUsd: readerOutput.estimatedCostUsd,

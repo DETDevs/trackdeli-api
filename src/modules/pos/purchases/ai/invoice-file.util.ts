@@ -1,12 +1,27 @@
 import { BadRequestException } from '@nestjs/common';
 
-export const INVOICE_SCAN_MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+export const INVOICE_SCAN_MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB por archivo
+export const INVOICE_SCAN_MAX_FILES = 6;
+export const INVOICE_SCAN_MAX_TOTAL_BYTES = 12 * 1024 * 1024; // 12 MB total binario (~16 MB en Base64)
 export const INVOICE_SCAN_MAX_PDF_PAGES = 5;
+export const INVOICE_SCAN_MAX_TOTAL_PAGES = 10;
 
 export interface ValidatedInvoiceFile {
   buffer: Buffer;
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
   detectedPages: number;
+}
+
+export interface UploadedInvoiceFilesMap {
+  file?: Express.Multer.File[];
+  files?: Express.Multer.File[];
+}
+
+export interface ValidatedInvoiceBatch {
+  files: ValidatedInvoiceFile[];
+  filesCount: number;
+  totalPages: number;
+  totalBytes: number;
 }
 
 /**
@@ -166,5 +181,95 @@ export function validateInvoiceFileBuffer(
     buffer: file.buffer,
     mimeType: detectedMime,
     detectedPages,
+  };
+}
+
+/**
+ * 382n — Valida 1 archivo (campo `file`) o hasta 6 archivos ordenados (campo `files`) de una sola factura.
+ * Mantiene compatibilidad exacta con el flujo de un solo archivo y suma páginas y bytes totales.
+ */
+export function validateInvoiceFiles(
+  input:
+    | Express.Multer.File
+    | Express.Multer.File[]
+    | UploadedInvoiceFilesMap
+    | undefined,
+): ValidatedInvoiceBatch {
+  let rawFiles: Express.Multer.File[] = [];
+
+  if (input && !Array.isArray(input) && !('buffer' in input)) {
+    const singleArr = Array.isArray(input.file) ? input.file : [];
+    const multiArr = Array.isArray(input.files) ? input.files : [];
+
+    if (singleArr.length > 0 && multiArr.length > 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVOICE_FILES_CONFLICT',
+        message:
+          'Enviá la factura en el campo file o en files, pero no en los dos a la vez.',
+      });
+    }
+
+    rawFiles = multiArr.length > 0 ? multiArr : singleArr;
+  } else if (Array.isArray(input)) {
+    rawFiles = input;
+  } else if (input && 'buffer' in input) {
+    rawFiles = [input];
+  }
+
+  if (rawFiles.length === 0) {
+    throw new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'INVOICE_FILE_REQUIRED',
+      message: 'Debés subir una foto (JPG, PNG, WEBP) o un archivo PDF de la factura.',
+    });
+  }
+
+  if (rawFiles.length > INVOICE_SCAN_MAX_FILES) {
+    throw new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'INVOICE_FILES_TOO_MANY',
+      message: `Podés subir hasta ${INVOICE_SCAN_MAX_FILES} archivos por factura.`,
+    });
+  }
+
+  const validatedFiles: ValidatedInvoiceFile[] = [];
+  let totalBytes = 0;
+  let totalPages = 0;
+
+  for (const rawFile of rawFiles) {
+    const validated = validateInvoiceFileBuffer(rawFile);
+    validatedFiles.push(validated);
+    totalBytes += validated.buffer.length;
+    totalPages += validated.detectedPages;
+  }
+
+  if (totalBytes > INVOICE_SCAN_MAX_TOTAL_BYTES) {
+    throw new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'INVOICE_FILES_TOTAL_TOO_LARGE',
+      message:
+        'Los archivos superan el límite total de 12 MB. Reducí su tamaño o subí menos imágenes.',
+    });
+  }
+
+  if (totalPages > INVOICE_SCAN_MAX_TOTAL_PAGES) {
+    throw new BadRequestException({
+      statusCode: 400,
+      error: 'Bad Request',
+      code: 'INVOICE_FILES_TOO_MANY_PAGES',
+      message: `La factura suma ${totalPages} páginas y el máximo permitido es ${INVOICE_SCAN_MAX_TOTAL_PAGES}. Dividila en partes más pequeñas.`,
+    });
+  }
+
+  return {
+    files: validatedFiles,
+    filesCount: validatedFiles.length,
+    totalPages,
+    totalBytes,
   };
 }

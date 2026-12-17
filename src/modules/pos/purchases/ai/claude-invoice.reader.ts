@@ -15,7 +15,7 @@ export class ClaudeInvoiceReader implements InvoiceReader {
   readonly providerName = 'claude';
   private readonly logger = new Logger(ClaudeInvoiceReader.name);
 
-  async read(_file: InvoiceFileInput): Promise<InvoiceReaderOutput> {
+  async read(_files: InvoiceFileInput[]): Promise<InvoiceReaderOutput> {
     const model =
       (process.env.INVOICE_AI_MODEL_CLAUDE || '').trim() || 'claude-sonnet-4';
     const apiKey = (process.env.ANTHROPIC_API_KEY || '').trim();

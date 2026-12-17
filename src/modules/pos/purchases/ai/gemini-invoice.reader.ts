@@ -50,6 +50,14 @@ const INVOICE_EXTRACTION_PROMPT = [
   '12. Lote y vencimiento (lotNumber, expiryDate): devolvelos solo si están impresos para esa línea; si no, null.',
 ].join('\n');
 
+const MULTI_PAGE_EXTRACTION_ADDENDUM = [
+  '13. Las páginas adjuntas son partes consecutivas de UNA sola factura, en orden.',
+  '14. Los datos del proveedor, el número de factura, la fecha y el total pueden estar en páginas distintas; consolidalos en una sola cabecera.',
+  '15. Mantené los renglones que realmente aparezcan repetidos dentro de la factura (regla 4), pero si un mismo renglón aparece solapado o repetido en el borde entre dos fotos consecutivas, o partido entre dos páginas, devolvelo una sola vez completo.',
+  '16. Algunas fotos pueden estar giradas o inclinadas; leelas igual.',
+  '17. No inventes renglones ni datos que no se vean claramente.',
+].join('\n');
+
 const GEMINI_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -96,7 +104,7 @@ export class GeminiInvoiceReader implements InvoiceReader {
   readonly providerName = 'gemini';
   private readonly logger = new Logger(GeminiInvoiceReader.name);
 
-  async read(file: InvoiceFileInput): Promise<InvoiceReaderOutput> {
+  async read(files: InvoiceFileInput[]): Promise<InvoiceReaderOutput> {
     const primaryModel =
       (process.env.INVOICE_AI_MODEL_GEMINI || '').trim() ||
       DEFAULT_GEMINI_INVOICE_MODEL;
@@ -104,6 +112,24 @@ export class GeminiInvoiceReader implements InvoiceReader {
     const fallbackModel =
       rawFallback && rawFallback !== primaryModel ? rawFallback : null;
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new InvoiceReaderError({
+        httpStatus: 503,
+        code: 'INVOICE_AI_UNAVAILABLE',
+        publicMessage:
+          'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
+        provider: this.providerName,
+        model: primaryModel,
+        attempts: 0,
+        providerStatus: null,
+        providerReason: null,
+        providerMessage: 'EMPTY_FILES_INPUT',
+        retryable: false,
+        attemptsDetail: [],
+        shouldLogScan: false,
+      });
+    }
 
     if (!apiKey) {
       this.logger.warn(
@@ -134,19 +160,40 @@ export class GeminiInvoiceReader implements InvoiceReader {
       process.env.INVOICE_AI_TOTAL_BUDGET_MS,
     );
 
+    const isMultiFile = files.length > 1;
+    const promptText = isMultiFile
+      ? `${INVOICE_EXTRACTION_PROMPT}\n${MULTI_PAGE_EXTRACTION_ADDENDUM}`
+      : INVOICE_EXTRACTION_PROMPT;
+
+    const parts: Array<
+      { text: string } | { inlineData: { mimeType: string; data: string } }
+    > = [{ text: promptText }];
+
+    if (!isMultiFile) {
+      parts.push({
+        inlineData: {
+          mimeType: files[0].mimeType,
+          data: files[0].buffer.toString('base64'),
+        },
+      });
+    } else {
+      const totalFiles = files.length;
+      for (let idx = 0; idx < totalFiles; idx++) {
+        parts.push({ text: `Página ${idx + 1} de ${totalFiles}` });
+        parts.push({
+          inlineData: {
+            mimeType: files[idx].mimeType,
+            data: files[idx].buffer.toString('base64'),
+          },
+        });
+      }
+    }
+
     const payloadBody = JSON.stringify({
       contents: [
         {
           role: 'user',
-          parts: [
-            { text: INVOICE_EXTRACTION_PROMPT },
-            {
-              inlineData: {
-                mimeType: file.mimeType,
-                data: file.buffer.toString('base64'),
-              },
-            },
-          ],
+          parts,
         },
       ],
       generationConfig: {
