@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Post,
   Put,
@@ -24,6 +26,7 @@ import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
+import { PreviewPriceSuggestionsDto } from './dto/preview-price-suggestions.dto';
 import { InvoiceScanService } from './ai/invoice-scan.service';
 import { InvoiceScanFileInterceptor } from './ai/invoice-scan-file.interceptor';
 import { UploadedInvoiceFilesMap } from './ai/invoice-file.util';
@@ -89,6 +92,16 @@ export class PurchasesController {
       user.sub,
       qSupplierId || bodySupplierId,
     );
+  }
+
+  @Post('price-suggestions')
+  @HttpCode(HttpStatus.OK)
+  previewPriceSuggestions(
+    @Body() dto: PreviewPriceSuggestionsDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.previewPriceSuggestions(dto, resolveBusinessId(user, qBid));
   }
 
   @Post()

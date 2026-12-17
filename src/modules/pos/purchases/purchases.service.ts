@@ -25,6 +25,7 @@ import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
+import { PreviewPriceSuggestionsDto } from './dto/preview-price-suggestions.dto';
 import { normalizePurchaseInvoiceNumber } from './purchase-invoice.util';
 import { normalizeSupplierCode } from './ai/invoice-matcher.util';
 import { buildBusinessDateRange } from '../../../common/utils/date.util';
@@ -33,6 +34,154 @@ import {
   parseAndValidateExpiryDate,
 } from '../../../common/utils/expiry-date.util';
 import { validateProductQuantity, round3 } from '../products/product-unit.util';
+
+export interface PurchasePriceSuggestionItem {
+  productId: string;
+  name: string;
+  sku: string | null;
+  previousCost: number;
+  newCost: number;
+  costChangePercent: number | null;
+  currentPrice: number;
+  suggestedPrice: number;
+  previousSupplierName: string | null;
+  comparisonLabel: string;
+}
+
+export interface PurchasePriceSuggestions {
+  sameSupplier: PurchasePriceSuggestionItem[];
+  otherSupplier: PurchasePriceSuggestionItem[];
+  general: PurchasePriceSuggestionItem[];
+}
+
+/**
+ * 386b — Fórmula estándar del API para precio sugerido por margen configurado
+ * (idéntica a la usada en create() y applyPriceUpdates()).
+ */
+export function calculatePriceFromMarkup(cost: number, markupPct: number): number {
+  return Math.round(cost * (1 + markupPct / 100) * 100) / 100;
+}
+
+export interface PriceSuggestionCandidate {
+  productId: string;
+  name: string;
+  sku: string | null;
+  newCost: number;
+  currentPrice: number;
+  effectiveMarkup: number;
+}
+
+/**
+ * 386e — Lógica pura compartida por buildPurchasePriceSuggestions (#386b)
+ * y previewPriceSuggestions (#386e): agrupa, compara contra el mismo proveedor
+ * o el costo previo y calcula el precio sugerido y las etiquetas.
+ */
+export function computePurchasePriceSuggestions(params: {
+  candidates: Iterable<PriceSuggestionCandidate>;
+  oldCostByProduct: Map<string, number | null>;
+  sameSupplierCostByProduct: Map<string, number>;
+  lastAnySupplierByProduct: Map<string, string | null>;
+  supplierName: string | null;
+  currencySymbol: string;
+}): PurchasePriceSuggestions {
+  const {
+    candidates,
+    oldCostByProduct,
+    sameSupplierCostByProduct,
+    lastAnySupplierByProduct,
+    supplierName,
+    currencySymbol,
+  } = params;
+
+  const hasSupplier = Boolean(supplierName);
+  const sameSupplier: PurchasePriceSuggestionItem[] = [];
+  const otherSupplier: PurchasePriceSuggestionItem[] = [];
+  const general: PurchasePriceSuggestionItem[] = [];
+
+  for (const cand of candidates) {
+    const suggestedPrice = calculatePriceFromMarkup(
+      cand.newCost,
+      cand.effectiveMarkup,
+    );
+
+    if (hasSupplier) {
+      if (sameSupplierCostByProduct.has(cand.productId)) {
+        const previousCost = sameSupplierCostByProduct.get(cand.productId)!;
+        if (Math.abs(cand.newCost - previousCost) < 0.005) {
+          continue;
+        }
+        const costChangePercent =
+          previousCost > 0
+            ? Math.round(((cand.newCost - previousCost) / previousCost) * 1000) / 10
+            : null;
+
+        sameSupplier.push({
+          productId: cand.productId,
+          name: cand.name,
+          sku: cand.sku,
+          previousCost,
+          newCost: cand.newCost,
+          costChangePercent,
+          currentPrice: cand.currentPrice,
+          suggestedPrice,
+          previousSupplierName: supplierName,
+          comparisonLabel: `Antes con ${supplierName}: ${currencySymbol}${previousCost.toFixed(2)}`,
+        });
+      } else {
+        const previousCost = oldCostByProduct.get(cand.productId) ?? null;
+        if (previousCost == null || Math.abs(cand.newCost - previousCost) < 0.005) {
+          continue;
+        }
+        const costChangePercent =
+          previousCost > 0
+            ? Math.round(((cand.newCost - previousCost) / previousCost) * 1000) / 10
+            : null;
+        const prevSupplierName = lastAnySupplierByProduct.get(cand.productId) ?? null;
+        const comparisonLabel = prevSupplierName
+          ? `Costo anterior de otro proveedor: ${prevSupplierName}`
+          : 'Costo anterior del catálogo';
+
+        otherSupplier.push({
+          productId: cand.productId,
+          name: cand.name,
+          sku: cand.sku,
+          previousCost,
+          newCost: cand.newCost,
+          costChangePercent,
+          currentPrice: cand.currentPrice,
+          suggestedPrice,
+          previousSupplierName: prevSupplierName,
+          comparisonLabel,
+        });
+      }
+    } else {
+      const previousCost = oldCostByProduct.get(cand.productId) ?? null;
+      if (previousCost == null || Math.abs(cand.newCost - previousCost) < 0.005) {
+        continue;
+      }
+      const costChangePercent =
+        previousCost > 0
+          ? Math.round(((cand.newCost - previousCost) / previousCost) * 1000) / 10
+          : null;
+      const prevSupplierName = lastAnySupplierByProduct.get(cand.productId) ?? null;
+
+      general.push({
+        productId: cand.productId,
+        name: cand.name,
+        sku: cand.sku,
+        previousCost,
+        newCost: cand.newCost,
+        costChangePercent,
+        currentPrice: cand.currentPrice,
+        suggestedPrice,
+        previousSupplierName: prevSupplierName,
+        comparisonLabel: `Costo anterior: ${currencySymbol}${previousCost.toFixed(2)}`,
+      });
+    }
+  }
+
+  return { sameSupplier, otherSupplier, general };
+}
 import { assertNotVariantParent } from '../products/variant.utils';
 
 import { BatchesService } from '../batches/batches.service';
@@ -687,10 +836,457 @@ export class PurchasesService {
     });
 
     this.logger.log(`[create] Compra registrada: id=${result.id} factura=${trimmedInvoice} total=${calculatedTotalDec.toFixed(2)}`);
+
+    // 386b: Calcular precios sugeridos por cambio de costo DESPUÉS del commit (aditivo, nunca rompe el 201)
+    let priceSuggestions: PurchasePriceSuggestions | undefined;
+    try {
+      priceSuggestions = await this.buildPurchasePriceSuggestions({
+        purchase: result,
+        dto,
+        businessId,
+      });
+    } catch (err: any) {
+      this.logger.warn(
+        `[create] No se pudieron calcular sugerencias de precio tras registrar la compra: ${err?.message || 'error inesperado'}`,
+      );
+    }
+
     const formatted = this.formatPurchase(result);
-    return duplicateInvoiceWarning
-      ? { ...formatted, duplicateInvoiceWarning }
-      : formatted;
+    return {
+      ...formatted,
+      ...(duplicateInvoiceWarning ? { duplicateInvoiceWarning } : {}),
+      ...(priceSuggestions ? { priceSuggestions } : {}),
+    };
+  }
+
+  /**
+   * 386b — Calcula sugerencias de precio por cambio de costo DESPUÉS del commit de la compra,
+   * comparando contra el mismo proveedor cuando existe historial de compras RECEIVED para ese proveedor.
+   * Todas las consultas van en lote (sin N+1).
+   */
+  async buildPurchasePriceSuggestions(params: {
+    purchase: any;
+    dto: CreatePurchaseDto;
+    businessId: string;
+  }): Promise<PurchasePriceSuggestions> {
+    const empty: PurchasePriceSuggestions = {
+      sameSupplier: [],
+      otherSupplier: [],
+      general: [],
+    };
+
+    const { purchase, dto, businessId } = params;
+    const purchaseItems: any[] = Array.isArray(purchase?.items) ? purchase.items : [];
+    if (purchaseItems.length === 0) {
+      return empty;
+    }
+
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: {
+        currency: true,
+        defaultMarkupPct: true,
+        autoUpdatePriceOnPurchase: true,
+      },
+    });
+
+    // Si autoUpdatePriceOnPurchase está activo, los productos con margen ya actualizaron su precio en create()
+    if (business?.autoUpdatePriceOnPurchase) {
+      return empty;
+    }
+
+    const defaultMarkupPct =
+      business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null;
+    const currencySymbol =
+      (business?.currency || 'NIO').toUpperCase() === 'USD' ? 'US$' : 'C$';
+
+    // Identificar productos cuyo precio se actualizó explícitamente (updatePrice: true) en esta compra
+    const explicitlyUpdatedProductIds = new Set<string>();
+    for (const reqItem of dto.items || []) {
+      if (reqItem.updatePrice && reqItem.productId) {
+        explicitlyUpdatedProductIds.add(reqItem.productId);
+      }
+    }
+
+    // Consolidar la última línea por producto con margen configurado (y no actualizado en esta compra)
+    const candidateByProduct = new Map<
+      string,
+      {
+        productId: string;
+        name: string;
+        sku: string | null;
+        newCost: number;
+        currentPrice: number;
+        effectiveMarkup: number;
+      }
+    >();
+
+    for (const item of purchaseItems) {
+      const prod = item.product;
+      if (!prod || !item.productId) continue;
+      if (explicitlyUpdatedProductIds.has(item.productId)) continue;
+
+      const effectiveMarkup =
+        prod.markupPct != null ? Number(prod.markupPct) : defaultMarkupPct;
+      if (effectiveMarkup == null || !Number.isFinite(effectiveMarkup)) continue;
+
+      const factor =
+        item.conversionFactor != null && Number(item.conversionFactor) > 0
+          ? Number(item.conversionFactor)
+          : 1;
+      const newCost = Number(
+        new Prisma.Decimal(item.unitCost.toString()).div(factor).toDecimalPlaces(4),
+      );
+
+      candidateByProduct.set(item.productId, {
+        productId: item.productId,
+        name: prod.name,
+        sku: prod.sku ?? null,
+        newCost,
+        currentPrice: Number(prod.price ?? 0),
+        effectiveMarkup,
+      });
+    }
+
+    const candidateProductIds = Array.from(candidateByProduct.keys());
+    if (candidateProductIds.length === 0) {
+      return empty;
+    }
+
+    const supplierId: string | null = purchase.supplierId || null;
+    const supplierName: string | null = purchase.supplier?.name?.trim() || null;
+    const hasSupplier = Boolean(supplierId && supplierName);
+
+    // Consultas en lote (máximo 3 consultas sin importar cuántas líneas tenga la compra)
+    const [costHistories, supplierMaps] = await Promise.all([
+      this.prisma.productCostHistory.findMany({
+        where: {
+          businessId,
+          purchaseId: purchase.id,
+          productId: { in: candidateProductIds },
+        },
+        orderBy: { date: 'asc' },
+        select: {
+          productId: true,
+          oldCost: true,
+          newCost: true,
+        },
+      }),
+      this.fetchSupplierComparisonMaps({
+        businessId,
+        candidateProductIds,
+        supplierId: hasSupplier ? supplierId : null,
+        excludePurchaseId: purchase.id,
+      }),
+    ]);
+
+    // Primer oldCost por producto en esta compra (costo real previo a registrar la compra)
+    const oldCostByProduct = new Map<string, number | null>();
+    for (const h of costHistories) {
+      if (!oldCostByProduct.has(h.productId)) {
+        oldCostByProduct.set(
+          h.productId,
+          h.oldCost != null ? Number(h.oldCost) : null,
+        );
+      }
+    }
+
+    return computePurchasePriceSuggestions({
+      candidates: candidateByProduct.values(),
+      oldCostByProduct,
+      sameSupplierCostByProduct: supplierMaps.sameSupplierCostByProduct,
+      lastAnySupplierByProduct: supplierMaps.lastAnySupplierByProduct,
+      supplierName: hasSupplier ? supplierName : null,
+      currencySymbol,
+    });
+  }
+
+  /**
+   * 386e — Vista previa de precios sugeridos antes de guardar la compra (solo lectura).
+   * Nunca lanza error al cliente: si algo falla, registra WARN y devuelve { priceSuggestions: null }.
+   */
+  async previewPriceSuggestions(
+    dto: PreviewPriceSuggestionsDto,
+    businessId: string,
+  ): Promise<{ priceSuggestions: PurchasePriceSuggestions | null }> {
+    try {
+      const priceSuggestions = await this.computePreviewPriceSuggestions(
+        dto,
+        businessId,
+      );
+      return { priceSuggestions };
+    } catch (err: any) {
+      this.logger.warn(
+        `[previewPriceSuggestions] No se pudieron calcular sugerencias de precio: ${err?.message || 'error inesperado'}`,
+      );
+      return { priceSuggestions: null };
+    }
+  }
+
+  /**
+   * 386e — Cálculo de vista previa en solo lectura usando consultas en lote y la
+   * misma función pura computePurchasePriceSuggestions que usa el guardado (#386b).
+   */
+  async computePreviewPriceSuggestions(
+    dto: PreviewPriceSuggestionsDto,
+    businessId: string,
+  ): Promise<PurchasePriceSuggestions> {
+    const empty: PurchasePriceSuggestions = {
+      sameSupplier: [],
+      otherSupplier: [],
+      general: [],
+    };
+
+    const rawItems = Array.isArray(dto?.items) ? dto.items : [];
+    if (rawItems.length === 0) {
+      return empty;
+    }
+
+    const uniqueProductIds = Array.from(
+      new Set(
+        rawItems
+          .map((it) => (typeof it.productId === 'string' ? it.productId.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    if (uniqueProductIds.length === 0) {
+      return empty;
+    }
+
+    const presentationIds = Array.from(
+      new Set(
+        rawItems
+          .filter(
+            (it) =>
+              !(it.conversionFactor != null && Number(it.conversionFactor) > 0) &&
+              typeof it.presentationId === 'string' &&
+              it.presentationId.trim().length > 0,
+          )
+          .map((it) => it.presentationId!.trim()),
+      ),
+    );
+
+    const rawSupplierId =
+      typeof dto.supplierId === 'string' && dto.supplierId.trim().length > 0
+        ? dto.supplierId.trim()
+        : null;
+
+    // Lote 1: negocio, productos del negocio, proveedor (si viene) y presentaciones (si aplica)
+    const [business, products, supplier, presentations] = await Promise.all([
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: {
+          currency: true,
+          defaultMarkupPct: true,
+          autoUpdatePriceOnPurchase: true,
+        },
+      }),
+      this.prisma.product.findMany({
+        where: {
+          businessId,
+          id: { in: uniqueProductIds },
+        },
+        select: {
+          id: true,
+          name: true,
+          sku: true,
+          cost: true,
+          price: true,
+          markupPct: true,
+        },
+      }),
+      rawSupplierId
+        ? this.prisma.supplier.findFirst({
+            where: { id: rawSupplierId, businessId },
+            select: { id: true, name: true },
+          })
+        : Promise.resolve(null),
+      presentationIds.length > 0
+        ? this.prisma.productPresentation.findMany({
+            where: {
+              businessId,
+              id: { in: presentationIds },
+            },
+            select: {
+              id: true,
+              productId: true,
+              factor: true,
+              isActive: true,
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    if (rawSupplierId && !supplier) {
+      this.logger.warn(
+        '[previewPriceSuggestions] El proveedor indicado no pertenece al negocio o no existe; se calcula sin proveedor.',
+      );
+    }
+
+    // Si autoUpdatePriceOnPurchase está activo, al guardar el precio se actualiza solo
+    if (business?.autoUpdatePriceOnPurchase) {
+      return empty;
+    }
+
+    const defaultMarkupPct =
+      business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null;
+    const currencySymbol =
+      (business?.currency || 'NIO').toUpperCase() === 'USD' ? 'US$' : 'C$';
+
+    const productById = new Map(products.map((p) => [p.id, p]));
+    const presentationById = new Map(presentations.map((pr) => [pr.id, pr]));
+
+    const explicitlyUpdatedProductIds = new Set<string>();
+    for (const reqItem of rawItems) {
+      if (reqItem.updatePrice && reqItem.productId) {
+        explicitlyUpdatedProductIds.add(reqItem.productId.trim());
+      }
+    }
+
+    const candidateByProduct = new Map<string, PriceSuggestionCandidate>();
+    const oldCostByProduct = new Map<string, number | null>();
+
+    for (const item of rawItems) {
+      const pid = typeof item.productId === 'string' ? item.productId.trim() : '';
+      if (!pid || explicitlyUpdatedProductIds.has(pid)) continue;
+
+      const prod = productById.get(pid);
+      if (!prod) continue; // Ignorar productos que no pertenecen al negocio
+
+      const effectiveMarkup =
+        prod.markupPct != null ? Number(prod.markupPct) : defaultMarkupPct;
+      if (effectiveMarkup == null || !Number.isFinite(effectiveMarkup)) continue;
+
+      let factor = 1;
+      if (item.conversionFactor != null && Number(item.conversionFactor) > 0) {
+        factor = Number(item.conversionFactor);
+      } else if (item.presentationId) {
+        const pres = presentationById.get(item.presentationId.trim());
+        if (pres && pres.productId === prod.id && pres.isActive && Number(pres.factor) > 0) {
+          factor = Number(pres.factor);
+        }
+      }
+
+      const newCost = Number(
+        new Prisma.Decimal(item.unitCost).div(factor).toDecimalPlaces(4),
+      );
+
+      candidateByProduct.set(prod.id, {
+        productId: prod.id,
+        name: prod.name,
+        sku: prod.sku ?? null,
+        newCost,
+        currentPrice: Number(prod.price ?? 0),
+        effectiveMarkup,
+      });
+
+      if (!oldCostByProduct.has(prod.id)) {
+        oldCostByProduct.set(
+          prod.id,
+          prod.cost != null ? Number(prod.cost) : null,
+        );
+      }
+    }
+
+    const candidateProductIds = Array.from(candidateByProduct.keys());
+    if (candidateProductIds.length === 0) {
+      return empty;
+    }
+
+    const supplierId = supplier?.id ?? null;
+    const supplierName = supplier?.name?.trim() || null;
+    const hasSupplier = Boolean(supplierId && supplierName);
+
+    // Lote 2: historial por proveedor en consultas en bloque (máximo 2 queries)
+    const supplierMaps = await this.fetchSupplierComparisonMaps({
+      businessId,
+      candidateProductIds,
+      supplierId: hasSupplier ? supplierId : null,
+      excludePurchaseId: null,
+    });
+
+    return computePurchasePriceSuggestions({
+      candidates: candidateByProduct.values(),
+      oldCostByProduct,
+      sameSupplierCostByProduct: supplierMaps.sameSupplierCostByProduct,
+      lastAnySupplierByProduct: supplierMaps.lastAnySupplierByProduct,
+      supplierName: hasSupplier ? supplierName : null,
+      currencySymbol,
+    });
+  }
+
+  /**
+   * 386b / 386e — Consultas en lote (sin N+1) para obtener el último costo RECEIVED
+   * con el mismo proveedor y el nombre del proveedor de la última compra RECEIVED previa.
+   */
+  private async fetchSupplierComparisonMaps(params: {
+    businessId: string;
+    candidateProductIds: string[];
+    supplierId: string | null;
+    excludePurchaseId: string | null;
+  }): Promise<{
+    sameSupplierCostByProduct: Map<string, number>;
+    lastAnySupplierByProduct: Map<string, string | null>;
+  }> {
+    const { businessId, candidateProductIds, supplierId, excludePurchaseId } = params;
+    const excludeClause = excludePurchaseId
+      ? Prisma.sql`AND p."id" <> ${excludePurchaseId}`
+      : Prisma.empty;
+
+    const [sameSupplierLastRows, anyPreviousPurchaseRows] = await Promise.all([
+      supplierId
+        ? this.prisma.$queryRaw<
+            Array<{ productId: string; unitCost: any; conversionFactor: any }>
+          >`
+            SELECT DISTINCT ON (pi."productId")
+              pi."productId",
+              pi."unitCost",
+              pi."conversionFactor"
+            FROM "pos_purchase_items" pi
+            INNER JOIN "pos_purchases" p ON p."id" = pi."purchaseId"
+            WHERE p."businessId" = ${businessId}
+              AND p."supplierId" = ${supplierId}
+              AND p."status" = 'RECEIVED'
+              ${excludeClause}
+              AND pi."productId" = ANY(${candidateProductIds}::text[])
+            ORDER BY pi."productId", p."purchaseDate" DESC, pi."createdAt" DESC
+          `
+        : Promise.resolve(
+            [] as Array<{ productId: string; unitCost: any; conversionFactor: any }>,
+          ),
+      this.prisma.$queryRaw<Array<{ productId: string; supplierName: string | null }>>`
+        SELECT DISTINCT ON (pi."productId")
+          pi."productId",
+          s."name" AS "supplierName"
+        FROM "pos_purchase_items" pi
+        INNER JOIN "pos_purchases" p ON p."id" = pi."purchaseId"
+        LEFT JOIN "pos_suppliers" s ON s."id" = p."supplierId"
+        WHERE p."businessId" = ${businessId}
+          AND p."status" = 'RECEIVED'
+          ${excludeClause}
+          AND pi."productId" = ANY(${candidateProductIds}::text[])
+        ORDER BY pi."productId", p."purchaseDate" DESC, pi."createdAt" DESC
+      `,
+    ]);
+
+    const sameSupplierCostByProduct = new Map<string, number>();
+    for (const row of sameSupplierLastRows) {
+      const factor =
+        row.conversionFactor != null && Number(row.conversionFactor) > 0
+          ? Number(row.conversionFactor)
+          : 1;
+      const baseCost = Number(
+        new Prisma.Decimal(row.unitCost.toString()).div(factor).toDecimalPlaces(4),
+      );
+      sameSupplierCostByProduct.set(row.productId, baseCost);
+    }
+
+    const lastAnySupplierByProduct = new Map<string, string | null>();
+    for (const row of anyPreviousPurchaseRows) {
+      lastAnySupplierByProduct.set(row.productId, row.supplierName?.trim() || null);
+    }
+
+    return { sameSupplierCostByProduct, lastAnySupplierByProduct };
   }
 
   /**
