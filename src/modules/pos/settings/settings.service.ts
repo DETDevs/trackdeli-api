@@ -29,6 +29,8 @@ export class SettingsService {
         warrantyReplacementPolicy: true,
         warrantyMaxReplacementsPerUnit: true,
         warrantyLimitAction: true,
+        aiInvoiceScanEnabled: true,
+        aiInvoiceScanDailyLimit: true,
         deliveryChannelEnabled: true, pedidosYaChannelEnabled: true,
         deliveryDefaultFee: true, deliveryTaxable: true, deliveryRequireDriver: true,
         pedidosYaCommissionPct: true, pedidosYaTaxPct: true,
@@ -101,6 +103,10 @@ export class SettingsService {
       warrantyMaxReplacementsPerUnit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
       warranty_limit_action: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+      ai_invoice_scan_enabled: Boolean((business as any).aiInvoiceScanEnabled),
+      aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
+      ai_invoice_scan_daily_limit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
+      aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
       saleUnits,
       channels: {
         delivery: {

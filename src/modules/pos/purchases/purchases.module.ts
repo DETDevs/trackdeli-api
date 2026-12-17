@@ -7,6 +7,9 @@ import { AuditModule } from '../audit/audit.module';
 import { IdempotencyModule } from '../idempotency/idempotency.module';
 import { BusinessProductsModule } from '../../business-products/business-products.module';
 import { BatchesModule } from '../batches/batches.module';
+import { InvoiceScanService } from './ai/invoice-scan.service';
+import { GeminiInvoiceReader } from './ai/gemini-invoice.reader';
+import { ClaudeInvoiceReader } from './ai/claude-invoice.reader';
 
 @Module({
   imports: [
@@ -18,7 +21,12 @@ import { BatchesModule } from '../batches/batches.module';
     BatchesModule,
   ],
   controllers: [PurchasesController],
-  providers: [PurchasesService],
+  providers: [
+    PurchasesService,
+    InvoiceScanService,
+    GeminiInvoiceReader,
+    ClaudeInvoiceReader,
+  ],
   exports: [PurchasesService],
 })
 export class PurchasesModule {}

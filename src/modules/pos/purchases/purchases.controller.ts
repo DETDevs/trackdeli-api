@@ -6,6 +6,7 @@ import {
   Post,
   Put,
   Query,
+  UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -23,13 +24,18 @@ import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
+import { InvoiceScanService } from './ai/invoice-scan.service';
+import { InvoiceScanFileInterceptor } from './ai/invoice-scan-file.interceptor';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
 @Controller('pos/purchases')
 export class PurchasesController {
-  constructor(private readonly service: PurchasesService) {}
+  constructor(
+    private readonly service: PurchasesService,
+    private readonly invoiceScanService: InvoiceScanService,
+  ) {}
 
   @Get()
   findAll(
@@ -65,6 +71,20 @@ export class PurchasesController {
       invoiceNumber,
       excludeId,
     });
+  }
+
+  @Post('scan-invoice')
+  @UseInterceptors(InvoiceScanFileInterceptor)
+  scanInvoice(
+    @UploadedFile() file: Express.Multer.File,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.invoiceScanService.scanInvoice(
+      file,
+      resolveBusinessId(user, qBid),
+      user.sub,
+    );
   }
 
   @Post()

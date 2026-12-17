@@ -26,6 +26,7 @@ import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
 import { normalizePurchaseInvoiceNumber } from './purchase-invoice.util';
+import { normalizeSupplierCode } from './ai/invoice-matcher.util';
 import { buildBusinessDateRange } from '../../../common/utils/date.util';
 import {
   parseAndValidateDateInRange,
@@ -548,6 +549,50 @@ export class PurchasesService {
         await recalculateDependentParentsForComponents(tx, businessId, touchedProductIds);
       }
 
+      // 382a: Aprender códigos de proveedor en la misma transacción (solo si viene supplierId y supplierCode)
+      if (dto.supplierId) {
+        const codesToLearn = new Map<
+          string,
+          { productId: string; presentationId: string | null }
+        >();
+        for (const item of dto.items) {
+          const normalizedCode = normalizeSupplierCode(item.supplierCode);
+          if (normalizedCode) {
+            codesToLearn.set(normalizedCode, {
+              productId: item.productId,
+              presentationId: item.presentationId || null,
+            });
+          }
+        }
+        if (codesToLearn.size > 0) {
+          const now = new Date();
+          for (const [supplierCode, mapping] of codesToLearn.entries()) {
+            await tx.supplierProductCode.upsert({
+              where: {
+                businessId_supplierId_supplierCode: {
+                  businessId,
+                  supplierId: dto.supplierId,
+                  supplierCode,
+                },
+              },
+              create: {
+                businessId,
+                supplierId: dto.supplierId,
+                supplierCode,
+                productId: mapping.productId,
+                presentationId: mapping.presentationId,
+                lastUsedAt: now,
+              },
+              update: {
+                productId: mapping.productId,
+                presentationId: mapping.presentationId,
+                lastUsedAt: now,
+              },
+            });
+          }
+        }
+      }
+
       // If credit purchase, create PayableAccount and optional down payment
       if (isCredit) {
         const initialBalance = calculatedTotalDec.minus(downPaymentDec);
@@ -653,7 +698,7 @@ export class PurchasesService {
    * (trim, mayúsculas, sin espacios ni ceros a la izquierda) coincida.
    * Vacío, "S/N", "SN" y "S-N" nunca se consideran duplicados.
    */
-  private async findDuplicateInvoice(
+  async findDuplicateInvoice(
     db: PrismaService | Prisma.TransactionClient,
     businessId: string,
     supplierId: string | null | undefined,
