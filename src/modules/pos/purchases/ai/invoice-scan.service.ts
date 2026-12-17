@@ -69,6 +69,7 @@ export class InvoiceScanService {
       | undefined,
     businessId: string,
     userId: string,
+    requestedSupplierId?: string,
   ) {
     // 1. Verificar estado del negocio e interruptor antes de procesar
     const business = await this.prisma.business.findUnique({
@@ -344,13 +345,32 @@ export class InvoiceScanService {
       select: { id: true, name: true, taxId: true },
     });
 
-    const matchedSupplier = matchSupplierFromCatalog(
-      raw.supplierName,
-      raw.supplierTaxId,
-      suppliers,
-    );
+    // 386a: Si viene supplierId explícito, validar que pertenezca al negocio activo.
+    // Si es válido, gana sobre matchedSupplier; si no pertenece, se ignora con WARN sin datos sensibles.
+    const cleanRequestedSupplierId = requestedSupplierId?.trim() || null;
+    let explicitSupplier: { id: string; name: string } | null = null;
+    if (cleanRequestedSupplierId) {
+      const found = suppliers.find((s) => s.id === cleanRequestedSupplierId);
+      if (found) {
+        explicitSupplier = { id: found.id, name: found.name };
+      } else {
+        this.logger.warn(
+          '[InvoiceScanService] supplierId recibido en scan-invoice no pertenece al negocio activo; se ignora.',
+        );
+      }
+    }
 
-    const [activeProductsRaw, learnedCodesRaw, duplicateInvoice] = await Promise.all([
+    const matchedSupplier =
+      explicitSupplier ??
+      matchSupplierFromCatalog(raw.supplierName, raw.supplierTaxId, suppliers);
+
+    const supplierHistoryStartedAt = Date.now();
+    const [
+      activeProductsRaw,
+      learnedCodesRaw,
+      duplicateInvoice,
+      supplierPurchasedRows,
+    ] = await Promise.all([
       this.prisma.product.findMany({
         where: {
           businessId,
@@ -364,6 +384,7 @@ export class InvoiceScanService {
           barcode: true,
           unit: true,
           tracksBatches: true,
+          attributes: true,
           presentations: {
             where: { isActive: true },
             select: {
@@ -400,32 +421,63 @@ export class InvoiceScanService {
             raw.invoiceNumber,
           )
         : Promise.resolve(null),
+      matchedSupplier
+        ? this.prisma.$queryRaw<Array<{ productId: string }>>`
+            SELECT DISTINCT pi."productId"
+            FROM "pos_purchase_items" pi
+            INNER JOIN "pos_purchases" p ON p."id" = pi."purchaseId"
+            WHERE p."businessId" = ${businessId}
+              AND p."supplierId" = ${matchedSupplier.id}
+              AND p."status" = 'RECEIVED'
+          `
+        : Promise.resolve([] as Array<{ productId: string }>),
     ]);
+    const supplierHistoryQueryMs = Date.now() - supplierHistoryStartedAt;
+    if (matchedSupplier) {
+      this.logger.debug(
+        `[InvoiceScanService] Historial de productos del proveedor cargado en ${supplierHistoryQueryMs}ms (productos=${supplierPurchasedRows.length}).`,
+      );
+    }
 
     const catalogTruncated = activeProductsRaw.length > INVOICE_MATCH_MAX_PRODUCTS;
     const activeProducts: CatalogProductItem[] = (
       catalogTruncated
         ? activeProductsRaw.slice(0, INVOICE_MATCH_MAX_PRODUCTS)
         : activeProductsRaw
-    ).map((p) => ({
-      id: p.id,
-      name: p.name,
-      sku: p.sku,
-      barcode: p.barcode,
-      unit: p.unit,
-      tracksBatches: p.tracksBatches,
-      presentations: p.presentations.map((pr) => ({
-        id: pr.id,
-        productId: pr.productId,
-        name: pr.name,
-        factor: Number(pr.factor),
-        barcode: pr.barcode,
-        sku: pr.sku,
-        isActive: pr.isActive,
-      })),
-    }));
+    ).map((p) => {
+      const attrs =
+        p.attributes && typeof p.attributes === 'object'
+          ? (p.attributes as Record<string, any>)
+          : null;
+      const rawBrand = attrs?.marca ?? attrs?.brand ?? null;
+      const brand =
+        typeof rawBrand === 'string' && rawBrand.trim().length > 0
+          ? rawBrand.trim()
+          : null;
+      return {
+        id: p.id,
+        name: p.name,
+        sku: p.sku,
+        barcode: p.barcode,
+        unit: p.unit,
+        tracksBatches: p.tracksBatches,
+        brand,
+        presentations: p.presentations.map((pr) => ({
+          id: pr.id,
+          productId: pr.productId,
+          name: pr.name,
+          factor: Number(pr.factor),
+          barcode: pr.barcode,
+          sku: pr.sku,
+          isActive: pr.isActive,
+        })),
+      };
+    });
 
     const costResolution = resolveInvoiceCostsAndChecks(raw);
+    const supplierPurchasedProductIds = new Set(
+      supplierPurchasedRows.map((r) => r.productId),
+    );
     const { lines: matchedLines, warnings: matcherWarnings } =
       matchInvoiceLinesWithCatalog({
         rawLines: raw.lines,
@@ -433,6 +485,8 @@ export class InvoiceScanService {
         activeProducts,
         learnedCodes: learnedCodesRaw,
         businessTracksBatches: Boolean(business.tracksBatches),
+        supplierName: matchedSupplier?.name ?? null,
+        supplierPurchasedProductIds,
       });
 
     // 382a #6: Si currency viene null, asumir la moneda del negocio y NO marcar currencyMismatch

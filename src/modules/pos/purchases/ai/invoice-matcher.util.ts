@@ -19,6 +19,7 @@ export interface CatalogProductItem {
   barcode: string | null;
   unit: string;
   tracksBatches: boolean;
+  brand?: string | null;
   presentations: CatalogPresentationItem[];
 }
 
@@ -38,6 +39,8 @@ export type InvoiceLineMatchStatus = 'MATCHED' | 'SUGGESTED' | 'UNMATCHED';
 export type InvoiceLineMatchSource = 'LEARNED_CODE' | 'BARCODE' | 'SKU' | null;
 export type InvoiceCandidateMeasureCheck = 'OK' | 'UNKNOWN';
 
+export type InvoiceCandidateSupplierSignal = 'CODE' | 'HISTORY' | null;
+
 export interface InvoiceLineCandidate {
   productId: string;
   name: string;
@@ -46,6 +49,12 @@ export interface InvoiceLineCandidate {
   score: number;
   measureCheck: InvoiceCandidateMeasureCheck;
   note: string | null;
+  /** 386a: false cuando hay palabras distintivas en conflicto o measureCheck es UNKNOWN */
+  quickConfirmAllowed?: boolean;
+  /** 386a: señal del proveedor cuando la compra/factura tiene proveedor conocido */
+  supplierSignal?: InvoiceCandidateSupplierSignal;
+  /** 386a: palabras distintivas presentes solo en factura vs solo en candidato */
+  differingWords?: { invoice: string[]; candidate: string[] } | null;
 }
 
 export interface MatchedInvoiceLine {
@@ -527,6 +536,9 @@ export const INVOICE_MATCH_MIN_SCORE_OK = 0.42;
 export const INVOICE_MATCH_MIN_BASE_SCORE_UNKNOWN = 0.55;
 export const INVOICE_MATCH_MAX_SCORE_UNKNOWN = 0.69;
 export const INVOICE_MATCH_MIN_COMMON_TOKENS_UNKNOWN = 2;
+export const INVOICE_MATCH_SUPPLIER_HISTORY_BONUS = 0.12;
+export const INVOICE_MATCH_WORD_DIFF_PENALTY = 0.28;
+export const INVOICE_MATCH_WORD_DIFF_MAX_SCORE = 0.55;
 
 type MeasureClass =
   | 'dims'
@@ -547,6 +559,8 @@ type MeasureClass =
 export interface ExtractedMeasures {
   classes: Record<MeasureClass, Map<string, string>>; // key -> label
   looseNums: Set<string>;
+  /** 386a: texto remanente tras extraer medidas y números */
+  residualText: string;
 }
 
 const ALL_MEASURE_CLASSES: MeasureClass[] = [
@@ -873,7 +887,7 @@ function createEmptyMeasures(): ExtractedMeasures {
   for (const cls of ALL_MEASURE_CLASSES) {
     classes[cls] = new Map<string, string>();
   }
-  return { classes, looseNums: new Set<string>() };
+  return { classes, looseNums: new Set<string>(), residualText: '' };
 }
 
 function consumeMatches(
@@ -1186,7 +1200,134 @@ export function extractMeasures(rawText: string): ExtractedMeasures {
     result.looseNums.add(tok);
   }
 
+  result.residualText = work;
   return result;
+}
+
+/**
+ * 386a — Extrae tokens alfabéticos distintivos del texto residual (sin medidas ni dígitos),
+ * excluyendo stopwords, empaques genéricos y tokens de marca si el producto la declara.
+ */
+function extractDistinctiveTokens(
+  residualText: string,
+  brandText?: string | null,
+): string[] {
+  if (!residualText) return [];
+
+  const brandTokens = new Set<string>();
+  if (brandText) {
+    const cleanBrand = stripDiacritics(brandText)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    for (const bt of cleanBrand.split(/\s+/)) {
+      if (bt.length >= 3 && !/\d/.test(bt)) {
+        brandTokens.add(singularizeEs(bt));
+        brandTokens.add(bt);
+      }
+    }
+  }
+
+  const rawWords = residualText
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/);
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const raw of rawWords) {
+    if (!raw || raw.length < 3) continue;
+    if (/\d/.test(raw)) continue; // Ignorar códigos y modelos con dígitos
+    if (SPANISH_STOPWORDS.has(raw) || GENERIC_PACKAGING_WORDS.has(raw)) continue;
+    const sing = singularizeEs(raw);
+    if (sing.length < 3) continue;
+    if (SPANISH_STOPWORDS.has(sing) || GENERIC_PACKAGING_WORDS.has(sing)) continue;
+    if (brandTokens.has(raw) || brandTokens.has(sing)) continue;
+    if (!seen.has(sing)) {
+      seen.add(sing);
+      out.push(sing);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 386a — Verifica si dos palabras difieren en exactamente 1 carácter
+ * (sustitución, inserción o borrado) para tolerar errores de lectura OCR.
+ */
+function isEditDistanceAtMostOne(a: string, b: string): boolean {
+  const lenA = a.length;
+  const lenB = b.length;
+  if (Math.abs(lenA - lenB) > 1) return false;
+
+  if (lenA === lenB) {
+    let diffs = 0;
+    for (let i = 0; i < lenA; i++) {
+      if (a[i] !== b[i]) {
+        diffs++;
+        if (diffs > 1) return false;
+      }
+    }
+    return diffs <= 1;
+  }
+
+  const shorter = lenA < lenB ? a : b;
+  const longer = lenA < lenB ? b : a;
+  let i = 0;
+  let j = 0;
+  let diffs = 0;
+  while (i < shorter.length && j < longer.length) {
+    if (shorter[i] === longer[j]) {
+      i++;
+      j++;
+    } else {
+      diffs++;
+      if (diffs > 1) return false;
+      j++;
+    }
+  }
+  return true;
+}
+
+/**
+ * 386a — Dos tokens se consideran equivalentes si son iguales, si uno es prefijo del otro
+ * (mínimo 3 caracteres, ej. inod/inodoro, flex/flexible) o si difieren en 1 carácter (en palabras de 4+ letras).
+ */
+export function areDistinctiveTokensEquivalent(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length >= 3 && b.length >= 3 && (a.startsWith(b) || b.startsWith(a))) {
+    return true;
+  }
+  if (Math.min(a.length, b.length) >= 4 && isEditDistanceAtMostOne(a, b)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 386a — Detecta diferencias bilaterales de palabras distintivas (sin lista fija de antónimos):
+ * retorna los tokens que solo están en la factura y los que solo están en el candidato
+ * únicamente cuando ambos lados tienen al menos una palabra sin equivalente en el otro.
+ */
+export function findDistinctiveWordDiff(
+  lineTokens: string[],
+  candTokens: string[],
+): { invoice: string[]; candidate: string[] } | null {
+  if (lineTokens.length === 0 || candTokens.length === 0) return null;
+
+  const onlyInLine = lineTokens.filter(
+    (lt) => !candTokens.some((ct) => areDistinctiveTokensEquivalent(lt, ct)),
+  );
+  const onlyInCand = candTokens.filter(
+    (ct) => !lineTokens.some((lt) => areDistinctiveTokensEquivalent(lt, ct)),
+  );
+
+  if (onlyInLine.length > 0 && onlyInCand.length > 0) {
+    return { invoice: onlyInLine, candidate: onlyInCand };
+  }
+  return null;
 }
 
 interface MeasureComparison {
@@ -1392,6 +1533,8 @@ interface IndexedProduct {
   variants: Map<string, Set<string>>;
   bigrams: Map<string, number>;
   bigramSize: number;
+  distinctiveTokens: string[];
+  brandTokens: Set<string>;
 }
 
 /**
@@ -1408,8 +1551,26 @@ export function matchInvoiceLinesWithCatalog(params: {
   activeProducts: CatalogProductItem[];
   learnedCodes: LearnedCodeEntry[];
   businessTracksBatches: boolean;
+  /** 386a: nombre del proveedor efectivo (explícito o detectado en cabecera) */
+  supplierName?: string | null;
+  /** 386a: IDs de productos ya comprados antes a este proveedor (compras RECEIVED) */
+  supplierPurchasedProductIds?: Set<string> | string[];
 }): MatchInvoiceLinesResult {
-  const { rawLines, lineCosts, activeProducts, learnedCodes, businessTracksBatches } = params;
+  const {
+    rawLines,
+    lineCosts,
+    activeProducts,
+    learnedCodes,
+    businessTracksBatches,
+    supplierName,
+    supplierPurchasedProductIds,
+  } = params;
+
+  const effectiveSupplierName = supplierName?.trim() || null;
+  const supplierPurchasedSet: Set<string> =
+    supplierPurchasedProductIds instanceof Set
+      ? supplierPurchasedProductIds
+      : new Set(supplierPurchasedProductIds || []);
 
   const productById = new Map<string, CatalogProductItem>();
   const barcodeToPres = new Map<string, { product: CatalogProductItem; pres: CatalogPresentationItem }>();
@@ -1447,6 +1608,20 @@ export function matchInvoiceLinesWithCatalog(params: {
     const variants = extractVariantValues(normName);
     const bigrams = buildBigrams(normName);
     const bigramSize = Array.from(bigrams.values()).reduce((a, b) => a + b, 0);
+    const brandTokens = new Set<string>();
+    if (prod.brand) {
+      const cleanBrand = stripDiacritics(prod.brand)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+      for (const bt of cleanBrand.split(/\s+/)) {
+        if (bt.length >= 3 && !/\d/.test(bt)) {
+          brandTokens.add(bt);
+          brandTokens.add(singularizeEs(bt));
+        }
+      }
+    }
+    const distinctiveTokens = extractDistinctiveTokens(measures.residualText, prod.brand);
 
     indexedProducts.push({
       product: prod,
@@ -1457,16 +1632,20 @@ export function matchInvoiceLinesWithCatalog(params: {
       variants,
       bigrams,
       bigramSize,
+      distinctiveTokens,
+      brandTokens,
     });
   }
 
   // Solo incluir códigos aprendidos que apunten a un producto ACTIVO (382a #9)
   const learnedMap = new Map<string, LearnedCodeEntry>();
+  const learnedProductIdsForSupplier = new Set<string>();
   for (const entry of learnedCodes) {
     const normCode = normalizeSupplierCode(entry.supplierCode);
     if (!normCode) continue;
     if (!productById.has(entry.productId)) continue; // Producto inactivo -> ignorar y seguir
     learnedMap.set(normCode, entry);
+    learnedProductIdsForSupplier.add(entry.productId);
   }
 
   const matchedLines = rawLines.map((line, index): MatchedInvoiceLine => {
@@ -1562,6 +1741,7 @@ export function matchInvoiceLinesWithCatalog(params: {
         const descTokens = new Set(descTokensList);
         const descSignificantTokens = extractSignificantTokens(normDesc);
         const descMeasures = extractMeasures(rawDesc);
+        const descDistinctiveTokens = extractDistinctiveTokens(descMeasures.residualText);
         const descVariants = extractVariantValues(normDesc);
         const descBigrams = buildBigrams(normDesc);
         const descBgSize = Array.from(descBigrams.values()).reduce((a, b) => a + b, 0);
@@ -1608,18 +1788,18 @@ export function matchInvoiceLinesWithCatalog(params: {
 
           const baseScore = jaccard * 0.45 + containment * 0.25 + dice * 0.3;
 
+          let passesBaseThreshold = false;
+          let measureCheck: InvoiceCandidateMeasureCheck = 'UNKNOWN';
+          let scoreBeforeSignals = 0;
+          let baseNote = 'No se pudo comparar la medida';
+
           if (measureComp.status === 'OK') {
-            const finalScore = Math.min(1, baseScore + 0.08);
-            if (finalScore >= INVOICE_MATCH_MIN_SCORE_OK) {
-              scored.push({
-                productId: item.product.id,
-                name: item.product.name,
-                sku: item.product.sku,
-                barcode: item.product.barcode,
-                score: round2(finalScore),
-                measureCheck: 'OK',
-                note: `Misma medida: ${measureComp.matchedLabels.join(', ')}`,
-              });
+            const rawOkScore = Math.min(1, baseScore + 0.08);
+            if (rawOkScore >= INVOICE_MATCH_MIN_SCORE_OK) {
+              passesBaseThreshold = true;
+              measureCheck = 'OK';
+              scoreBeforeSignals = rawOkScore;
+              baseNote = `Misma medida: ${measureComp.matchedLabels.join(', ')}`;
             }
           } else {
             // 382d #5: UNKNOWN estricto -> >= 2 tokens significativos en común (salvo descripciones cortas de 1-2 tokens) + puntaje base >= 0.55 + tope 0.69
@@ -1636,21 +1816,79 @@ export function matchInvoiceLinesWithCatalog(params: {
               passesTokenCount &&
               baseScore >= INVOICE_MATCH_MIN_BASE_SCORE_UNKNOWN
             ) {
-              const cappedScore = Math.min(INVOICE_MATCH_MAX_SCORE_UNKNOWN, baseScore);
-              scored.push({
-                productId: item.product.id,
-                name: item.product.name,
-                sku: item.product.sku,
-                barcode: item.product.barcode,
-                score: round2(cappedScore),
-                measureCheck: 'UNKNOWN',
-                note: 'No se pudo comparar la medida',
-              });
+              passesBaseThreshold = true;
+              measureCheck = 'UNKNOWN';
+              scoreBeforeSignals = Math.min(INVOICE_MATCH_MAX_SCORE_UNKNOWN, baseScore);
+              baseNote = 'No se pudo comparar la medida';
             }
           }
+
+          if (!passesBaseThreshold) continue;
+
+          // 4e. Palabras distintivas bilaterales (386a: nunca descartan, solo penalizan y apagan quickConfirmAllowed)
+          const lineTokensForItem =
+            item.brandTokens.size > 0
+              ? descDistinctiveTokens.filter((t) => !item.brandTokens.has(t))
+              : descDistinctiveTokens;
+          const wordDiff = findDistinctiveWordDiff(
+            lineTokensForItem,
+            item.distinctiveTokens,
+          );
+
+          // 4f. Señal de proveedor (386a: solo cuando hay proveedor efectivo)
+          const hasSupplierHistory =
+            Boolean(effectiveSupplierName) &&
+            (supplierPurchasedSet.has(item.product.id) ||
+              learnedProductIdsForSupplier.has(item.product.id));
+          const supplierSignal: InvoiceCandidateSupplierSignal = hasSupplierHistory
+            ? 'HISTORY'
+            : null;
+
+          let finalScore = scoreBeforeSignals;
+          let finalNote = baseNote;
+          let quickConfirmAllowed = measureCheck === 'OK';
+
+          if (wordDiff) {
+            // Penalización por diferencia bilateral (sin sumar bono de proveedor para no subir falsos positivos)
+            finalScore = Math.max(
+              0.05,
+              Math.min(
+                INVOICE_MATCH_WORD_DIFF_MAX_SCORE,
+                scoreBeforeSignals - INVOICE_MATCH_WORD_DIFF_PENALTY,
+              ),
+            );
+            finalNote = `Difiere: ${wordDiff.invoice.slice(0, 2).join(', ')} / ${wordDiff.candidate.slice(0, 2).join(', ')}`;
+            quickConfirmAllowed = false;
+          } else if (supplierSignal === 'HISTORY' && effectiveSupplierName) {
+            const cap =
+              measureCheck === 'OK' ? 1 : INVOICE_MATCH_MAX_SCORE_UNKNOWN;
+            finalScore = Math.min(
+              cap,
+              scoreBeforeSignals + INVOICE_MATCH_SUPPLIER_HISTORY_BONUS,
+            );
+            finalNote = `Mismo proveedor: ya lo compraste a ${effectiveSupplierName} · ${baseNote}`;
+          }
+
+          scored.push({
+            productId: item.product.id,
+            name: item.product.name,
+            sku: item.product.sku,
+            barcode: item.product.barcode,
+            score: round2(finalScore),
+            measureCheck,
+            note: finalNote,
+            quickConfirmAllowed,
+            supplierSignal,
+            differingWords: wordDiff,
+          });
         }
 
-        scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+        scored.sort(
+          (a, b) =>
+            Number(Boolean(a.differingWords)) - Number(Boolean(b.differingWords)) ||
+            b.score - a.score ||
+            a.name.localeCompare(b.name),
+        );
         candidates = scored.slice(0, 3);
         if (candidates.length > 0) {
           matchStatus = 'SUGGESTED';
