@@ -296,13 +296,14 @@ export class InvoiceScanService {
     }));
 
     const costResolution = resolveInvoiceCostsAndChecks(raw);
-    const matchedLines = matchInvoiceLinesWithCatalog({
-      rawLines: raw.lines,
-      lineCosts: costResolution.lineCosts,
-      activeProducts,
-      learnedCodes: learnedCodesRaw,
-      businessTracksBatches: Boolean(business.tracksBatches),
-    });
+    const { lines: matchedLines, warnings: matcherWarnings } =
+      matchInvoiceLinesWithCatalog({
+        rawLines: raw.lines,
+        lineCosts: costResolution.lineCosts,
+        activeProducts,
+        learnedCodes: learnedCodesRaw,
+        businessTracksBatches: Boolean(business.tracksBatches),
+      });
 
     // 382a #6: Si currency viene null, asumir la moneda del negocio y NO marcar currencyMismatch
     const businessCurrency = (business.currency || 'NIO').toUpperCase();
@@ -313,6 +314,7 @@ export class InvoiceScanService {
     const warningsSet = new Set<string>();
     for (const w of raw.warnings) warningsSet.add(w);
     for (const w of costResolution.extraWarnings) warningsSet.add(w);
+    for (const w of matcherWarnings) warningsSet.add(w);
     if (catalogTruncated) {
       warningsSet.add(
         `El catálogo supera los ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')} productos activos; las sugerencias por nombre se evaluaron sobre los primeros ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')}.`,
