@@ -1,19 +1,32 @@
 import { Injectable, Logger } from '@nestjs/common';
 import {
   DEFAULT_GEMINI_INVOICE_MODEL,
+  DEFAULT_INVOICE_AI_RETRY_DELAYS_MS,
+  DEFAULT_INVOICE_AI_TOTAL_BUDGET_MS,
   estimateGeminiCostUsd,
+  extractProviderReason,
+  InvoiceAiAttemptDetail,
   InvoiceFileInput,
   InvoiceReader,
   InvoiceReaderError,
   InvoiceReaderOutput,
   RawAiInvoiceLine,
   RawAiInvoiceResult,
+  resolveGeminiBaseUrl,
   sanitizeProviderErrorMessage,
 } from './invoice-reader.interface';
 
-const GEMINI_TIMEOUT_MS = 60_000;
+const GEMINI_MAX_ATTEMPT_TIMEOUT_MS = 60_000;
+const GEMINI_MIN_REMAINING_BUDGET_MS = 8_000;
 const GEMINI_MAX_OUTPUT_TOKENS = 65_536;
-const GEMINI_RETRY_DELAY_MS = 1_500;
+const GEMINI_MAX_PRIMARY_ATTEMPTS = 3;
+const GEMINI_MAX_FALLBACK_ATTEMPTS = 2;
+const GEMINI_FALLBACK_RETRY_DELAY_MS = 3_000;
+const GEMINI_MAX_TOTAL_ATTEMPTS = 5;
+const GEMINI_MAX_RETRY_AFTER_SEC = 10;
+
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const NON_RETRYABLE_CONFIG_STATUSES = new Set([400, 401, 402, 403]);
 
 const INVOICE_EXTRACTION_PROMPT = [
   'Sos un asistente experto en lectura de facturas y proformas de compra de proveedores.',
@@ -84,9 +97,12 @@ export class GeminiInvoiceReader implements InvoiceReader {
   private readonly logger = new Logger(GeminiInvoiceReader.name);
 
   async read(file: InvoiceFileInput): Promise<InvoiceReaderOutput> {
-    const model =
+    const primaryModel =
       (process.env.INVOICE_AI_MODEL_GEMINI || '').trim() ||
       DEFAULT_GEMINI_INVOICE_MODEL;
+    const rawFallback = (process.env.INVOICE_AI_MODEL_GEMINI_FALLBACK || '').trim();
+    const fallbackModel =
+      rawFallback && rawFallback !== primaryModel ? rawFallback : null;
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
 
     if (!apiKey) {
@@ -99,19 +115,26 @@ export class GeminiInvoiceReader implements InvoiceReader {
         publicMessage:
           'El servicio de lectura de facturas con IA no está configurado en este momento. Podés registrar la compra a mano.',
         provider: this.providerName,
-        model,
+        model: primaryModel,
         attempts: 0,
         providerStatus: null,
+        providerReason: null,
         providerMessage: null,
+        retryable: false,
+        attemptsDetail: [],
         shouldLogScan: true,
       });
     }
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model,
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const baseUrl = resolveGeminiBaseUrl();
+    const retryDelaysMs = this.parseRetryDelaysMs(
+      process.env.INVOICE_AI_RETRY_DELAYS_MS,
+    );
+    const totalBudgetMs = this.parseTotalBudgetMs(
+      process.env.INVOICE_AI_TOTAL_BUDGET_MS,
+    );
 
-    const payload = {
+    const payloadBody = JSON.stringify({
       contents: [
         {
           role: 'user',
@@ -132,16 +155,20 @@ export class GeminiInvoiceReader implements InvoiceReader {
         responseMimeType: 'application/json',
         responseSchema: GEMINI_RESPONSE_SCHEMA,
       },
-    };
+    });
 
     const startedAt = Date.now();
+    const attemptsDetail: InvoiceAiAttemptDetail[] = [];
+    let totalAttempts = 0;
     let lastError: InvoiceReaderError | null = null;
+    let lastModelTried = primaryModel;
+
     let accInputTokens = 0;
     let accOutputTokens = 0;
     let accThoughtsTokens = 0;
     let hasTokenUsage = false;
 
-    const buildTokenFields = () => {
+    const buildTokenFields = (modelForCost: string) => {
       if (!hasTokenUsage) {
         return {
           inputTokens: null as number | null,
@@ -153,7 +180,7 @@ export class GeminiInvoiceReader implements InvoiceReader {
       }
       const totalTokens = accInputTokens + accOutputTokens + accThoughtsTokens;
       const estimatedCostUsd = estimateGeminiCostUsd(
-        model,
+        modelForCost,
         accInputTokens,
         accOutputTokens,
         accThoughtsTokens,
@@ -167,246 +194,484 @@ export class GeminiInvoiceReader implements InvoiceReader {
       };
     };
 
-    // 1 intento inicial + 1 solo reintento ante 429 o 5xx (o timeout de red)
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      const attemptStartedAt = Date.now();
-      const controller = new AbortController();
-      const timeoutHandle = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+    const getRemainingBudgetMs = () => totalBudgetMs - (Date.now() - startedAt);
 
-      try {
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        });
-        clearTimeout(timeoutHandle);
+    // Plan de modelos: hasta 3 intentos en principal y, si se agota o da 404 y existe respaldo,
+    // hasta 2 intentos en el modelo de respaldo (máx. 5 intentos totales).
+    const modelStages: Array<{
+      model: string;
+      maxAttempts: number;
+      isFallback: boolean;
+    }> = [
+      {
+        model: primaryModel,
+        maxAttempts: GEMINI_MAX_PRIMARY_ATTEMPTS,
+        isFallback: false,
+      },
+    ];
+    if (fallbackModel) {
+      modelStages.push({
+        model: fallbackModel,
+        maxAttempts: GEMINI_MAX_FALLBACK_ATTEMPTS,
+        isFallback: true,
+      });
+    }
 
-        const attemptDurationMs = Date.now() - attemptStartedAt;
-        const durationMs = Date.now() - startedAt;
+    for (let stageIdx = 0; stageIdx < modelStages.length; stageIdx++) {
+      const stage = modelStages[stageIdx];
+      const hasNextStage = stageIdx < modelStages.length - 1;
+      const model = stage.model;
+      const endpoint = `${baseUrl}/v1beta/models/${encodeURIComponent(
+        model,
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-        if (!res.ok) {
-          const errBodyText = await res.text().catch(() => '');
-          const providerMessage = sanitizeProviderErrorMessage(errBodyText);
-          const isModelNotFound = this.isModelUnavailableError(res.status, errBodyText);
+      for (let stageAttempt = 1; stageAttempt <= stage.maxAttempts; stageAttempt++) {
+        if (totalAttempts >= GEMINI_MAX_TOTAL_ATTEMPTS) {
+          break;
+        }
 
-          // Acumular tokens solo si por algún motivo la respuesta de error trajera usageMetadata
-          try {
-            const parsedErr = JSON.parse(errBodyText);
-            if (parsedErr?.usageMetadata) {
-              const u = parsedErr.usageMetadata;
-              if (u.promptTokenCount != null || u.candidatesTokenCount != null) {
+        const remainingBeforeAttempt = getRemainingBudgetMs();
+        if (
+          totalAttempts > 0 &&
+          remainingBeforeAttempt < GEMINI_MIN_REMAINING_BUDGET_MS
+        ) {
+          this.logger.warn(
+            `[GeminiInvoiceReader] Presupuesto insuficiente (${remainingBeforeAttempt}ms < ${GEMINI_MIN_REMAINING_BUDGET_MS}ms); se detienen reintentos (model=${model}).`,
+          );
+          stageIdx = modelStages.length; // detener también respaldo
+          break;
+        }
+
+        const attemptTimeoutMs = Math.max(
+          1_000,
+          Math.min(GEMINI_MAX_ATTEMPT_TIMEOUT_MS, remainingBeforeAttempt),
+        );
+
+        totalAttempts += 1;
+        lastModelTried = model;
+        const attemptStartedAt = Date.now();
+        const controller = new AbortController();
+        const timeoutHandle = setTimeout(() => controller.abort(), attemptTimeoutMs);
+
+        try {
+          const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payloadBody,
+            signal: controller.signal,
+          });
+          clearTimeout(timeoutHandle);
+
+          const attemptDurationMs = Date.now() - attemptStartedAt;
+          const durationMs = Date.now() - startedAt;
+          attemptsDetail.push({
+            model,
+            status: res.status,
+            durationMs: attemptDurationMs,
+          });
+
+          if (!res.ok) {
+            const errBodyText = await res.text().catch(() => '');
+            const providerMessage = sanitizeProviderErrorMessage(errBodyText);
+            const providerReason = extractProviderReason(errBodyText);
+
+            // Acumular tokens solo si el error trajera usageMetadata
+            try {
+              const parsedErr = JSON.parse(errBodyText);
+              const u = parsedErr?.usageMetadata;
+              if (u && (u.promptTokenCount != null || u.candidatesTokenCount != null)) {
                 hasTokenUsage = true;
                 accInputTokens += Number(u.promptTokenCount || 0);
                 accOutputTokens += Number(u.candidatesTokenCount || 0);
                 accThoughtsTokens += Number(u.thoughtsTokenCount || 0);
               }
-            }
-          } catch {}
+            } catch {}
 
-          if (isModelNotFound) {
+            // 1. 404 / modelo retirado: no reintentar el mismo modelo; pasar directo al respaldo si existe
+            if (this.isModelUnavailableError(res.status, errBodyText)) {
+              this.logger.warn(
+                `[GeminiInvoiceReader] Modelo no disponible o retirado (HTTP ${res.status}, intento ${totalAttempts}, ${attemptDurationMs}ms, model=${model})${providerMessage ? ` | ${providerMessage}` : ''}`,
+              );
+              lastError = new InvoiceReaderError({
+                httpStatus: 503,
+                code: 'INVOICE_AI_MODEL_UNAVAILABLE',
+                publicMessage:
+                  'El modelo configurado para leer facturas no está disponible en este momento. Podés registrar la compra a mano.',
+                provider: this.providerName,
+                model,
+                ...buildTokenFields(model),
+                durationMs,
+                attempts: totalAttempts,
+                providerStatus: res.status,
+                providerReason: providerReason || 'NOT_FOUND',
+                providerMessage,
+                retryable: false,
+                attemptsDetail: [...attemptsDetail],
+                shouldLogScan: true,
+              });
+
+              if (hasNextStage) {
+                break; // pasar directo al modelo de respaldo sin reintentar el principal
+              }
+              throw lastError;
+            }
+
+            // 2. 400, 401, 402, 403: fallo de configuración/saldo -> 1 intento, sin reintentos ni respaldo
+            if (NON_RETRYABLE_CONFIG_STATUSES.has(res.status)) {
+              this.logger.warn(
+                `[GeminiInvoiceReader] Error de configuración/saldo HTTP ${res.status} en intento ${totalAttempts} (${attemptDurationMs}ms, model=${model})${providerMessage ? ` | ${providerMessage}` : ''}`,
+              );
+              throw new InvoiceReaderError({
+                httpStatus: 503,
+                code: 'INVOICE_AI_NOT_CONFIGURED',
+                publicMessage:
+                  'El servicio de lectura de facturas con IA no está disponible por un problema de configuración. Podés registrar la compra a mano.',
+                provider: this.providerName,
+                model,
+                ...buildTokenFields(model),
+                durationMs,
+                attempts: totalAttempts,
+                providerStatus: res.status,
+                providerReason,
+                providerMessage,
+                retryable: false,
+                attemptsDetail: [...attemptsDetail],
+                shouldLogScan: true,
+              });
+            }
+
+            // 3. 429, 500, 502, 503, 504 -> reintentables
+            const isRetryableStatus = RETRYABLE_HTTP_STATUSES.has(res.status);
             this.logger.warn(
-              `[GeminiInvoiceReader] Modelo no disponible o retirado (HTTP ${res.status}, intento ${attempt}, ${attemptDurationMs}ms, model=${model})${providerMessage ? ` | ${providerMessage}` : ''}`,
+              `[GeminiInvoiceReader] Respuesta HTTP ${res.status} en intento ${totalAttempts} (${attemptDurationMs}ms, model=${model})${providerMessage ? ` | ${providerMessage}` : ''}`,
             );
-            throw new InvoiceReaderError({
+
+            const mappedCode =
+              res.status === 429
+                ? 'INVOICE_AI_RATE_LIMITED'
+                : 'INVOICE_AI_UNAVAILABLE';
+
+            lastError = new InvoiceReaderError({
               httpStatus: 503,
-              code: 'INVOICE_AI_MODEL_UNAVAILABLE',
+              code: mappedCode,
               publicMessage:
-                'El modelo configurado para leer facturas no está disponible en este momento. Podés registrar la compra a mano.',
+                'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
               provider: this.providerName,
               model,
-              ...buildTokenFields(),
+              ...buildTokenFields(model),
               durationMs,
-              attempts: attempt,
+              attempts: totalAttempts,
               providerStatus: res.status,
+              providerReason,
               providerMessage,
+              retryable: true,
+              attemptsDetail: [...attemptsDetail],
+              shouldLogScan: true,
+            });
+
+            if (!isRetryableStatus) {
+              throw lastError;
+            }
+
+            // En 429 respetar Retry-After <= 10s; si es > 10s no esperar y fallar con RATE_LIMITED
+            let customWaitMs: number | null = null;
+            if (res.status === 429) {
+              const retryAfterSec = this.parseRetryAfterSeconds(
+                res.headers?.get?.('retry-after'),
+              );
+              if (retryAfterSec !== null) {
+                if (retryAfterSec > GEMINI_MAX_RETRY_AFTER_SEC) {
+                  this.logger.warn(
+                    `[GeminiInvoiceReader] 429 con Retry-After=${retryAfterSec}s (> ${GEMINI_MAX_RETRY_AFTER_SEC}s); falla inmediato sin esperar.`,
+                  );
+                  throw lastError;
+                }
+                customWaitMs = Math.max(0, Math.round(retryAfterSec * 1000));
+              }
+            }
+
+            const hasMoreInStage =
+              stageAttempt < stage.maxAttempts &&
+              totalAttempts < GEMINI_MAX_TOTAL_ATTEMPTS;
+
+            if (hasMoreInStage) {
+              const waitMs =
+                customWaitMs !== null
+                  ? customWaitMs
+                  : stage.isFallback
+                    ? GEMINI_FALLBACK_RETRY_DELAY_MS
+                    : this.applyJitter(
+                        retryDelaysMs[
+                          Math.min(stageAttempt - 1, retryDelaysMs.length - 1)
+                        ],
+                      );
+
+              if (getRemainingBudgetMs() - waitMs < GEMINI_MIN_REMAINING_BUDGET_MS) {
+                this.logger.warn(
+                  `[GeminiInvoiceReader] Presupuesto insuficiente tras espera (${waitMs}ms); se abortan más intentos.`,
+                );
+                stageIdx = modelStages.length;
+                break;
+              }
+              await this.delay(waitMs);
+              continue;
+            }
+
+            // Sin más intentos en esta etapa: pasar al respaldo si hay (y cabe en el presupuesto)
+            break;
+          }
+
+          // Respuesta HTTP 200 OK
+          const json: any = await res.json();
+          const usage = json?.usageMetadata;
+          if (
+            usage &&
+            (usage.promptTokenCount != null ||
+              usage.candidatesTokenCount != null ||
+              usage.thoughtsTokenCount != null)
+          ) {
+            hasTokenUsage = true;
+            accInputTokens += Number(usage.promptTokenCount || 0);
+            accOutputTokens += Number(usage.candidatesTokenCount || 0);
+            accThoughtsTokens += Number(usage.thoughtsTokenCount || 0);
+          }
+
+          const tokenFields = buildTokenFields(model);
+          const candidate = json?.candidates?.[0];
+          const finishReason = String(candidate?.finishReason || '');
+
+          if (finishReason === 'MAX_TOKENS') {
+            this.logger.warn(
+              `[GeminiInvoiceReader] Respuesta cortada por MAX_TOKENS en intento ${totalAttempts} (${attemptDurationMs}ms, model=${model}, totalTokens=${tokenFields.totalTokens ?? 'null'}).`,
+            );
+            throw new InvoiceReaderError({
+              httpStatus: 422,
+              code: 'INVOICE_AI_TOO_LONG',
+              publicMessage:
+                'La factura es muy larga. Probá subir solo algunas páginas.',
+              provider: this.providerName,
+              model,
+              ...tokenFields,
+              durationMs,
+              attempts: totalAttempts,
+              providerStatus: res.status,
+              providerReason: 'MAX_TOKENS',
+              providerMessage:
+                'MAX_TOKENS: Respuesta cortada por límite de tokens de salida.',
+              retryable: false,
+              attemptsDetail: [...attemptsDetail],
               shouldLogScan: true,
             });
           }
 
-          const retryable = res.status === 429 || (res.status >= 500 && res.status < 600);
-          this.logger.warn(
-            `[GeminiInvoiceReader] Respuesta HTTP ${res.status} en intento ${attempt} (${attemptDurationMs}ms, model=${model})${providerMessage ? ` | ${providerMessage}` : ''}`,
+          const textPart = (candidate?.content?.parts || [])
+            .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+            .join('')
+            .trim();
+
+          if (!textPart) {
+            this.logger.warn(
+              `[GeminiInvoiceReader] Respuesta vacía del modelo en intento ${totalAttempts} (${attemptDurationMs}ms, model=${model}, finishReason=${finishReason || 'none'}).`,
+            );
+            throw new InvoiceReaderError({
+              httpStatus: 503,
+              code: 'INVOICE_AI_EMPTY_RESPONSE',
+              publicMessage:
+                'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
+              provider: this.providerName,
+              model,
+              ...tokenFields,
+              durationMs,
+              attempts: totalAttempts,
+              providerStatus: res.status,
+              providerReason: null,
+              providerMessage: finishReason
+                ? `EMPTY_RESPONSE: finishReason=${finishReason}`
+                : 'EMPTY_RESPONSE: Sin texto en la respuesta del modelo.',
+              retryable: true,
+              attemptsDetail: [...attemptsDetail],
+              shouldLogScan: true,
+            });
+          }
+
+          let parsed: any;
+          try {
+            parsed = JSON.parse(textPart);
+          } catch {
+            this.logger.warn(
+              `[GeminiInvoiceReader] JSON incompleto o inválido recibido en intento ${totalAttempts} (${attemptDurationMs}ms, model=${model}, finishReason=${finishReason}).`,
+            );
+            throw new InvoiceReaderError({
+              httpStatus: 422,
+              code: 'INVOICE_AI_TOO_LONG',
+              publicMessage:
+                'La factura es muy larga. Probá subir solo algunas páginas.',
+              provider: this.providerName,
+              model,
+              ...tokenFields,
+              durationMs,
+              attempts: totalAttempts,
+              providerStatus: res.status,
+              providerReason: null,
+              providerMessage: `INVALID_JSON: finishReason=${finishReason || 'unknown'}`,
+              retryable: false,
+              attemptsDetail: [...attemptsDetail],
+              shouldLogScan: true,
+            });
+          }
+
+          const normalized = this.normalizeRawResult(parsed);
+          return {
+            provider: this.providerName,
+            model,
+            data: normalized,
+            ...tokenFields,
+            durationMs,
+            attempts: totalAttempts,
+            providerStatus: res.status,
+            attemptsDetail: [...attemptsDetail],
+          };
+        } catch (err: any) {
+          clearTimeout(timeoutHandle);
+
+          if (err instanceof InvoiceReaderError) {
+            throw err;
+          }
+
+          const attemptDurationMs = Date.now() - attemptStartedAt;
+          const durationMs = Date.now() - startedAt;
+          const isAbort = err?.name === 'AbortError';
+          attemptsDetail.push({
+            model,
+            status: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
+            durationMs: attemptDurationMs,
+          });
+
+          const errDetail = sanitizeProviderErrorMessage(
+            isAbort
+              ? `TIMEOUT: Tiempo límite excedido (${attemptTimeoutMs}ms)`
+              : `NETWORK_ERROR: ${err?.message || 'Error de conexión'}`,
           );
 
-          if (retryable && attempt === 1) {
-            await this.delay(GEMINI_RETRY_DELAY_MS);
+          this.logger.warn(
+            `[GeminiInvoiceReader] Error de red/timeout en intento ${totalAttempts} (${attemptDurationMs}ms, ${isAbort ? 'TIMEOUT' : 'NETWORK'}, model=${model})${errDetail ? ` | ${errDetail}` : ''}`,
+          );
+
+          lastError = new InvoiceReaderError({
+            httpStatus: 503,
+            code: isAbort ? 'INVOICE_AI_TIMEOUT' : 'INVOICE_AI_UNAVAILABLE',
+            publicMessage:
+              'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
+            provider: this.providerName,
+            model,
+            ...buildTokenFields(model),
+            durationMs,
+            attempts: totalAttempts,
+            providerStatus: null,
+            providerReason: null,
+            providerMessage: errDetail,
+            retryable: true,
+            attemptsDetail: [...attemptsDetail],
+            shouldLogScan: true,
+          });
+
+          const hasMoreInStage =
+            stageAttempt < stage.maxAttempts &&
+            totalAttempts < GEMINI_MAX_TOTAL_ATTEMPTS;
+
+          if (hasMoreInStage) {
+            const waitMs = stage.isFallback
+              ? GEMINI_FALLBACK_RETRY_DELAY_MS
+              : this.applyJitter(
+                  retryDelaysMs[
+                    Math.min(stageAttempt - 1, retryDelaysMs.length - 1)
+                  ],
+                );
+            if (getRemainingBudgetMs() - waitMs < GEMINI_MIN_REMAINING_BUDGET_MS) {
+              stageIdx = modelStages.length;
+              break;
+            }
+            await this.delay(waitMs);
             continue;
           }
 
-          throw new InvoiceReaderError({
-            httpStatus: 503,
-            code: res.status === 429 ? 'INVOICE_AI_RATE_LIMITED' : 'INVOICE_AI_UNAVAILABLE',
-            publicMessage:
-              'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
-            provider: this.providerName,
-            model,
-            ...buildTokenFields(),
-            durationMs,
-            attempts: attempt,
-            providerStatus: res.status,
-            providerMessage,
-            shouldLogScan: true,
-          });
-        }
-
-        const json: any = await res.json();
-        const usage = json?.usageMetadata;
-        if (
-          usage &&
-          (usage.promptTokenCount != null ||
-            usage.candidatesTokenCount != null ||
-            usage.thoughtsTokenCount != null)
-        ) {
-          hasTokenUsage = true;
-          accInputTokens += Number(usage.promptTokenCount || 0);
-          accOutputTokens += Number(usage.candidatesTokenCount || 0);
-          accThoughtsTokens += Number(usage.thoughtsTokenCount || 0);
-        }
-
-        const tokenFields = buildTokenFields();
-        const candidate = json?.candidates?.[0];
-        const finishReason = String(candidate?.finishReason || '');
-
-        if (finishReason === 'MAX_TOKENS') {
-          this.logger.warn(
-            `[GeminiInvoiceReader] Respuesta cortada por MAX_TOKENS en intento ${attempt} (${attemptDurationMs}ms, model=${model}, totalTokens=${tokenFields.totalTokens ?? 'null'}).`,
-          );
-          throw new InvoiceReaderError({
-            httpStatus: 422,
-            code: 'INVOICE_AI_TOO_LONG',
-            publicMessage:
-              'La factura es muy larga. Probá subir solo algunas páginas.',
-            provider: this.providerName,
-            model,
-            ...tokenFields,
-            durationMs,
-            attempts: attempt,
-            providerStatus: res.status,
-            providerMessage: 'MAX_TOKENS: Respuesta cortada por límite de tokens de salida.',
-            shouldLogScan: true,
-          });
-        }
-
-        const textPart = (candidate?.content?.parts || [])
-          .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-          .join('')
-          .trim();
-
-        if (!textPart) {
-          this.logger.warn(
-            `[GeminiInvoiceReader] Respuesta vacía del modelo en intento ${attempt} (${attemptDurationMs}ms, model=${model}, finishReason=${finishReason || 'none'}).`,
-          );
-          throw new InvoiceReaderError({
-            httpStatus: 503,
-            code: 'INVOICE_AI_EMPTY_RESPONSE',
-            publicMessage:
-              'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
-            provider: this.providerName,
-            model,
-            ...tokenFields,
-            durationMs,
-            attempts: attempt,
-            providerStatus: res.status,
-            providerMessage: finishReason
-              ? `EMPTY_RESPONSE: finishReason=${finishReason}`
-              : 'EMPTY_RESPONSE: Sin texto en la respuesta del modelo.',
-            shouldLogScan: true,
-          });
-        }
-
-        let parsed: any;
-        try {
-          parsed = JSON.parse(textPart);
-        } catch {
-          this.logger.warn(
-            `[GeminiInvoiceReader] JSON incompleto o inválido recibido en intento ${attempt} (${attemptDurationMs}ms, model=${model}, finishReason=${finishReason}).`,
-          );
-          throw new InvoiceReaderError({
-            httpStatus: 422,
-            code: 'INVOICE_AI_TOO_LONG',
-            publicMessage:
-              'La factura es muy larga. Probá subir solo algunas páginas.',
-            provider: this.providerName,
-            model,
-            ...tokenFields,
-            durationMs,
-            attempts: attempt,
-            providerStatus: res.status,
-            providerMessage: `INVALID_JSON: finishReason=${finishReason || 'unknown'}`,
-            shouldLogScan: true,
-          });
-        }
-
-        const normalized = this.normalizeRawResult(parsed);
-        return {
-          provider: this.providerName,
-          model,
-          data: normalized,
-          ...tokenFields,
-          durationMs,
-          attempts: attempt,
-          providerStatus: res.status,
-        };
-      } catch (err: any) {
-        clearTimeout(timeoutHandle);
-
-        if (err instanceof InvoiceReaderError) {
-          throw err;
-        }
-
-        const attemptDurationMs = Date.now() - attemptStartedAt;
-        const durationMs = Date.now() - startedAt;
-        const isAbort = err?.name === 'AbortError';
-        const errDetail = sanitizeProviderErrorMessage(
-          isAbort
-            ? `TIMEOUT: Tiempo límite excedido (${GEMINI_TIMEOUT_MS}ms)`
-            : `NETWORK_ERROR: ${err?.message || 'Error de conexión'}`,
-        );
-
-        this.logger.warn(
-          `[GeminiInvoiceReader] Error de red/timeout en intento ${attempt} (${attemptDurationMs}ms, ${isAbort ? 'TIMEOUT' : 'NETWORK'}, model=${model})${errDetail ? ` | ${errDetail}` : ''}`,
-        );
-
-        lastError = new InvoiceReaderError({
-          httpStatus: 503,
-          code: isAbort ? 'INVOICE_AI_TIMEOUT' : 'INVOICE_AI_UNAVAILABLE',
-          publicMessage:
-            'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
-          provider: this.providerName,
-          model,
-          ...buildTokenFields(),
-          durationMs,
-          attempts: attempt,
-          providerStatus: null,
-          providerMessage: errDetail,
-          shouldLogScan: true,
-        });
-
-        if (attempt === 1) {
-          await this.delay(GEMINI_RETRY_DELAY_MS);
-          continue;
+          break;
         }
       }
     }
 
-    throw (
-      lastError ||
-      new InvoiceReaderError({
-        httpStatus: 503,
-        code: 'INVOICE_AI_UNAVAILABLE',
-        publicMessage:
-          'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
+    if (lastError) {
+      throw new InvoiceReaderError({
+        httpStatus: lastError.httpStatus,
+        code: lastError.code,
+        publicMessage: lastError.publicMessage,
         provider: this.providerName,
-        model,
-        ...buildTokenFields(),
+        model: lastModelTried,
+        ...buildTokenFields(lastModelTried),
         durationMs: Date.now() - startedAt,
-        attempts: 2,
-        providerStatus: null,
-        providerMessage: null,
+        attempts: totalAttempts,
+        providerStatus: lastError.providerStatus,
+        providerReason: lastError.providerReason,
+        providerMessage: lastError.providerMessage,
+        retryable: lastError.retryable,
+        attemptsDetail: [...attemptsDetail],
         shouldLogScan: true,
-      })
-    );
+      });
+    }
+
+    throw new InvoiceReaderError({
+      httpStatus: 503,
+      code: 'INVOICE_AI_UNAVAILABLE',
+      publicMessage:
+        'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
+      provider: this.providerName,
+      model: lastModelTried,
+      ...buildTokenFields(lastModelTried),
+      durationMs: Date.now() - startedAt,
+      attempts: totalAttempts,
+      providerStatus: null,
+      providerReason: null,
+      providerMessage: null,
+      retryable: true,
+      attemptsDetail: [...attemptsDetail],
+      shouldLogScan: true,
+    });
+  }
+
+  private parseRetryDelaysMs(raw: string | undefined): number[] {
+    if (!raw || !raw.trim()) return [...DEFAULT_INVOICE_AI_RETRY_DELAYS_MS];
+    const parsed = raw
+      .split(',')
+      .map((part) => parseInt(part.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    return parsed.length > 0 ? parsed : [...DEFAULT_INVOICE_AI_RETRY_DELAYS_MS];
+  }
+
+  private parseTotalBudgetMs(raw: string | undefined): number {
+    if (!raw || !raw.trim()) return DEFAULT_INVOICE_AI_TOTAL_BUDGET_MS;
+    const n = parseInt(raw.trim(), 10);
+    return Number.isFinite(n) && n >= 1_000 ? n : DEFAULT_INVOICE_AI_TOTAL_BUDGET_MS;
+  }
+
+  private applyJitter(baseMs: number): number {
+    if (baseMs <= 0) return 0;
+    const factor = 0.8 + Math.random() * 0.4; // ±20%
+    return Math.round(baseMs * factor);
+  }
+
+  private parseRetryAfterSeconds(raw: string | null | undefined): number | null {
+    if (!raw) return null;
+    const trimmed = String(raw).trim();
+    if (!trimmed) return null;
+    const asNumber = Number(trimmed);
+    if (Number.isFinite(asNumber) && asNumber >= 0) {
+      return asNumber;
+    }
+    const asDate = Date.parse(trimmed);
+    if (Number.isFinite(asDate)) {
+      return Math.max(0, (asDate - Date.now()) / 1000);
+    }
+    return null;
   }
 
   private isModelUnavailableError(status: number, bodyText: string): boolean {

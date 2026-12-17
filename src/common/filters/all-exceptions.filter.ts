@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nestjs';
+import { isRetryableInvoiceAiErrorCode } from '../../modules/pos/purchases/ai/invoice-reader.interface';
 
 /**
  * 383b — Construye etiquetas seguras para Sentry a partir del request HTTP.
@@ -139,6 +140,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
       };
     }
 
+    const isObject = typeof message === 'object' && message !== null;
+    const msgObj = isObject ? (message as Record<string, any>) : {};
+    const errCode = typeof msgObj.code === 'string' ? msgObj.code : null;
+
     if (status >= 500) {
       const sentryTags = buildSentryErrorTags(request);
       // 383b: Enviar exactamente un evento a Sentry solo para 5xx / excepciones no HTTP.
@@ -146,6 +151,12 @@ export class AllExceptionsFilter implements ExceptionFilter {
       if (process.env.SENTRY_DSN?.trim() && Sentry.getClient()) {
         Sentry.withScope((scope) => {
           scope.setTags(sentryTags);
+          // 382k: Agrupar errores de lectura de facturas con IA por código y marcar como warning
+          // solo los transitorios reintentables; configuración/modelo retirado quedan en error.
+          if (errCode && errCode.startsWith('INVOICE_AI_')) {
+            scope.setFingerprint(['invoice-ai', errCode]);
+            scope.setLevel(isRetryableInvoiceAiErrorCode(errCode) ? 'warning' : 'error');
+          }
           Sentry.captureException(exception);
         });
       }
@@ -161,9 +172,6 @@ export class AllExceptionsFilter implements ExceptionFilter {
         )} | userId=${userId} | body=${bodyStr}${technicalLogDetail ? ` | detail=${technicalLogDetail}` : ''}`
       );
     }
-
-    const isObject = typeof message === 'object' && message !== null;
-    const msgObj = isObject ? (message as Record<string, any>) : {};
 
     let finalMessage = msgObj.message ?? message;
     if (status === 403 && (finalMessage === 'Forbidden resource' || (typeof finalMessage === 'string' && finalMessage.includes('Forbidden resource')))) {

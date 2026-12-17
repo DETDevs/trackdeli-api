@@ -8491,14 +8491,16 @@ export class SuperAdminService {
     };
   }
 
-  // 382i — Últimos eventos de lectura de facturas con IA (sin contenido ni datos personales)
+  // 382i / 382k — Últimos eventos de lectura de facturas con IA (sin contenido ni datos personales)
   async getAiInvoiceScansRecent(query: {
     businessId?: string;
     status?: string;
     limit?: string;
+    id?: string;
   }) {
     const filterBusinessId = query.businessId?.trim() || undefined;
     const rawStatus = query.status?.trim().toUpperCase() || undefined;
+    const rawId = query.id?.trim() || undefined;
 
     if (rawStatus && rawStatus !== 'OK' && rawStatus !== 'ERROR') {
       throw new BadRequestException({
@@ -8523,10 +8525,20 @@ export class SuperAdminService {
       limit = Math.min(200, parsedLimit);
     }
 
+    // 382k: Permitir búsqueda por UUID completo o prefijo de al menos 6 caracteres (hex + guiones).
+    if (rawId && !/^[0-9a-f-]{6,36}$/i.test(rawId)) {
+      return {
+        limit,
+        count: 0,
+        items: [],
+      };
+    }
+
     const rows = await this.prisma.aiInvoiceScan.findMany({
       where: {
         ...(filterBusinessId ? { businessId: filterBusinessId } : {}),
         ...(rawStatus ? { status: rawStatus } : {}),
+        ...(rawId ? { id: { startsWith: rawId.toLowerCase(), mode: 'insensitive' } } : {}),
       },
       orderBy: { createdAt: 'desc' },
       take: limit,

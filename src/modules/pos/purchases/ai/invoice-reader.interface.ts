@@ -1,5 +1,5 @@
 /**
- * 382a / 382i — Interfaz intercambiable de lectores de facturas con IA,
+ * 382a / 382i / 382k — Interfaz intercambiable de lectores de facturas con IA,
  * tipos normalizados, precios estimados configurables y saneamiento de errores.
  */
 
@@ -38,6 +38,12 @@ export interface RawAiInvoiceResult {
   warnings: string[];
 }
 
+export interface InvoiceAiAttemptDetail {
+  model: string;
+  status: number | 'TIMEOUT' | 'NETWORK_ERROR';
+  durationMs: number;
+}
+
 export interface InvoiceReaderOutput {
   provider: string;
   model: string;
@@ -50,11 +56,23 @@ export interface InvoiceReaderOutput {
   durationMs: number;
   attempts: number;
   providerStatus: number | null;
+  attemptsDetail: InvoiceAiAttemptDetail[];
 }
 
 export interface InvoiceReader {
   readonly providerName: string;
   read(file: InvoiceFileInput): Promise<InvoiceReaderOutput>;
+}
+
+export const RETRYABLE_INVOICE_AI_ERROR_CODES = new Set([
+  'INVOICE_AI_UNAVAILABLE',
+  'INVOICE_AI_TIMEOUT',
+  'INVOICE_AI_RATE_LIMITED',
+  'INVOICE_AI_EMPTY_RESPONSE',
+]);
+
+export function isRetryableInvoiceAiErrorCode(code: string): boolean {
+  return RETRYABLE_INVOICE_AI_ERROR_CODES.has(code);
 }
 
 export interface InvoiceReaderErrorOptions {
@@ -71,7 +89,10 @@ export interface InvoiceReaderErrorOptions {
   durationMs?: number;
   attempts?: number;
   providerStatus?: number | null;
+  providerReason?: string | null;
   providerMessage?: string | null;
+  retryable?: boolean;
+  attemptsDetail?: InvoiceAiAttemptDetail[];
   shouldLogScan?: boolean;
 }
 
@@ -89,7 +110,10 @@ export class InvoiceReaderError extends Error {
   readonly durationMs: number;
   readonly attempts: number;
   readonly providerStatus: number | null;
+  readonly providerReason: string | null;
   readonly providerMessage: string | null;
+  readonly retryable: boolean;
+  readonly attemptsDetail: InvoiceAiAttemptDetail[];
   readonly shouldLogScan: boolean;
 
   constructor(opts: InvoiceReaderErrorOptions) {
@@ -108,13 +132,23 @@ export class InvoiceReaderError extends Error {
     this.durationMs = opts.durationMs ?? 0;
     this.attempts = opts.attempts ?? 1;
     this.providerStatus = opts.providerStatus ?? null;
+    this.providerReason = opts.providerReason ?? null;
     this.providerMessage = opts.providerMessage ?? null;
+    this.retryable =
+      opts.retryable !== undefined
+        ? opts.retryable
+        : isRetryableInvoiceAiErrorCode(opts.code);
+    this.attemptsDetail = opts.attemptsDetail ?? [];
     this.shouldLogScan = opts.shouldLogScan ?? true;
   }
 }
 
 export const DEFAULT_INVOICE_AI_PROVIDER = 'gemini';
 export const DEFAULT_GEMINI_INVOICE_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_API_BASE_URL =
+  'https://generativelanguage.googleapis.com';
+export const DEFAULT_INVOICE_AI_RETRY_DELAYS_MS = [2000, 5000];
+export const DEFAULT_INVOICE_AI_TOTAL_BUDGET_MS = 90_000;
 
 // Verificar contra la página de precios de Google antes de confiar en la estimación
 export const DEFAULT_INVOICE_AI_PRICE_INPUT_PER_M = 0.3;
@@ -137,6 +171,7 @@ export const GEMINI_PRICING_PER_1M_USD: Record<string, ModelPricingPerMillionUsd
     outputPer1M: DEFAULT_INVOICE_AI_PRICE_OUTPUT_PER_M,
   },
   'gemini-2.5-flash-lite': { inputPer1M: 0.1, outputPer1M: 0.4 },
+  'gemini-3.5-flash-lite': { inputPer1M: 0.1, outputPer1M: 0.4 },
   'gemini-3.8-flash': { inputPer1M: 0.75, outputPer1M: 3.75 },
   'gemini-3.1-pro-preview': { inputPer1M: 2.0, outputPer1M: 12.0 },
 };
@@ -196,6 +231,48 @@ export function estimateGeminiCostUsd(
 }
 
 /**
+ * 382k (#4) — Extrae la palabra de estado de Google (ej. UNAVAILABLE, NOT_FOUND, RESOURCE_EXHAUSTED).
+ * Solo mayúsculas y guion bajo, máximo 40 caracteres, o null.
+ */
+export function extractProviderReason(
+  rawBody: string | null | undefined,
+): string | null {
+  if (!rawBody) return null;
+  try {
+    const parsed = JSON.parse(rawBody);
+    const errObj = parsed?.error ?? parsed;
+    if (typeof errObj?.status === 'string') {
+      const candidate = errObj.status.trim().toUpperCase();
+      if (/^[A-Z_]{1,40}$/.test(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * 382k (#7) — Resuelve la URL base de Gemini.
+ * Solo acepta INVOICE_AI_GEMINI_BASE_URL si empieza con http://127.0.0.1 o http://localhost;
+ * cualquier otro valor se ignora y se usa la URL oficial de Google.
+ */
+export function resolveGeminiBaseUrl(rawOverride?: string): string {
+  const raw = (
+    rawOverride !== undefined
+      ? rawOverride
+      : process.env.INVOICE_AI_GEMINI_BASE_URL || ''
+  ).trim();
+
+  if (
+    raw &&
+    /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)?$/i.test(raw)
+  ) {
+    return raw.replace(/\/+$/, '');
+  }
+  return DEFAULT_GEMINI_API_BASE_URL;
+}
+
+/**
  * 382i (#7) — Extrae error.status y los primeros 200 caracteres de error.message
  * de la respuesta de error de Google, saneando URLs y posibles claves/tokens.
  * Nunca excede 300 caracteres ni incluye contenido de la factura.
@@ -218,7 +295,6 @@ export function sanitizeProviderErrorMessage(
       messagePart = errObj.message.trim();
     }
   } catch {
-    // Respuesta no JSON (ej. gateway HTML o texto plano)
     messagePart = rawBody.replace(/<[^>]+>/g, ' ').trim();
   }
 

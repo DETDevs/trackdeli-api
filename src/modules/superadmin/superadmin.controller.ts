@@ -546,17 +546,19 @@ export class SuperAdminController {
     return this.superAdminService.getAiInvoiceScansUsage({ month, businessId });
   }
 
-  // 382i — Últimos eventos de lectura de facturas con IA (sin contenido ni datos personales)
+  // 382i / 382k — Últimos eventos de lectura de facturas con IA (sin contenido ni datos personales)
   @Get('ai-invoice-scans/recent')
   async getAiInvoiceScansRecent(
     @Query('businessId') businessId?: string,
     @Query('status') status?: string,
     @Query('limit') limit?: string,
+    @Query('id') id?: string,
   ) {
     return this.superAdminService.getAiInvoiceScansRecent({
       businessId,
       status,
       limit,
+      id,
     });
   }
 }
