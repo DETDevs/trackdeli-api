@@ -77,6 +77,12 @@ export class SuperAdminController {
     return this.superAdminService.getBusinessesSummary();
   }
 
+  // 383b — Resumen de salud y actividad de negocios activos
+  @Get('businesses/health')
+  async getBusinessesHealth() {
+    return this.superAdminService.getBusinessesHealth();
+  }
+
   @Get('businesses')
   async getBusinesses(@Query() query: BusinessesQueryDto) {
     return this.superAdminService.getBusinesses(query);
@@ -531,13 +537,29 @@ export class SuperAdminController {
     return this.superAdminService.activateOrganizationSharedCatalog(id, isDryRun, user);
   }
 
-  // 382a — Resumen mensual de uso y costo estimado de lecturas de facturas con IA
+  // 382a / 382i — Resumen mensual de uso, costo estimado y alertas de lecturas de facturas con IA
   @Get('ai-invoice-scans/usage')
   async getAiInvoiceScansUsage(
     @Query('month') month?: string,
     @Query('businessId') businessId?: string,
   ) {
     return this.superAdminService.getAiInvoiceScansUsage({ month, businessId });
+  }
+
+  // 382i / 382k — Últimos eventos de lectura de facturas con IA (sin contenido ni datos personales)
+  @Get('ai-invoice-scans/recent')
+  async getAiInvoiceScansRecent(
+    @Query('businessId') businessId?: string,
+    @Query('status') status?: string,
+    @Query('limit') limit?: string,
+    @Query('id') id?: string,
+  ) {
+    return this.superAdminService.getAiInvoiceScansRecent({
+      businessId,
+      status,
+      limit,
+      id,
+    });
   }
 }
 

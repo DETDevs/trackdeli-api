@@ -126,6 +126,7 @@ export class InvoiceScanService {
 
     // 4. Llamar al proveedor de IA configurado (en memoria; nunca se guarda el archivo ni su contenido)
     const reader = this.resolveProvider();
+    const callStartedAt = Date.now();
     let readerOutput;
 
     try {
@@ -136,8 +137,11 @@ export class InvoiceScanService {
       });
     } catch (err: any) {
       if (err instanceof InvoiceReaderError) {
+        const errorCode = err.code.slice(0, 60);
+        let savedScanId: string | undefined;
+
         if (err.shouldLogScan) {
-          await this.prisma.aiInvoiceScan
+          const savedErr = await this.prisma.aiInvoiceScan
             .create({
               data: {
                 businessId,
@@ -147,19 +151,52 @@ export class InvoiceScanService {
                 pages: validatedFile.detectedPages,
                 inputTokens: err.inputTokens,
                 outputTokens: err.outputTokens,
-                estimatedCostUsd: new Prisma.Decimal(err.estimatedCostUsd.toFixed(6)),
+                thoughtsTokens: err.thoughtsTokens,
+                totalTokens: err.totalTokens,
+                estimatedCostUsd:
+                  err.estimatedCostUsd != null
+                    ? new Prisma.Decimal(err.estimatedCostUsd.toFixed(6))
+                    : null,
                 durationMs: err.durationMs,
+                attempts: err.attempts,
+                providerStatus: err.providerStatus,
+                providerMessage: err.providerMessage
+                  ? err.providerMessage.slice(0, 300)
+                  : null,
                 status: 'ERROR',
-                errorCode: err.code.slice(0, 60),
+                errorCode,
               },
+              select: { id: true },
             })
             .catch((logErr: any) => {
               this.logger.warn(
                 `[InvoiceScanService] No se pudo registrar escaneo con error: ${logErr?.message || logErr}`,
               );
+              return null;
             });
+
+          if (savedErr?.id) {
+            savedScanId = savedErr.id;
+          }
         }
 
+        this.logger.log(
+          JSON.stringify({
+            event: 'ai_invoice_scan',
+            businessId,
+            scanId: savedScanId ?? null,
+            status: 'ERROR',
+            errorCode,
+            durationMs: err.durationMs,
+            totalTokens: err.totalTokens,
+            estimatedCostUsd: err.estimatedCostUsd,
+            attempts: err.attempts,
+            providerStatus: err.providerStatus,
+            attemptsDetail: err.attemptsDetail,
+          }),
+        );
+
+        // 422 (INVOICE_AI_TOO_LONG) queda exactamente igual que antes
         if (err.httpStatus === 422) {
           throw new UnprocessableEntityException({
             statusCode: 422,
@@ -169,13 +206,60 @@ export class InvoiceScanService {
           });
         }
 
+        // 382k (#4): referencia y metadatos seguros (nunca incluir providerMessage)
         throw new ServiceUnavailableException({
           statusCode: 503,
           error: 'Service Unavailable',
           code: err.code,
           message: err.publicMessage,
+          ...(savedScanId ? { scanId: savedScanId } : {}),
+          providerStatus: err.providerStatus,
+          providerReason: err.providerReason,
+          attempts: err.attempts,
+          retryable: err.retryable,
         });
       }
+
+      const fallbackDurationMs = Date.now() - callStartedAt;
+      const savedFallback = await this.prisma.aiInvoiceScan
+        .create({
+          data: {
+            businessId,
+            userId,
+            provider: reader.providerName,
+            model: (process.env.INVOICE_AI_MODEL_GEMINI || 'gemini-2.5-flash').trim(),
+            pages: validatedFile.detectedPages,
+            inputTokens: null,
+            outputTokens: null,
+            thoughtsTokens: null,
+            totalTokens: null,
+            estimatedCostUsd: null,
+            durationMs: fallbackDurationMs,
+            attempts: 1,
+            providerStatus: null,
+            providerMessage: null,
+            status: 'ERROR',
+            errorCode: 'INVOICE_AI_UNAVAILABLE',
+          },
+          select: { id: true },
+        })
+        .catch(() => null);
+
+      this.logger.log(
+        JSON.stringify({
+          event: 'ai_invoice_scan',
+          businessId,
+          scanId: savedFallback?.id ?? null,
+          status: 'ERROR',
+          errorCode: 'INVOICE_AI_UNAVAILABLE',
+          durationMs: fallbackDurationMs,
+          totalTokens: null,
+          estimatedCostUsd: null,
+          attempts: 1,
+          providerStatus: null,
+          attemptsDetail: [],
+        }),
+      );
 
       throw new ServiceUnavailableException({
         statusCode: 503,
@@ -183,6 +267,11 @@ export class InvoiceScanService {
         code: 'INVOICE_AI_UNAVAILABLE',
         message:
           'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
+        ...(savedFallback?.id ? { scanId: savedFallback.id } : {}),
+        providerStatus: null,
+        providerReason: null,
+        attempts: 1,
+        retryable: true,
       });
     }
 
@@ -196,15 +285,37 @@ export class InvoiceScanService {
         pages: validatedFile.detectedPages,
         inputTokens: readerOutput.inputTokens,
         outputTokens: readerOutput.outputTokens,
-        estimatedCostUsd: new Prisma.Decimal(
-          readerOutput.estimatedCostUsd.toFixed(6),
-        ),
+        thoughtsTokens: readerOutput.thoughtsTokens,
+        totalTokens: readerOutput.totalTokens,
+        estimatedCostUsd:
+          readerOutput.estimatedCostUsd != null
+            ? new Prisma.Decimal(readerOutput.estimatedCostUsd.toFixed(6))
+            : null,
         durationMs: readerOutput.durationMs,
+        attempts: readerOutput.attempts,
+        providerStatus: readerOutput.providerStatus,
+        providerMessage: null,
         status: 'OK',
         errorCode: null,
       },
       select: { id: true },
     });
+
+    this.logger.log(
+      JSON.stringify({
+        event: 'ai_invoice_scan',
+        businessId,
+        scanId: scanRecord.id,
+        status: 'OK',
+        errorCode: null,
+        durationMs: readerOutput.durationMs,
+        totalTokens: readerOutput.totalTokens,
+        estimatedCostUsd: readerOutput.estimatedCostUsd,
+        attempts: readerOutput.attempts,
+        providerStatus: readerOutput.providerStatus,
+        attemptsDetail: readerOutput.attemptsDetail,
+      }),
+    );
 
     // 6. Emparejar proveedor, verificar duplicado y emparejar líneas contra productos ACTIVOS
     const raw = readerOutput.data;
