@@ -47,6 +47,10 @@ import {
 } from './push.constants';
 import { RegisterPushTokenDto } from './dto/register-push-token.dto';
 import { UpdatePushPreferencesDto } from './dto/update-push-preferences.dto';
+import {
+  createAdvisoryLockLimiter,
+  withDedicatedBlockingAdvisoryLock2,
+} from '../../../common/utils/advisory-lock.util';
 
 export interface FcmMulticastMessage {
   tokens: string[];
@@ -140,6 +144,9 @@ export class PushService implements OnModuleInit {
 
   /** Rate limit en memoria para POST /superadmin/push/broadcast (1 cada 5 min). */
   private lastBroadcastAtMs = 0;
+
+  /** 384b — Límite de hasta 3 clientes efímeros simultáneos para candados de deduplicación. */
+  private readonly dedupeLockLimiter = createAdvisoryLockLimiter(3);
 
   constructor(
     private readonly prisma: PrismaService,
@@ -963,37 +970,50 @@ export class PushService implements OnModuleInit {
         Math.floor(input.dedupeWindowMinutes ?? DEFAULT_DEDUPE_WINDOW_MINUTES),
       );
 
-      // Si hay dedupeKey, protegemos la ventana con advisory lock en Postgres (multi-instancia)
+      // Si hay dedupeKey, protegemos la ventana con advisory lock en conexión dedicada (384b)
       if (dedupeKey) {
         const lockKey = this.computeInt32Hash(`${input.businessId}:${dedupeKey}`);
-        await this.prisma.$executeRaw`
-          SELECT pg_advisory_lock(${PUSH_DEDUPE_LOCK_NAMESPACE}::int, ${lockKey}::int)
-        `;
-        try {
-          const alreadySent = await this.hasRecentDedupeSent(
-            input.businessId,
-            dedupeKey,
-            dedupeWindowMinutes,
-          );
-          if (alreadySent) {
-            await this.writePushLog({
-              businessId: input.businessId,
-              userId: null,
-              deviceId: input.deviceId || null,
-              category: input.category,
-              dedupeKey,
-              status: 'SKIPPED',
-              errorCode: 'DEDUPED',
-            });
-            return { sent: 0, failed: 0, skipped: 'DEDUPED' };
-          }
+        const envTimeout = parseInt(process.env.PUSH_DEDUPE_LOCK_TIMEOUT_MS || '', 10);
+        const lockTimeoutMs =
+          Number.isFinite(envTimeout) && envTimeout >= 500 ? envTimeout : 10_000;
 
-          return await this.executeSend(input, dedupeKey);
-        } finally {
-          await this.prisma.$executeRaw`
-            SELECT pg_advisory_unlock(${PUSH_DEDUPE_LOCK_NAMESPACE}::int, ${lockKey}::int)
-          `.catch(() => {});
+        const lockRun = await withDedicatedBlockingAdvisoryLock2(
+          {
+            namespaceId: PUSH_DEDUPE_LOCK_NAMESPACE,
+            lockKey,
+            jobName: `PushService.send(${input.category})`,
+            logger: this.logger,
+            lockTimeoutMs,
+            limiter: this.dedupeLockLimiter,
+          },
+          async () => {
+            const alreadySent = await this.hasRecentDedupeSent(
+              input.businessId,
+              dedupeKey,
+              dedupeWindowMinutes,
+            );
+            if (alreadySent) {
+              await this.writePushLog({
+                businessId: input.businessId,
+                userId: null,
+                deviceId: input.deviceId || null,
+                category: input.category,
+                dedupeKey,
+                status: 'SKIPPED',
+                errorCode: 'DEDUPED',
+              });
+              return { sent: 0, failed: 0, skipped: 'DEDUPED' };
+            }
+
+            return await this.executeSend(input, dedupeKey);
+          },
+        );
+
+        if (!lockRun.acquired) {
+          return { sent: 0, failed: 0, skipped: 'LOCK_TIMEOUT' };
         }
+
+        return lockRun.result;
       }
 
       return await this.executeSend(input, null);
