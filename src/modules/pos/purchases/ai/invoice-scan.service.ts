@@ -1,0 +1,347 @@
+import {
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../../../../prisma/prisma.service';
+import {
+  DEFAULT_BUSINESS_TIMEZONE,
+  formatDateInTimezone,
+  getEndOfDayInTimezone,
+  getStartOfDayInTimezone,
+} from '../../../../common/utils/date.util';
+import { PurchasesService } from '../purchases.service';
+import {
+  DEFAULT_INVOICE_AI_PROVIDER,
+  InvoiceReader,
+  InvoiceReaderError,
+} from './invoice-reader.interface';
+import { GeminiInvoiceReader } from './gemini-invoice.reader';
+import { ClaudeInvoiceReader } from './claude-invoice.reader';
+import { validateInvoiceFileBuffer } from './invoice-file.util';
+import {
+  CatalogProductItem,
+  INVOICE_MATCH_MAX_PRODUCTS,
+  LearnedCodeEntry,
+  matchInvoiceLinesWithCatalog,
+  matchSupplierFromCatalog,
+  resolveInvoiceCostsAndChecks,
+} from './invoice-matcher.util';
+
+@Injectable()
+export class InvoiceScanService {
+  private readonly logger = new Logger(InvoiceScanService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly purchasesService: PurchasesService,
+    private readonly geminiReader: GeminiInvoiceReader,
+    private readonly claudeReader: ClaudeInvoiceReader,
+  ) {}
+
+  private resolveProvider(): InvoiceReader {
+    const configured = (
+      process.env.INVOICE_AI_PROVIDER || DEFAULT_INVOICE_AI_PROVIDER
+    )
+      .trim()
+      .toLowerCase();
+
+    if (configured === 'claude') {
+      return this.claudeReader;
+    }
+    return this.geminiReader;
+  }
+
+  async scanInvoice(
+    file: Express.Multer.File | undefined,
+    businessId: string,
+    userId: string,
+  ) {
+    // 1. Verificar estado del negocio e interruptor antes de procesar
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: {
+        id: true,
+        currency: true,
+        tracksBatches: true,
+        aiInvoiceScanEnabled: true,
+        aiInvoiceScanDailyLimit: true,
+      },
+    });
+
+    if (!business) {
+      throw new NotFoundException('Negocio no encontrado.');
+    }
+
+    if (!business.aiInvoiceScanEnabled) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'INVOICE_AI_DISABLED',
+        message:
+          'La lectura de facturas con IA no está activada para este negocio.',
+      });
+    }
+
+    // 2. Validar archivo en memoria (tipo por magic bytes, <= 10 MB, PDF <= 5 páginas si es determinable).
+    // Un archivo rechazado aquí NO consume el límite diario.
+    const validatedFile = validateInvoiceFileBuffer(file);
+
+    // 3. Verificar límite diario en zona horaria America/Managua contando SOLO lecturas con status = 'OK'
+    const dailyLimit = Math.max(1, Number(business.aiInvoiceScanDailyLimit || 30));
+    const todayManagua = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+    const dayStartUtc = getStartOfDayInTimezone(todayManagua, DEFAULT_BUSINESS_TIMEZONE);
+    const dayEndUtc = getEndOfDayInTimezone(todayManagua, DEFAULT_BUSINESS_TIMEZONE);
+
+    const usedToday = await this.prisma.aiInvoiceScan.count({
+      where: {
+        businessId,
+        status: 'OK',
+        createdAt: {
+          gte: dayStartUtc,
+          lte: dayEndUtc,
+        },
+      },
+    });
+
+    if (usedToday >= dailyLimit) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          error: 'Too Many Requests',
+          code: 'INVOICE_AI_LIMIT_REACHED',
+          message: 'Llegaste al límite de lecturas de facturas de hoy.',
+          dailyLimit,
+          usedToday,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    // 4. Llamar al proveedor de IA configurado (en memoria; nunca se guarda el archivo ni su contenido)
+    const reader = this.resolveProvider();
+    let readerOutput;
+
+    try {
+      readerOutput = await reader.read({
+        buffer: validatedFile.buffer,
+        mimeType: validatedFile.mimeType,
+        detectedPages: validatedFile.detectedPages,
+      });
+    } catch (err: any) {
+      if (err instanceof InvoiceReaderError) {
+        if (err.shouldLogScan) {
+          await this.prisma.aiInvoiceScan
+            .create({
+              data: {
+                businessId,
+                userId,
+                provider: err.provider,
+                model: err.model,
+                pages: validatedFile.detectedPages,
+                inputTokens: err.inputTokens,
+                outputTokens: err.outputTokens,
+                estimatedCostUsd: new Prisma.Decimal(err.estimatedCostUsd.toFixed(6)),
+                durationMs: err.durationMs,
+                status: 'ERROR',
+                errorCode: err.code.slice(0, 60),
+              },
+            })
+            .catch((logErr: any) => {
+              this.logger.warn(
+                `[InvoiceScanService] No se pudo registrar escaneo con error: ${logErr?.message || logErr}`,
+              );
+            });
+        }
+
+        if (err.httpStatus === 422) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: err.code,
+            message: err.publicMessage,
+          });
+        }
+
+        throw new ServiceUnavailableException({
+          statusCode: 503,
+          error: 'Service Unavailable',
+          code: err.code,
+          message: err.publicMessage,
+        });
+      }
+
+      throw new ServiceUnavailableException({
+        statusCode: 503,
+        error: 'Service Unavailable',
+        code: 'INVOICE_AI_UNAVAILABLE',
+        message:
+          'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
+      });
+    }
+
+    // 5. Registrar metadatos del escaneo exitoso (sin contenido de la factura)
+    const scanRecord = await this.prisma.aiInvoiceScan.create({
+      data: {
+        businessId,
+        userId,
+        provider: readerOutput.provider,
+        model: readerOutput.model,
+        pages: validatedFile.detectedPages,
+        inputTokens: readerOutput.inputTokens,
+        outputTokens: readerOutput.outputTokens,
+        estimatedCostUsd: new Prisma.Decimal(
+          readerOutput.estimatedCostUsd.toFixed(6),
+        ),
+        durationMs: readerOutput.durationMs,
+        status: 'OK',
+        errorCode: null,
+      },
+      select: { id: true },
+    });
+
+    // 6. Emparejar proveedor, verificar duplicado y emparejar líneas contra productos ACTIVOS
+    const raw = readerOutput.data;
+
+    const suppliers = await this.prisma.supplier.findMany({
+      where: { businessId, isActive: true },
+      select: { id: true, name: true, taxId: true },
+    });
+
+    const matchedSupplier = matchSupplierFromCatalog(
+      raw.supplierName,
+      raw.supplierTaxId,
+      suppliers,
+    );
+
+    const [activeProductsRaw, learnedCodesRaw, duplicateInvoice] = await Promise.all([
+      this.prisma.product.findMany({
+        where: {
+          businessId,
+          isActive: true,
+          isVariantParent: false,
+        },
+        select: {
+          id: true,
+          name: true,
+          sku: true,
+          barcode: true,
+          unit: true,
+          tracksBatches: true,
+          presentations: {
+            where: { isActive: true },
+            select: {
+              id: true,
+              productId: true,
+              name: true,
+              factor: true,
+              barcode: true,
+              sku: true,
+              isActive: true,
+            },
+          },
+        },
+        take: INVOICE_MATCH_MAX_PRODUCTS + 1,
+      }),
+      matchedSupplier
+        ? this.prisma.supplierProductCode.findMany({
+            where: {
+              businessId,
+              supplierId: matchedSupplier.id,
+            },
+            select: {
+              supplierCode: true,
+              productId: true,
+              presentationId: true,
+            },
+          })
+        : Promise.resolve([] as LearnedCodeEntry[]),
+      matchedSupplier && raw.invoiceNumber
+        ? this.purchasesService.findDuplicateInvoice(
+            this.prisma,
+            businessId,
+            matchedSupplier.id,
+            raw.invoiceNumber,
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const catalogTruncated = activeProductsRaw.length > INVOICE_MATCH_MAX_PRODUCTS;
+    const activeProducts: CatalogProductItem[] = (
+      catalogTruncated
+        ? activeProductsRaw.slice(0, INVOICE_MATCH_MAX_PRODUCTS)
+        : activeProductsRaw
+    ).map((p) => ({
+      id: p.id,
+      name: p.name,
+      sku: p.sku,
+      barcode: p.barcode,
+      unit: p.unit,
+      tracksBatches: p.tracksBatches,
+      presentations: p.presentations.map((pr) => ({
+        id: pr.id,
+        productId: pr.productId,
+        name: pr.name,
+        factor: Number(pr.factor),
+        barcode: pr.barcode,
+        sku: pr.sku,
+        isActive: pr.isActive,
+      })),
+    }));
+
+    const costResolution = resolveInvoiceCostsAndChecks(raw);
+    const matchedLines = matchInvoiceLinesWithCatalog({
+      rawLines: raw.lines,
+      lineCosts: costResolution.lineCosts,
+      activeProducts,
+      learnedCodes: learnedCodesRaw,
+      businessTracksBatches: Boolean(business.tracksBatches),
+    });
+
+    // 382a #6: Si currency viene null, asumir la moneda del negocio y NO marcar currencyMismatch
+    const businessCurrency = (business.currency || 'NIO').toUpperCase();
+    const effectiveCurrency = (raw.currency || businessCurrency).toUpperCase();
+    const currencyMismatch =
+      raw.currency !== null && raw.currency.toUpperCase() !== businessCurrency;
+
+    const warningsSet = new Set<string>();
+    for (const w of raw.warnings) warningsSet.add(w);
+    for (const w of costResolution.extraWarnings) warningsSet.add(w);
+    if (catalogTruncated) {
+      warningsSet.add(
+        `El catálogo supera los ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')} productos activos; las sugerencias por nombre se evaluaron sobre los primeros ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')}.`,
+      );
+    }
+
+    return {
+      scanId: scanRecord.id,
+      header: {
+        supplierName: raw.supplierName,
+        supplierTaxId: raw.supplierTaxId,
+        invoiceNumber: raw.invoiceNumber,
+        invoiceDate: raw.invoiceDate,
+        currency: effectiveCurrency,
+        subtotal: raw.subtotal,
+        tax: raw.tax,
+        taxRate: costResolution.effectiveTaxRate,
+        linesIncludeTax: costResolution.effectiveLinesIncludeTax,
+        total: raw.total,
+      },
+      matchedSupplier,
+      lines: matchedLines,
+      checks: {
+        sumMatchesTotal: costResolution.sumMatchesTotal,
+        difference: costResolution.difference,
+        currencyMismatch,
+        duplicateInvoice,
+      },
+      warnings: Array.from(warningsSet),
+    };
+  }
+}

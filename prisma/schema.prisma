@@ -181,6 +181,7 @@ enum StockMovementType {
   REGULARIZACION
   GARANTIA
   REPOSICION_GARANTIA
+  CORRECCION_COMPRA
 }
 
 enum PurchaseStatus {
@@ -407,6 +408,11 @@ model Business {
   warrantyReplacementPolicy      String             @default("CONTINUE_ORIGINAL") @db.VarChar(30)
   warrantyMaxReplacementsPerUnit Int?
   warrantyLimitAction            String             @default("REQUIRE_AUTHORIZATION") @db.VarChar(30)
+  // 382a - Lectura de facturas de compra con IA
+  aiInvoiceScanEnabled           Boolean            @default(false)
+  aiInvoiceScanDailyLimit        Int                @default(30)
+  supplierProductCodes           SupplierProductCode[]
+  aiInvoiceScans                 AiInvoiceScan[]
   warrantyCounter                PosWarrantyCounter?
   warranties                 PosWarranty[]
   warrantyClaimCounter       PosWarrantyClaimCounter?
@@ -613,6 +619,9 @@ model User {
 
   purchases             Purchase[]          @relation("UserPurchases")
   voidedPurchases       Purchase[]          @relation("UserVoidedPurchases")
+  correctedPurchases    Purchase[]          @relation("UserCorrectedPurchases")
+  purchaseRevisions     PurchaseRevision[]  @relation("UserPurchaseRevisions")
+  aiInvoiceScans        AiInvoiceScan[]     @relation("UserAiInvoiceScans")
   inventoryAdjustments  InventoryAdjustment[] @relation("UserAdjustments")
   approvedInventoryAdjustments InventoryAdjustment[] @relation("UserApprovedAdjustments")
 
@@ -1166,6 +1175,7 @@ model Supplier {
   purchases  Purchase[]
   payableAccounts      PayableAccount[]
   warrantyDamagedUnits PosWarrantyDamagedUnit[]
+  supplierProductCodes SupplierProductCode[]
   createdAt  DateTime   @default(now())
   updatedAt  DateTime   @default(now()) @updatedAt
 
@@ -1258,6 +1268,7 @@ model Product {
   warranties                  PosWarranty[]
   replacementWarrantyClaims   PosWarrantyClaim[]       @relation("WarrantyClaimReplacementProduct")
   warrantyDamagedUnits        PosWarrantyDamagedUnit[]
+  supplierProductCodes        SupplierProductCode[]
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -1494,9 +1505,10 @@ model ProductPresentation {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
-  saleItems     SaleItem[]
-  purchaseItems PurchaseItem[]
-  preorderItems PosPreorderItem[]
+  saleItems            SaleItem[]
+  purchaseItems        PurchaseItem[]
+  preorderItems        PosPreorderItem[]
+  supplierProductCodes SupplierProductCode[]
 
   @@unique([businessId, barcode])
   @@index([businessId, productId, isActive, sortOrder])
@@ -2022,7 +2034,14 @@ model Purchase {
   voidedById    String?
   voidedBy      User?          @relation("UserVoidedPurchases", fields: [voidedById], references: [id])
   voidReason    String?        @db.VarChar(500)
+  // 381a - Corrección de compras
+  revision             Int       @default(0)
+  correctedAt          DateTime?
+  correctedById        String?
+  correctedBy          User?     @relation("UserCorrectedPurchases", fields: [correctedById], references: [id], onDelete: SetNull)
+  lastCorrectionReason String?   @db.VarChar(300)
   items         PurchaseItem[]
+  revisions     PurchaseRevision[]
   costHistories ProductCostHistory[]
   payableAccount PayableAccount?
   createdAt     DateTime       @default(now())
@@ -2031,6 +2050,25 @@ model Purchase {
   @@index([businessId, purchaseDate])
   @@index([businessId, supplierId])
   @@map("pos_purchases")
+}
+
+model PurchaseRevision {
+  id               String   @id @default(uuid())
+  businessId       String
+  purchaseId       String
+  purchase         Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  revisionNumber   Int
+  reason           String   @db.VarChar(300)
+  correctedById    String?
+  correctedBy      User?    @relation("UserPurchaseRevisions", fields: [correctedById], references: [id], onDelete: SetNull)
+  correctedByName  String   @db.VarChar(120)
+  previousSnapshot Json
+  changesSummary   Json
+  createdAt        DateTime @default(now())
+
+  @@unique([purchaseId, revisionNumber])
+  @@index([businessId, purchaseId])
+  @@map("pos_purchase_revisions")
 }
 
 model PurchaseItem {
@@ -4549,4 +4587,51 @@ model CobrosSchoolYearRollover {
   @@unique([businessId, toYear])
   @@index([businessId, appliedAt])
   @@map("cobros_school_year_rollovers")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 382a — LECTURA DE FACTURAS DE COMPRA CON IA Y CÓDIGOS APRENDIDOS DE PROVEEDOR
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model SupplierProductCode {
+  id             String               @id @default(uuid())
+  businessId     String
+  business       Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  supplierId     String
+  supplier       Supplier             @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  supplierCode   String               @db.VarChar(100)
+  productId      String
+  product        Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  presentationId String?
+  presentation   ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  lastUsedAt     DateTime             @default(now())
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  @@unique([businessId, supplierId, supplierCode])
+  @@index([businessId, supplierId])
+  @@index([productId])
+  @@map("pos_supplier_product_codes")
+}
+
+model AiInvoiceScan {
+  id               String   @id @default(uuid())
+  businessId       String
+  business         Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  userId           String?
+  user             User?    @relation("UserAiInvoiceScans", fields: [userId], references: [id], onDelete: SetNull)
+  provider         String   @db.VarChar(30)
+  model            String   @db.VarChar(80)
+  pages            Int      @default(1)
+  inputTokens      Int      @default(0)
+  outputTokens     Int      @default(0)
+  estimatedCostUsd Decimal  @default(0) @db.Decimal(12, 6)
+  durationMs       Int      @default(0)
+  status           String   @db.VarChar(20) // OK | ERROR
+  errorCode        String?  @db.VarChar(60)
+  createdAt        DateTime @default(now())
+
+  @@index([businessId, createdAt])
+  @@index([businessId, status, createdAt])
+  @@map("pos_ai_invoice_scans")
 }

@@ -530,5 +530,14 @@ export class SuperAdminController {
       body?.dryRun === true;
     return this.superAdminService.activateOrganizationSharedCatalog(id, isDryRun, user);
   }
+
+  // 382a — Resumen mensual de uso y costo estimado de lecturas de facturas con IA
+  @Get('ai-invoice-scans/usage')
+  async getAiInvoiceScansUsage(
+    @Query('month') month?: string,
+    @Query('businessId') businessId?: string,
+  ) {
+    return this.superAdminService.getAiInvoiceScansUsage({ month, businessId });
+  }
 }
 

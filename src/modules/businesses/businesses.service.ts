@@ -63,6 +63,8 @@ export class BusinessesService {
       warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       warrantyMaxReplacementsPerUnit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
       warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+      aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
+      aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
       twoStepMinVersion: twoStepMinVersion ?? null,
       taxEnabled: Boolean((business as any).taxEnabled),
       taxIncluded: Boolean((business as any).taxIncluded),

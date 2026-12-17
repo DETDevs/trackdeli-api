@@ -4,7 +4,9 @@ import {
   Get,
   Param,
   Post,
+  Put,
   Query,
+  UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -21,13 +23,19 @@ import { PurchasesService } from './purchases.service';
 import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
+import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
+import { InvoiceScanService } from './ai/invoice-scan.service';
+import { InvoiceScanFileInterceptor } from './ai/invoice-scan-file.interceptor';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
 @Controller('pos/purchases')
 export class PurchasesController {
-  constructor(private readonly service: PurchasesService) {}
+  constructor(
+    private readonly service: PurchasesService,
+    private readonly invoiceScanService: InvoiceScanService,
+  ) {}
 
   @Get()
   findAll(
@@ -50,6 +58,35 @@ export class PurchasesController {
     });
   }
 
+  @Get('check-invoice')
+  checkInvoice(
+    @CurrentUser() user: JwtPayload,
+    @Query('supplierId') supplierId?: string,
+    @Query('invoiceNumber') invoiceNumber?: string,
+    @Query('excludeId') excludeId?: string,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.checkDuplicateInvoice(resolveBusinessId(user, qBid), {
+      supplierId,
+      invoiceNumber,
+      excludeId,
+    });
+  }
+
+  @Post('scan-invoice')
+  @UseInterceptors(InvoiceScanFileInterceptor)
+  scanInvoice(
+    @UploadedFile() file: Express.Multer.File,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.invoiceScanService.scanInvoice(
+      file,
+      resolveBusinessId(user, qBid),
+      user.sub,
+    );
+  }
+
   @Post()
   @UseInterceptors(IdempotencyInterceptor)
   create(
@@ -58,6 +95,32 @@ export class PurchasesController {
     @Query('businessId') qBid?: string,
   ) {
     return this.service.create(dto, resolveBusinessId(user, qBid), user.sub);
+  }
+
+  @Get(':id/revisions')
+  getRevisions(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.getRevisions(id, resolveBusinessId(user, qBid));
+  }
+
+  @Put(':id')
+  @UseInterceptors(IdempotencyInterceptor)
+  correct(
+    @Param('id') id: string,
+    @Body() dto: CorrectPurchaseDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.service.correctPurchase(
+      id,
+      dto,
+      resolveBusinessId(user, qBid),
+      user.sub,
+      user.role,
+    );
   }
 
   @Get(':id')

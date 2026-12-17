@@ -101,6 +101,8 @@ import { BroadcastPushDto } from '../pos/push/dto/broadcast-push.dto';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   formatDateInTimezone,
+  getEndOfDayInTimezone,
+  getStartOfDayInTimezone,
 } from '../../common/utils/date.util';
 
 @Injectable()
@@ -553,6 +555,8 @@ export class SuperAdminService {
         warrantyReplacementPolicy: (b as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
         warrantyMaxReplacementsPerUnit: (b as any).warrantyMaxReplacementsPerUnit ?? null,
         warrantyLimitAction: (b as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+        aiInvoiceScanEnabled: Boolean((b as any).aiInvoiceScanEnabled),
+        aiInvoiceScanDailyLimit: Number((b as any).aiInvoiceScanDailyLimit ?? 30),
         deliveryChannelEnabled: b.deliveryChannelEnabled,
         pedidosYaChannelEnabled: b.pedidosYaChannelEnabled,
         twoStepMinVersion: twoStepMinVersion || null,
@@ -1733,6 +1737,8 @@ export class SuperAdminService {
       warrantyReplacementPolicy: (business as any).warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
       warrantyMaxReplacementsPerUnit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
       warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+      aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
+      aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
       deliveryChannelEnabled: business.deliveryChannelEnabled,
       pedidosYaChannelEnabled: business.pedidosYaChannelEnabled,
       twoStepMinVersion: (await this.clientVersionService.getTwoStepMinVersion()) || null,
@@ -3489,6 +3495,12 @@ export class SuperAdminService {
         }),
         ...(dto.warrantyLimitAction !== undefined && {
           warrantyLimitAction: dto.warrantyLimitAction,
+        }),
+        ...(dto.aiInvoiceScanEnabled !== undefined && {
+          aiInvoiceScanEnabled: dto.aiInvoiceScanEnabled,
+        }),
+        ...(dto.aiInvoiceScanDailyLimit !== undefined && {
+          aiInvoiceScanDailyLimit: dto.aiInvoiceScanDailyLimit,
         }),
         ...(dto.deliveryChannelEnabled !== undefined && { deliveryChannelEnabled: dto.deliveryChannelEnabled }),
         ...(dto.pedidosYaChannelEnabled !== undefined && { pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled }),
@@ -8207,5 +8219,165 @@ export class SuperAdminService {
       userId: actorUser?.sub || 'system-superadmin',
       userRole: actorUser?.role || UserRole.SUPERADMIN,
     });
+  }
+
+  // 382a — Resumen mensual de uso y costo estimado de lectura de facturas con IA
+  async getAiInvoiceScansUsage(query: { month?: string; businessId?: string }) {
+    const todayManagua = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+    const targetMonth = (query.month || todayManagua.slice(0, 7)).trim();
+
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(targetMonth)) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_MONTH_FORMAT',
+        message: 'El parámetro month debe tener el formato YYYY-MM (por ejemplo 2026-12).',
+      });
+    }
+
+    const [yearNum, monthNum] = targetMonth.split('-').map(Number);
+    const lastDayOfMonth = new Date(Date.UTC(yearNum, monthNum, 0)).getUTCDate();
+    const startDateStr = `${targetMonth}-01`;
+    const endDateStr = `${targetMonth}-${String(lastDayOfMonth).padStart(2, '0')}`;
+
+    const rangeStartUtc = getStartOfDayInTimezone(startDateStr, DEFAULT_BUSINESS_TIMEZONE);
+    const rangeEndUtc = getEndOfDayInTimezone(endDateStr, DEFAULT_BUSINESS_TIMEZONE);
+
+    const filterBusinessId = query.businessId?.trim() || undefined;
+
+    const scans = await this.prisma.aiInvoiceScan.findMany({
+      where: {
+        ...(filterBusinessId ? { businessId: filterBusinessId } : {}),
+        createdAt: {
+          gte: rangeStartUtc,
+          lte: rangeEndUtc,
+        },
+      },
+      select: {
+        businessId: true,
+        pages: true,
+        inputTokens: true,
+        outputTokens: true,
+        estimatedCostUsd: true,
+        status: true,
+      },
+    });
+
+    const businessIds = Array.from(
+      new Set([
+        ...scans.map((s) => s.businessId),
+        ...(filterBusinessId ? [filterBusinessId] : []),
+      ]),
+    );
+
+    const businessRows =
+      businessIds.length > 0
+        ? await this.prisma.business.findMany({
+            where: { id: { in: businessIds } },
+            select: {
+              id: true,
+              name: true,
+              aiInvoiceScanEnabled: true,
+              aiInvoiceScanDailyLimit: true,
+            },
+          })
+        : [];
+
+    const businessMap = new Map(businessRows.map((b) => [b.id, b]));
+    const byBusiness = new Map<
+      string,
+      {
+        businessId: string;
+        businessName: string;
+        aiInvoiceScanEnabled: boolean;
+        aiInvoiceScanDailyLimit: number;
+        totalScans: number;
+        okScans: number;
+        errorScans: number;
+        totalPages: number;
+        inputTokens: number;
+        outputTokens: number;
+        estimatedCostUsd: number;
+      }
+    >();
+
+    for (const b of businessRows) {
+      byBusiness.set(b.id, {
+        businessId: b.id,
+        businessName: b.name,
+        aiInvoiceScanEnabled: Boolean(b.aiInvoiceScanEnabled),
+        aiInvoiceScanDailyLimit: Number(b.aiInvoiceScanDailyLimit ?? 30),
+        totalScans: 0,
+        okScans: 0,
+        errorScans: 0,
+        totalPages: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostUsd: 0,
+      });
+    }
+
+    const totals = {
+      totalScans: 0,
+      okScans: 0,
+      errorScans: 0,
+      totalPages: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+    };
+
+    for (const scan of scans) {
+      const bInfo = businessMap.get(scan.businessId);
+      let entry = byBusiness.get(scan.businessId);
+      if (!entry) {
+        entry = {
+          businessId: scan.businessId,
+          businessName: bInfo?.name || 'Negocio',
+          aiInvoiceScanEnabled: Boolean(bInfo?.aiInvoiceScanEnabled),
+          aiInvoiceScanDailyLimit: Number(bInfo?.aiInvoiceScanDailyLimit ?? 30),
+          totalScans: 0,
+          okScans: 0,
+          errorScans: 0,
+          totalPages: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          estimatedCostUsd: 0,
+        };
+        byBusiness.set(scan.businessId, entry);
+      }
+
+      const cost = Number(scan.estimatedCostUsd || 0);
+      const isOk = scan.status === 'OK';
+
+      entry.totalScans += 1;
+      entry.okScans += isOk ? 1 : 0;
+      entry.errorScans += isOk ? 0 : 1;
+      entry.totalPages += Number(scan.pages || 0);
+      entry.inputTokens += Number(scan.inputTokens || 0);
+      entry.outputTokens += Number(scan.outputTokens || 0);
+      entry.estimatedCostUsd =
+        Math.round((entry.estimatedCostUsd + cost) * 1_000_000) / 1_000_000;
+
+      totals.totalScans += 1;
+      totals.okScans += isOk ? 1 : 0;
+      totals.errorScans += isOk ? 0 : 1;
+      totals.totalPages += Number(scan.pages || 0);
+      totals.inputTokens += Number(scan.inputTokens || 0);
+      totals.outputTokens += Number(scan.outputTokens || 0);
+      totals.estimatedCostUsd =
+        Math.round((totals.estimatedCostUsd + cost) * 1_000_000) / 1_000_000;
+    }
+
+    const businesses = Array.from(byBusiness.values()).sort(
+      (a, b) => b.totalScans - a.totalScans || a.businessName.localeCompare(b.businessName),
+    );
+
+    return {
+      month: targetMonth,
+      timezone: DEFAULT_BUSINESS_TIMEZONE,
+      totals,
+      businesses,
+    };
   }
 }

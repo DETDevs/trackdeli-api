@@ -2392,6 +2392,8 @@ WHERE a."customerId" = c."id"
       await this.ensureWarrantyReplacementPolicySchema();
       await this.ensureWarrantyReportsSchema();
       await this.ensureServiceComboSchema();
+      await this.ensurePurchaseCorrectionSchema();
+      await this.ensureAiInvoiceScanSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -9715,6 +9717,205 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 380a - Advertencia sincronizando esquema servicios y combos: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 381a — Corrección de compras:
+   * Paso 1 (fuera de transacción que use el valor): agrega CORRECCION_COMPRA al enum StockMovementType.
+   * Paso 2 (transacción con advisory lock 340028): agrega columnas revision/correctedAt/correctedById/
+   * lastCorrectionReason en pos_purchases y crea tabla pos_purchase_revisions.
+   */
+  private async ensurePurchaseCorrectionSchema(): Promise<void> {
+    try {
+      await this.$executeRawUnsafe(`SELECT pg_advisory_lock(340028);`);
+      try {
+        await this.$executeRawUnsafe(`
+          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'CORRECCION_COMPRA';
+        `);
+      } finally {
+        await this.$executeRawUnsafe(`SELECT pg_advisory_unlock(340028);`);
+      }
+
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340028);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_purchases"
+            ADD COLUMN IF NOT EXISTS "revision" INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS "correctedAt" TIMESTAMP(3),
+            ADD COLUMN IF NOT EXISTS "correctedById" TEXT,
+            ADD COLUMN IF NOT EXISTS "lastCorrectionReason" VARCHAR(300);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            DO $$ BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM information_schema.table_constraints
+                WHERE constraint_name = 'pos_purchases_correctedById_fkey'
+              ) THEN
+                ALTER TABLE "pos_purchases"
+                ADD CONSTRAINT "pos_purchases_correctedById_fkey"
+                FOREIGN KEY ("correctedById") REFERENCES "users"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE;
+              END IF;
+            END $$;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_purchase_revisions" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "purchaseId" TEXT NOT NULL,
+              "revisionNumber" INTEGER NOT NULL,
+              "reason" VARCHAR(300) NOT NULL,
+              "correctedById" TEXT,
+              "correctedByName" VARCHAR(120) NOT NULL,
+              "previousSnapshot" JSONB NOT NULL,
+              "changesSummary" JSONB NOT NULL,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_purchase_revisions_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_purchase_revisions_purchaseId_fkey"
+                FOREIGN KEY ("purchaseId") REFERENCES "pos_purchases"("id")
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_purchase_revisions_correctedById_fkey"
+                FOREIGN KEY ("correctedById") REFERENCES "users"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "pos_purchase_revisions_purchaseId_revisionNumber_key"
+            ON "pos_purchase_revisions"("purchaseId", "revisionNumber");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_purchase_revisions_businessId_purchaseId_idx"
+            ON "pos_purchase_revisions"("businessId", "purchaseId");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 381a - Enum CORRECCION_COMPRA, columnas de revisión en pos_purchases y tabla pos_purchase_revisions sincronizados',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 381a - Advertencia sincronizando esquema corrección de compras: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 382a — Lectura de facturas de compra con IA:
+   * Transacción idempotente con advisory lock 340029:
+   * - businesses: aiInvoiceScanEnabled (boolean default false), aiInvoiceScanDailyLimit (int default 30)
+   * - pos_supplier_product_codes: códigos aprendidos por (businessId, supplierId, supplierCode)
+   * - pos_ai_invoice_scans: registro de uso, tokens y costo estimado (sin contenido de factura)
+   */
+  private async ensureAiInvoiceScanSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340029);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "aiInvoiceScanEnabled" BOOLEAN NOT NULL DEFAULT false,
+            ADD COLUMN IF NOT EXISTS "aiInvoiceScanDailyLimit" INTEGER NOT NULL DEFAULT 30;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_supplier_product_codes" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "supplierId" TEXT NOT NULL,
+              "supplierCode" VARCHAR(100) NOT NULL,
+              "productId" TEXT NOT NULL,
+              "presentationId" TEXT,
+              "lastUsedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_supplier_product_codes_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_supplier_product_codes_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id")
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_supplier_product_codes_supplierId_fkey"
+                FOREIGN KEY ("supplierId") REFERENCES "pos_suppliers"("id")
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_supplier_product_codes_productId_fkey"
+                FOREIGN KEY ("productId") REFERENCES "pos_products"("id")
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_supplier_product_codes_presentationId_fkey"
+                FOREIGN KEY ("presentationId") REFERENCES "pos_product_presentations"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "pos_supplier_product_codes_businessId_supplierId_supplierCode_key"
+            ON "pos_supplier_product_codes"("businessId", "supplierId", "supplierCode");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_supplier_product_codes_businessId_supplierId_idx"
+            ON "pos_supplier_product_codes"("businessId", "supplierId");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_supplier_product_codes_productId_idx"
+            ON "pos_supplier_product_codes"("productId");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_ai_invoice_scans" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "userId" TEXT,
+              "provider" VARCHAR(30) NOT NULL,
+              "model" VARCHAR(80) NOT NULL,
+              "pages" INTEGER NOT NULL DEFAULT 1,
+              "inputTokens" INTEGER NOT NULL DEFAULT 0,
+              "outputTokens" INTEGER NOT NULL DEFAULT 0,
+              "estimatedCostUsd" NUMERIC(12, 6) NOT NULL DEFAULT 0,
+              "durationMs" INTEGER NOT NULL DEFAULT 0,
+              "status" VARCHAR(20) NOT NULL,
+              "errorCode" VARCHAR(60),
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_ai_invoice_scans_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_ai_invoice_scans_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id")
+                ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_ai_invoice_scans_userId_fkey"
+                FOREIGN KEY ("userId") REFERENCES "users"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_ai_invoice_scans_businessId_createdAt_idx"
+            ON "pos_ai_invoice_scans"("businessId", "createdAt");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_ai_invoice_scans_businessId_status_createdAt_idx"
+            ON "pos_ai_invoice_scans"("businessId", "status", "createdAt");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 382a - Columnas IA en businesses y tablas pos_supplier_product_codes / pos_ai_invoice_scans sincronizadas',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 382a - Advertencia sincronizando esquema de lectura de facturas con IA: ${err?.message || err}`,
       );
       throw err;
     }

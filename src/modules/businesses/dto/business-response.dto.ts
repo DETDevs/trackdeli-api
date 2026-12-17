@@ -55,6 +55,8 @@ export class BusinessResponseDto {
   warrantyReplacementPolicy?: string;
   warrantyMaxReplacementsPerUnit?: number | null;
   warrantyLimitAction?: string;
+  aiInvoiceScanEnabled?: boolean;
+  aiInvoiceScanDailyLimit?: number;
   twoStepMinVersion?: string | null;
   taxEnabled?: boolean;
   taxIncluded?: boolean;

@@ -232,6 +232,16 @@ export class SuperAdminUpdateBusinessDto extends UpdateBusinessDto {
   warrantyLimitAction?: 'BLOCK' | 'REQUIRE_AUTHORIZATION';
 
   @IsOptional()
+  @IsBoolean()
+  aiInvoiceScanEnabled?: boolean;
+
+  @IsOptional()
+  @IsInt({ message: 'El límite diario de lecturas de facturas debe ser un número entero.' })
+  @Min(1, { message: 'El límite diario de lecturas de facturas debe estar entre 1 y 1000.' })
+  @Max(1000, { message: 'El límite diario de lecturas de facturas debe estar entre 1 y 1000.' })
+  aiInvoiceScanDailyLimit?: number;
+
+  @IsOptional()
   @SanitizeText()
   @Transform(trimOrNull)
   @ValidateIf((_, v) => v !== null && v !== undefined)

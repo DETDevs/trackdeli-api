@@ -8,6 +8,7 @@ import {
   IsBoolean,
   ArrayMinSize,
   IsInt,
+  MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PosPaymentMethod } from '@prisma/client';
@@ -53,6 +54,12 @@ export class PurchaseItemDto {
   @IsNumber()
   @Min(0)
   newPrice?: number;
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  @MaxLength(100)
+  supplierCode?: string;
 }
 
 export class CreatePurchaseDto {

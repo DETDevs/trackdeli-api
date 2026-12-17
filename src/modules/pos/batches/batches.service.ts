@@ -12,6 +12,7 @@ import { UpdateBatchDto } from './dto/update-batch.dto';
 import { RegularizeBatchDto, RegularizeBatchMode } from './dto/regularize-batch.dto';
 import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
+import { getStockMovementTypeLabel } from '../../../common/utils/stock-movement.util';
 
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
@@ -1588,11 +1589,14 @@ export class BatchesService {
     let totalExpired = 0;
     let totalAdjusted = 0;
     let totalRegularized = 0;
+    let totalPurchaseCorrections = 0;
 
     for (const m of movements) {
       const mq = Number(m.quantity);
       if (m.type === 'DEVOLUCION') {
         totalReturned += mq;
+      } else if (m.type === StockMovementType.CORRECCION_COMPRA) {
+        totalPurchaseCorrections += mq;
       } else if (m.type === StockMovementType.REGULARIZACION) {
         totalRegularized += mq;
         // Excluir REGULARIZACION de totalAdjusted cuando el stock del producto no cambió
@@ -1612,11 +1616,15 @@ export class BatchesService {
     totalExpired = round3(totalExpired);
     totalAdjusted = round3(totalAdjusted);
     totalRegularized = round3(totalRegularized);
+    totalPurchaseCorrections = round3(totalPurchaseCorrections);
 
     const currentBalance = round3(Number(batch.quantity));
 
     let totalReceived = batch.purchaseItem
-      ? round3(Number(batch.purchaseItem.quantity))
+      ? round3(
+          Number(batch.purchaseItem.quantity) *
+            Number((batch.purchaseItem as any).conversionFactor ?? 1),
+        )
       : round3(currentBalance + totalSold - totalReturned + totalExpired - totalAdjusted);
 
     if (totalReceived < 0) {
@@ -1755,6 +1763,7 @@ export class BatchesService {
         totalExpired,
         totalAdjusted,
         totalRegularized,
+        totalPurchaseCorrections,
         currentBalance,
         sellableBalance: isExpired ? 0 : currentBalance,
         expiredInStock: pendingExpiredUnits,
@@ -1767,6 +1776,7 @@ export class BatchesService {
         id: m.id,
         date: m.createdAt,
         type: m.type,
+        typeLabel: getStockMovementTypeLabel(m.type),
         quantity: Number(m.quantity),
         stockBefore: Number(m.stockBefore),
         stockAfter: Number(m.stockAfter),
