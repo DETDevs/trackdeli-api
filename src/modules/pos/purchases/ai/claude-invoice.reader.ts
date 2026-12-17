@@ -31,6 +31,9 @@ export class ClaudeInvoiceReader implements InvoiceReader {
           'El servicio de lectura de facturas con IA no está configurado en este momento. Podés registrar la compra a mano.',
         provider: this.providerName,
         model,
+        attempts: 0,
+        providerStatus: null,
+        providerMessage: null,
         shouldLogScan: true,
       });
     }
@@ -42,6 +45,9 @@ export class ClaudeInvoiceReader implements InvoiceReader {
         'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
       provider: this.providerName,
       model,
+      attempts: 0,
+      providerStatus: null,
+      providerMessage: 'PROVIDER_NOT_ENABLED',
       shouldLogScan: true,
     });
   }

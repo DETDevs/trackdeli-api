@@ -124,7 +124,7 @@ export class SuperAdminService {
     const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
-    const [businesses, deviceStats, userStats, saleStats] = await Promise.all([
+    const [businesses, deviceStats, desktopVersionStats, userStats, saleStats] = await Promise.all([
       this.prisma.business.findMany({
         include: {
           _count: {
@@ -214,6 +214,15 @@ export class SuperAdminService {
       `),
       this.prisma.$queryRawUnsafe<Array<{
         businessId: string;
+        appVersion: string | null;
+      }>>(`
+        SELECT DISTINCT ON ("businessId") "businessId", "appVersion"
+        FROM "pos_devices"
+        WHERE "category" = 'DESKTOP' AND "status" = 'ACTIVE' AND "appVersion" IS NOT NULL
+        ORDER BY "businessId", "lastSeenAt" DESC
+      `),
+      this.prisma.$queryRawUnsafe<Array<{
+        businessId: string;
         activeUsers: number;
       }>>(`
         SELECT "businessId",
@@ -237,6 +246,9 @@ export class SuperAdminService {
     const twoStepMinVersion = (await this.clientVersionService.getTwoStepMinVersion()) || null;
 
     const deviceMap = new Map<string, any>(deviceStats.map((d) => [d.businessId, d]));
+    const desktopVersionMap = new Map<string, string | null>(
+      desktopVersionStats.map((d) => [d.businessId, d.appVersion ?? null]),
+    );
     const userMap = new Map<string, number>(userStats.map((u) => [u.businessId, u.activeUsers]));
     const saleMap = new Map<string, Date | null>(saleStats.map((s) => [s.businessId, s.lastSaleAt]));
 
@@ -617,6 +629,10 @@ export class SuperAdminService {
         users,
         last_seen_at: lastSeenAt,
         last_sale_at: lastSaleAt,
+        lastActivityAt: (b as any).lastActivityAt
+          ? new Date((b as any).lastActivityAt).toISOString()
+          : null,
+        desktopVersion: desktopVersionMap.get(b.id) ?? null,
       };
     });
   }
@@ -8221,7 +8237,16 @@ export class SuperAdminService {
     });
   }
 
-  // 382a — Resumen mensual de uso y costo estimado de lectura de facturas con IA
+  private parsePositiveThresholdEnv(envName: string, fallback: number): number {
+    const raw = process.env[envName];
+    if (raw === undefined || raw === null) return fallback;
+    const trimmed = String(raw).trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  }
+
+  // 382a / 382i — Resumen mensual de uso, costo estimado, errores y alertas de lectura de facturas con IA
   async getAiInvoiceScansUsage(query: { month?: string; businessId?: string }) {
     const todayManagua = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
     const targetMonth = (query.month || todayManagua.slice(0, 7)).trim();
@@ -8234,6 +8259,15 @@ export class SuperAdminService {
         message: 'El parámetro month debe tener el formato YYYY-MM (por ejemplo 2026-12).',
       });
     }
+
+    const monthlyThresholdUsd = this.parsePositiveThresholdEnv(
+      'INVOICE_AI_MONTHLY_ALERT_USD',
+      20,
+    );
+    const businessThresholdUsd = this.parsePositiveThresholdEnv(
+      'INVOICE_AI_BUSINESS_MONTHLY_ALERT_USD',
+      10,
+    );
 
     const [yearNum, monthNum] = targetMonth.split('-').map(Number);
     const lastDayOfMonth = new Date(Date.UTC(yearNum, monthNum, 0)).getUTCDate();
@@ -8258,8 +8292,12 @@ export class SuperAdminService {
         pages: true,
         inputTokens: true,
         outputTokens: true,
+        thoughtsTokens: true,
+        totalTokens: true,
         estimatedCostUsd: true,
+        durationMs: true,
         status: true,
+        errorCode: true,
       },
     });
 
@@ -8284,22 +8322,25 @@ export class SuperAdminService {
         : [];
 
     const businessMap = new Map(businessRows.map((b) => [b.id, b]));
-    const byBusiness = new Map<
-      string,
-      {
-        businessId: string;
-        businessName: string;
-        aiInvoiceScanEnabled: boolean;
-        aiInvoiceScanDailyLimit: number;
-        totalScans: number;
-        okScans: number;
-        errorScans: number;
-        totalPages: number;
-        inputTokens: number;
-        outputTokens: number;
-        estimatedCostUsd: number;
-      }
-    >();
+    interface UsageBucket {
+      businessId: string;
+      businessName: string;
+      aiInvoiceScanEnabled: boolean;
+      aiInvoiceScanDailyLimit: number;
+      totalScans: number;
+      okScans: number;
+      errorScans: number;
+      totalPages: number;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number;
+      durationSumMs: number;
+      durationCount: number;
+      errorsByCode: Record<string, number>;
+    }
+
+    const byBusiness = new Map<string, UsageBucket>();
 
     for (const b of businessRows) {
       byBusiness.set(b.id, {
@@ -8313,9 +8354,17 @@ export class SuperAdminService {
         totalPages: 0,
         inputTokens: 0,
         outputTokens: 0,
+        totalTokens: 0,
         estimatedCostUsd: 0,
+        durationSumMs: 0,
+        durationCount: 0,
+        errorsByCode: {},
       });
     }
+
+    const totalErrorsByCode: Record<string, number> = {};
+    let totalDurationSumMs = 0;
+    let totalDurationCount = 0;
 
     const totals = {
       totalScans: 0,
@@ -8324,7 +8373,10 @@ export class SuperAdminService {
       totalPages: 0,
       inputTokens: 0,
       outputTokens: 0,
+      totalTokens: 0,
       estimatedCostUsd: 0,
+      avgDurationMs: 0,
+      errorsByCode: totalErrorsByCode,
     };
 
     for (const scan of scans) {
@@ -8342,41 +8394,396 @@ export class SuperAdminService {
           totalPages: 0,
           inputTokens: 0,
           outputTokens: 0,
+          totalTokens: 0,
           estimatedCostUsd: 0,
+          durationSumMs: 0,
+          durationCount: 0,
+          errorsByCode: {},
         };
         byBusiness.set(scan.businessId, entry);
       }
 
-      const cost = Number(scan.estimatedCostUsd || 0);
+      const inTok = Number(scan.inputTokens ?? 0);
+      const outTok = Number(scan.outputTokens ?? 0);
+      const thTok = Number(scan.thoughtsTokens ?? 0);
+      const rowTotalTokens =
+        scan.totalTokens != null
+          ? Number(scan.totalTokens)
+          : inTok + outTok + thTok;
+      const cost = Number(scan.estimatedCostUsd ?? 0);
       const isOk = scan.status === 'OK';
+      const pages = Number(scan.pages ?? 0);
 
       entry.totalScans += 1;
       entry.okScans += isOk ? 1 : 0;
       entry.errorScans += isOk ? 0 : 1;
-      entry.totalPages += Number(scan.pages || 0);
-      entry.inputTokens += Number(scan.inputTokens || 0);
-      entry.outputTokens += Number(scan.outputTokens || 0);
+      entry.totalPages += pages;
+      entry.inputTokens += inTok;
+      entry.outputTokens += outTok;
+      entry.totalTokens += rowTotalTokens;
       entry.estimatedCostUsd =
         Math.round((entry.estimatedCostUsd + cost) * 1_000_000) / 1_000_000;
+
+      if (scan.durationMs != null && Number.isFinite(scan.durationMs)) {
+        entry.durationSumMs += Number(scan.durationMs);
+        entry.durationCount += 1;
+        totalDurationSumMs += Number(scan.durationMs);
+        totalDurationCount += 1;
+      }
+
+      if (!isOk) {
+        const errKey = scan.errorCode?.trim() || 'UNKNOWN_ERROR';
+        entry.errorsByCode[errKey] = (entry.errorsByCode[errKey] || 0) + 1;
+        totalErrorsByCode[errKey] = (totalErrorsByCode[errKey] || 0) + 1;
+      }
 
       totals.totalScans += 1;
       totals.okScans += isOk ? 1 : 0;
       totals.errorScans += isOk ? 0 : 1;
-      totals.totalPages += Number(scan.pages || 0);
-      totals.inputTokens += Number(scan.inputTokens || 0);
-      totals.outputTokens += Number(scan.outputTokens || 0);
+      totals.totalPages += pages;
+      totals.inputTokens += inTok;
+      totals.outputTokens += outTok;
+      totals.totalTokens += rowTotalTokens;
       totals.estimatedCostUsd =
         Math.round((totals.estimatedCostUsd + cost) * 1_000_000) / 1_000_000;
     }
 
-    const businesses = Array.from(byBusiness.values()).sort(
-      (a, b) => b.totalScans - a.totalScans || a.businessName.localeCompare(b.businessName),
-    );
+    totals.avgDurationMs =
+      totalDurationCount > 0
+        ? Math.round(totalDurationSumMs / totalDurationCount)
+        : 0;
+
+    const businesses = Array.from(byBusiness.values())
+      .map((entry) => ({
+        businessId: entry.businessId,
+        businessName: entry.businessName,
+        aiInvoiceScanEnabled: entry.aiInvoiceScanEnabled,
+        aiInvoiceScanDailyLimit: entry.aiInvoiceScanDailyLimit,
+        totalScans: entry.totalScans,
+        okScans: entry.okScans,
+        errorScans: entry.errorScans,
+        totalPages: entry.totalPages,
+        inputTokens: entry.inputTokens,
+        outputTokens: entry.outputTokens,
+        totalTokens: entry.totalTokens,
+        estimatedCostUsd: entry.estimatedCostUsd,
+        avgDurationMs:
+          entry.durationCount > 0
+            ? Math.round(entry.durationSumMs / entry.durationCount)
+            : 0,
+        errorsByCode: entry.errorsByCode,
+        overThreshold: entry.estimatedCostUsd >= businessThresholdUsd,
+      }))
+      .sort(
+        (a, b) =>
+          b.totalScans - a.totalScans || a.businessName.localeCompare(b.businessName),
+      );
 
     return {
       month: targetMonth,
       timezone: DEFAULT_BUSINESS_TIMEZONE,
+      alerts: {
+        monthlyThresholdUsd,
+        businessThresholdUsd,
+      },
       totals,
+      businesses,
+    };
+  }
+
+  // 382i — Últimos eventos de lectura de facturas con IA (sin contenido ni datos personales)
+  async getAiInvoiceScansRecent(query: {
+    businessId?: string;
+    status?: string;
+    limit?: string;
+  }) {
+    const filterBusinessId = query.businessId?.trim() || undefined;
+    const rawStatus = query.status?.trim().toUpperCase() || undefined;
+
+    if (rawStatus && rawStatus !== 'OK' && rawStatus !== 'ERROR') {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_STATUS_FILTER',
+        message: 'El parámetro status debe ser OK o ERROR.',
+      });
+    }
+
+    let limit = 50;
+    if (query.limit !== undefined && String(query.limit).trim() !== '') {
+      const parsedLimit = parseInt(String(query.limit), 10);
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'INVALID_LIMIT',
+          message: 'El parámetro limit debe ser un número entero entre 1 y 200.',
+        });
+      }
+      limit = Math.min(200, parsedLimit);
+    }
+
+    const rows = await this.prisma.aiInvoiceScan.findMany({
+      where: {
+        ...(filterBusinessId ? { businessId: filterBusinessId } : {}),
+        ...(rawStatus ? { status: rawStatus } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+      select: {
+        id: true,
+        createdAt: true,
+        businessId: true,
+        business: { select: { name: true } },
+        user: { select: { role: true } },
+        model: true,
+        status: true,
+        errorCode: true,
+        providerStatus: true,
+        providerMessage: true,
+        durationMs: true,
+        pages: true,
+        inputTokens: true,
+        outputTokens: true,
+        thoughtsTokens: true,
+        totalTokens: true,
+        estimatedCostUsd: true,
+        attempts: true,
+      },
+    });
+
+    const items = rows.map((row) => {
+      const resolvedTotalTokens =
+        row.totalTokens != null
+          ? row.totalTokens
+          : row.inputTokens != null && row.outputTokens != null
+            ? row.inputTokens + row.outputTokens + (row.thoughtsTokens ?? 0)
+            : null;
+
+      return {
+        id: row.id,
+        createdAt: row.createdAt,
+        businessId: row.businessId,
+        businessName: row.business?.name || 'Negocio',
+        userRole: row.user?.role ?? null,
+        model: row.model ?? null,
+        status: row.status,
+        errorCode: row.errorCode ?? null,
+        providerStatus: row.providerStatus ?? null,
+        providerMessage: row.providerMessage ?? null,
+        durationMs: row.durationMs ?? null,
+        pages: row.pages ?? null,
+        inputTokens: row.inputTokens ?? null,
+        outputTokens: row.outputTokens ?? null,
+        thoughtsTokens: row.thoughtsTokens ?? null,
+        totalTokens: resolvedTotalTokens,
+        estimatedCostUsd:
+          row.estimatedCostUsd != null ? Number(row.estimatedCostUsd) : null,
+        attempts: row.attempts ?? null,
+      };
+    });
+
+    return {
+      limit,
+      count: items.length,
+      items,
+    };
+  }
+
+  // 383b — Resumen de salud y actividad de los negocios activos (consultas agrupadas, sin N+1)
+  async getBusinessesHealth() {
+    const now = new Date();
+    const todayManagua = formatDateInTimezone(now, DEFAULT_BUSINESS_TIMEZONE);
+    const fifteenMinAgoMs = now.getTime() - 15 * 60 * 1000;
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+
+    const [
+      activeBusinesses,
+      deviceLastSeenRows,
+      desktopVersionRows,
+      lastSaleRows,
+      openPosShiftRows,
+      openCobrosShiftRows,
+      offlineRejectedRows,
+      offlineReviewRows,
+      aiErrorRows,
+    ] = await Promise.all([
+      this.prisma.business.findMany({
+        where: { isActive: true },
+        select: {
+          id: true,
+          name: true,
+          accountType: true,
+          lastActivityAt: true,
+        },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.$queryRawUnsafe<Array<{ businessId: string; lastSeenAt: Date | null }>>(`
+        SELECT "businessId", MAX("lastSeenAt") as "lastSeenAt"
+        FROM "pos_devices"
+        GROUP BY "businessId"
+      `),
+      this.prisma.$queryRawUnsafe<Array<{ businessId: string; appVersion: string | null }>>(`
+        SELECT DISTINCT ON ("businessId") "businessId", "appVersion"
+        FROM "pos_devices"
+        WHERE "category" = 'DESKTOP' AND "status" = 'ACTIVE' AND "appVersion" IS NOT NULL
+        ORDER BY "businessId", "lastSeenAt" DESC
+      `),
+      this.prisma.$queryRawUnsafe<Array<{ businessId: string; lastSaleAt: Date | null }>>(`
+        SELECT "businessId", MAX(COALESCE("occurredAt", "createdAt")) as "lastSaleAt"
+        FROM "pos_sales"
+        WHERE "status" = 'COMPLETED'
+        GROUP BY "businessId"
+      `),
+      this.prisma.$queryRawUnsafe<Array<{ businessId: string }>>(`
+        SELECT DISTINCT "businessId"
+        FROM "pos_cash_registers"
+        WHERE "status" = 'OPEN'
+      `),
+      this.prisma.$queryRawUnsafe<Array<{ businessId: string }>>(`
+        SELECT DISTINCT "businessId"
+        FROM "cobros_cash_registers"
+        WHERE "status" = 'OPEN'
+      `),
+      this.prisma.$queryRaw<Array<{ businessId: string; cnt: number }>>(Prisma.sql`
+        SELECT "businessId", COUNT(*)::INTEGER as "cnt"
+        FROM "pos_offline_operations"
+        WHERE "status" = 'REJECTED'
+          AND "createdAt" >= (CAST(${sevenDaysAgo.toISOString()} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')
+        GROUP BY "businessId"
+      `),
+      this.prisma.$queryRawUnsafe<Array<{ businessId: string; cnt: number }>>(`
+        SELECT "businessId", COUNT(*)::INTEGER as "cnt"
+        FROM "pos_offline_review_items"
+        WHERE "status" = 'PENDING'
+        GROUP BY "businessId"
+      `),
+      this.prisma.$queryRaw<Array<{ businessId: string; cnt: number }>>(Prisma.sql`
+        SELECT "businessId", COUNT(*)::INTEGER as "cnt"
+        FROM "pos_ai_invoice_scans"
+        WHERE "status" = 'ERROR'
+          AND "createdAt" >= (CAST(${twentyFourHoursAgo.toISOString()} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')
+        GROUP BY "businessId"
+      `),
+    ]);
+
+    const deviceSeenMap = new Map<string, Date | null>(
+      deviceLastSeenRows.map((r) => [r.businessId, r.lastSeenAt ? new Date(r.lastSeenAt) : null]),
+    );
+    const desktopVersionMap = new Map<string, string | null>(
+      desktopVersionRows.map((r) => [r.businessId, r.appVersion ?? null]),
+    );
+    const lastSaleMap = new Map<string, Date | null>(
+      lastSaleRows.map((r) => [r.businessId, r.lastSaleAt ? new Date(r.lastSaleAt) : null]),
+    );
+    const openShiftSet = new Set<string>([
+      ...openPosShiftRows.map((r) => r.businessId),
+      ...openCobrosShiftRows.map((r) => r.businessId),
+    ]);
+    const offlineRejectedMap = new Map<string, number>(
+      offlineRejectedRows.map((r) => [r.businessId, Number(r.cnt || 0)]),
+    );
+    const offlineReviewMap = new Map<string, number>(
+      offlineReviewRows.map((r) => [r.businessId, Number(r.cnt || 0)]),
+    );
+    const aiErrorsMap = new Map<string, number>(
+      aiErrorRows.map((r) => [r.businessId, Number(r.cnt || 0)]),
+    );
+
+    const todayUtcMs = Date.parse(`${todayManagua}T00:00:00Z`);
+
+    const summary = {
+      total: activeBusinesses.length,
+      activeNow: 0,
+      activeToday: 0,
+      inactive: 0,
+      neverUsed: 0,
+      withIssues: 0,
+    };
+
+    const businesses = activeBusinesses.map((b) => {
+      const candidates: Date[] = [];
+      if (b.lastActivityAt) candidates.push(new Date(b.lastActivityAt));
+      const devSeen = deviceSeenMap.get(b.id);
+      if (devSeen) candidates.push(devSeen);
+      const lastSale = lastSaleMap.get(b.id) ?? null;
+      if (lastSale) candidates.push(lastSale);
+
+      let effectiveActivity: Date | null = null;
+      for (const dt of candidates) {
+        if (!effectiveActivity || dt.getTime() > effectiveActivity.getTime()) {
+          effectiveActivity = dt;
+        }
+      }
+
+      let status: 'ACTIVE_NOW' | 'ACTIVE_TODAY' | 'INACTIVE' | 'NEVER_USED';
+      let daysInactive: number | null;
+
+      if (!effectiveActivity) {
+        status = 'NEVER_USED';
+        daysInactive = null;
+        summary.neverUsed += 1;
+      } else if (effectiveActivity.getTime() >= fifteenMinAgoMs) {
+        status = 'ACTIVE_NOW';
+        daysInactive = 0;
+        summary.activeNow += 1;
+      } else {
+        const actDayManagua = formatDateInTimezone(
+          effectiveActivity,
+          DEFAULT_BUSINESS_TIMEZONE,
+        );
+        if (actDayManagua === todayManagua) {
+          status = 'ACTIVE_TODAY';
+          daysInactive = 0;
+          summary.activeToday += 1;
+        } else {
+          status = 'INACTIVE';
+          const actUtcMs = Date.parse(`${actDayManagua}T00:00:00Z`);
+          daysInactive = Math.max(1, Math.round((todayUtcMs - actUtcMs) / 86_400_000));
+          summary.inactive += 1;
+        }
+      }
+
+      const offlineIssuesCount =
+        (offlineRejectedMap.get(b.id) || 0) + (offlineReviewMap.get(b.id) || 0);
+      const aiErrors24h = aiErrorsMap.get(b.id) || 0;
+      if (offlineIssuesCount > 0 || aiErrors24h > 0) {
+        summary.withIssues += 1;
+      }
+
+      return {
+        businessId: b.id,
+        businessName: b.name,
+        accountType: normalizeAccountType((b as any).accountType),
+        status,
+        daysInactive,
+        lastActivityAt: effectiveActivity ? effectiveActivity.toISOString() : null,
+        lastSaleAt: lastSale ? lastSale.toISOString() : null,
+        desktopVersion: desktopVersionMap.get(b.id) ?? null,
+        hasOpenShift: openShiftSet.has(b.id),
+        offlineIssuesCount,
+        aiErrors24h,
+      };
+    });
+
+    const statusOrder: Record<string, number> = {
+      ACTIVE_NOW: 0,
+      ACTIVE_TODAY: 1,
+      INACTIVE: 2,
+      NEVER_USED: 3,
+    };
+    businesses.sort(
+      (a, b) =>
+        statusOrder[a.status] - statusOrder[b.status] ||
+        (b.offlineIssuesCount + b.aiErrors24h) - (a.offlineIssuesCount + a.aiErrors24h) ||
+        a.businessName.localeCompare(b.businessName),
+    );
+
+    return {
+      generatedAt: now.toISOString(),
+      timezone: DEFAULT_BUSINESS_TIMEZONE,
+      summary,
       businesses,
     };
   }

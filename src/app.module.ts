@@ -4,7 +4,7 @@ import { SentryModule } from '@sentry/nestjs/setup';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { BullModule } from '@nestjs/bull';
 import { ScheduleModule } from '@nestjs/schedule';
-import { APP_GUARD, Reflector } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR, Reflector } from '@nestjs/core';
 import { envValidationSchema } from './config/env.validation';
 import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -37,6 +37,8 @@ import { HealthController } from './health.controller';
 
 import { CustomThrottlerGuard } from './common/guards/custom-throttler.guard';
 import { WebAdminAccessGuard } from './common/guards/web-admin-access.guard';
+import { BusinessActivityService } from './common/activity/business-activity.service';
+import { ActivityTrackingInterceptor } from './common/interceptors/activity-tracking.interceptor';
 
 import { isRedisEnabled, attachSafeRedisErrorHandler, getOptimizedRedisOptions } from './common/utils/redis.util';
 
@@ -214,6 +216,11 @@ if (isRedisOn) {
     {
       provide: APP_GUARD,
       useClass: WebAdminAccessGuard,
+    },
+    BusinessActivityService,
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: ActivityTrackingInterceptor,
     },
   ],
 })

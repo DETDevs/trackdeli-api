@@ -8,6 +8,7 @@ import {
   InvoiceReaderOutput,
   RawAiInvoiceLine,
   RawAiInvoiceResult,
+  sanitizeProviderErrorMessage,
 } from './invoice-reader.interface';
 
 const GEMINI_TIMEOUT_MS = 60_000;
@@ -99,6 +100,9 @@ export class GeminiInvoiceReader implements InvoiceReader {
           'El servicio de lectura de facturas con IA no está configurado en este momento. Podés registrar la compra a mano.',
         provider: this.providerName,
         model,
+        attempts: 0,
+        providerStatus: null,
+        providerMessage: null,
         shouldLogScan: true,
       });
     }
@@ -132,9 +136,40 @@ export class GeminiInvoiceReader implements InvoiceReader {
 
     const startedAt = Date.now();
     let lastError: InvoiceReaderError | null = null;
+    let accInputTokens = 0;
+    let accOutputTokens = 0;
+    let accThoughtsTokens = 0;
+    let hasTokenUsage = false;
+
+    const buildTokenFields = () => {
+      if (!hasTokenUsage) {
+        return {
+          inputTokens: null as number | null,
+          outputTokens: null as number | null,
+          thoughtsTokens: null as number | null,
+          totalTokens: null as number | null,
+          estimatedCostUsd: null as number | null,
+        };
+      }
+      const totalTokens = accInputTokens + accOutputTokens + accThoughtsTokens;
+      const estimatedCostUsd = estimateGeminiCostUsd(
+        model,
+        accInputTokens,
+        accOutputTokens,
+        accThoughtsTokens,
+      );
+      return {
+        inputTokens: accInputTokens,
+        outputTokens: accOutputTokens,
+        thoughtsTokens: accThoughtsTokens,
+        totalTokens,
+        estimatedCostUsd,
+      };
+    };
 
     // 1 intento inicial + 1 solo reintento ante 429 o 5xx (o timeout de red)
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const attemptStartedAt = Date.now();
       const controller = new AbortController();
       const timeoutHandle = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
 
@@ -147,15 +182,31 @@ export class GeminiInvoiceReader implements InvoiceReader {
         });
         clearTimeout(timeoutHandle);
 
+        const attemptDurationMs = Date.now() - attemptStartedAt;
         const durationMs = Date.now() - startedAt;
 
         if (!res.ok) {
           const errBodyText = await res.text().catch(() => '');
+          const providerMessage = sanitizeProviderErrorMessage(errBodyText);
           const isModelNotFound = this.isModelUnavailableError(res.status, errBodyText);
+
+          // Acumular tokens solo si por algún motivo la respuesta de error trajera usageMetadata
+          try {
+            const parsedErr = JSON.parse(errBodyText);
+            if (parsedErr?.usageMetadata) {
+              const u = parsedErr.usageMetadata;
+              if (u.promptTokenCount != null || u.candidatesTokenCount != null) {
+                hasTokenUsage = true;
+                accInputTokens += Number(u.promptTokenCount || 0);
+                accOutputTokens += Number(u.candidatesTokenCount || 0);
+                accThoughtsTokens += Number(u.thoughtsTokenCount || 0);
+              }
+            }
+          } catch {}
 
           if (isModelNotFound) {
             this.logger.warn(
-              `[GeminiInvoiceReader] Modelo no disponible o retirado (HTTP ${res.status}, model=${model}).`,
+              `[GeminiInvoiceReader] Modelo no disponible o retirado (HTTP ${res.status}, intento ${attempt}, ${attemptDurationMs}ms, model=${model})${providerMessage ? ` | ${providerMessage}` : ''}`,
             );
             throw new InvoiceReaderError({
               httpStatus: 503,
@@ -164,14 +215,18 @@ export class GeminiInvoiceReader implements InvoiceReader {
                 'El modelo configurado para leer facturas no está disponible en este momento. Podés registrar la compra a mano.',
               provider: this.providerName,
               model,
+              ...buildTokenFields(),
               durationMs,
+              attempts: attempt,
+              providerStatus: res.status,
+              providerMessage,
               shouldLogScan: true,
             });
           }
 
           const retryable = res.status === 429 || (res.status >= 500 && res.status < 600);
           this.logger.warn(
-            `[GeminiInvoiceReader] Respuesta HTTP ${res.status} en intento ${attempt} (model=${model}).`,
+            `[GeminiInvoiceReader] Respuesta HTTP ${res.status} en intento ${attempt} (${attemptDurationMs}ms, model=${model})${providerMessage ? ` | ${providerMessage}` : ''}`,
           );
 
           if (retryable && attempt === 1) {
@@ -186,25 +241,36 @@ export class GeminiInvoiceReader implements InvoiceReader {
               'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
             provider: this.providerName,
             model,
+            ...buildTokenFields(),
             durationMs,
+            attempts: attempt,
+            providerStatus: res.status,
+            providerMessage,
             shouldLogScan: true,
           });
         }
 
         const json: any = await res.json();
-        const usage = json?.usageMetadata || {};
-        const inputTokens = Number(usage.promptTokenCount || 0);
-        const outputTokens =
-          Number(usage.candidatesTokenCount || 0) +
-          Number(usage.thoughtsTokenCount || 0);
-        const estimatedCostUsd = estimateGeminiCostUsd(model, inputTokens, outputTokens);
+        const usage = json?.usageMetadata;
+        if (
+          usage &&
+          (usage.promptTokenCount != null ||
+            usage.candidatesTokenCount != null ||
+            usage.thoughtsTokenCount != null)
+        ) {
+          hasTokenUsage = true;
+          accInputTokens += Number(usage.promptTokenCount || 0);
+          accOutputTokens += Number(usage.candidatesTokenCount || 0);
+          accThoughtsTokens += Number(usage.thoughtsTokenCount || 0);
+        }
 
+        const tokenFields = buildTokenFields();
         const candidate = json?.candidates?.[0];
         const finishReason = String(candidate?.finishReason || '');
 
         if (finishReason === 'MAX_TOKENS') {
           this.logger.warn(
-            `[GeminiInvoiceReader] Respuesta cortada por MAX_TOKENS (model=${model}, out=${outputTokens}).`,
+            `[GeminiInvoiceReader] Respuesta cortada por MAX_TOKENS en intento ${attempt} (${attemptDurationMs}ms, model=${model}, totalTokens=${tokenFields.totalTokens ?? 'null'}).`,
           );
           throw new InvoiceReaderError({
             httpStatus: 422,
@@ -213,10 +279,11 @@ export class GeminiInvoiceReader implements InvoiceReader {
               'La factura es muy larga. Probá subir solo algunas páginas.',
             provider: this.providerName,
             model,
-            inputTokens,
-            outputTokens,
-            estimatedCostUsd,
+            ...tokenFields,
             durationMs,
+            attempts: attempt,
+            providerStatus: res.status,
+            providerMessage: 'MAX_TOKENS: Respuesta cortada por límite de tokens de salida.',
             shouldLogScan: true,
           });
         }
@@ -227,6 +294,9 @@ export class GeminiInvoiceReader implements InvoiceReader {
           .trim();
 
         if (!textPart) {
+          this.logger.warn(
+            `[GeminiInvoiceReader] Respuesta vacía del modelo en intento ${attempt} (${attemptDurationMs}ms, model=${model}, finishReason=${finishReason || 'none'}).`,
+          );
           throw new InvoiceReaderError({
             httpStatus: 503,
             code: 'INVOICE_AI_EMPTY_RESPONSE',
@@ -234,10 +304,13 @@ export class GeminiInvoiceReader implements InvoiceReader {
               'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
             provider: this.providerName,
             model,
-            inputTokens,
-            outputTokens,
-            estimatedCostUsd,
+            ...tokenFields,
             durationMs,
+            attempts: attempt,
+            providerStatus: res.status,
+            providerMessage: finishReason
+              ? `EMPTY_RESPONSE: finishReason=${finishReason}`
+              : 'EMPTY_RESPONSE: Sin texto en la respuesta del modelo.',
             shouldLogScan: true,
           });
         }
@@ -247,7 +320,7 @@ export class GeminiInvoiceReader implements InvoiceReader {
           parsed = JSON.parse(textPart);
         } catch {
           this.logger.warn(
-            `[GeminiInvoiceReader] JSON incompleto o inválido recibido del modelo (model=${model}, finishReason=${finishReason}).`,
+            `[GeminiInvoiceReader] JSON incompleto o inválido recibido en intento ${attempt} (${attemptDurationMs}ms, model=${model}, finishReason=${finishReason}).`,
           );
           throw new InvoiceReaderError({
             httpStatus: 422,
@@ -256,10 +329,11 @@ export class GeminiInvoiceReader implements InvoiceReader {
               'La factura es muy larga. Probá subir solo algunas páginas.',
             provider: this.providerName,
             model,
-            inputTokens,
-            outputTokens,
-            estimatedCostUsd,
+            ...tokenFields,
             durationMs,
+            attempts: attempt,
+            providerStatus: res.status,
+            providerMessage: `INVALID_JSON: finishReason=${finishReason || 'unknown'}`,
             shouldLogScan: true,
           });
         }
@@ -269,10 +343,10 @@ export class GeminiInvoiceReader implements InvoiceReader {
           provider: this.providerName,
           model,
           data: normalized,
-          inputTokens,
-          outputTokens,
-          estimatedCostUsd,
+          ...tokenFields,
           durationMs,
+          attempts: attempt,
+          providerStatus: res.status,
         };
       } catch (err: any) {
         clearTimeout(timeoutHandle);
@@ -281,10 +355,17 @@ export class GeminiInvoiceReader implements InvoiceReader {
           throw err;
         }
 
+        const attemptDurationMs = Date.now() - attemptStartedAt;
         const durationMs = Date.now() - startedAt;
         const isAbort = err?.name === 'AbortError';
+        const errDetail = sanitizeProviderErrorMessage(
+          isAbort
+            ? `TIMEOUT: Tiempo límite excedido (${GEMINI_TIMEOUT_MS}ms)`
+            : `NETWORK_ERROR: ${err?.message || 'Error de conexión'}`,
+        );
+
         this.logger.warn(
-          `[GeminiInvoiceReader] Error de red/timeout en intento ${attempt} (${isAbort ? 'TIMEOUT' : 'NETWORK'}, model=${model}).`,
+          `[GeminiInvoiceReader] Error de red/timeout en intento ${attempt} (${attemptDurationMs}ms, ${isAbort ? 'TIMEOUT' : 'NETWORK'}, model=${model})${errDetail ? ` | ${errDetail}` : ''}`,
         );
 
         lastError = new InvoiceReaderError({
@@ -294,7 +375,11 @@ export class GeminiInvoiceReader implements InvoiceReader {
             'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
           provider: this.providerName,
           model,
+          ...buildTokenFields(),
           durationMs,
+          attempts: attempt,
+          providerStatus: null,
+          providerMessage: errDetail,
           shouldLogScan: true,
         });
 
@@ -314,7 +399,11 @@ export class GeminiInvoiceReader implements InvoiceReader {
           'No se pudo leer la factura en este momento. Podés registrar la compra a mano.',
         provider: this.providerName,
         model,
+        ...buildTokenFields(),
         durationMs: Date.now() - startedAt,
+        attempts: 2,
+        providerStatus: null,
+        providerMessage: null,
         shouldLogScan: true,
       })
     );

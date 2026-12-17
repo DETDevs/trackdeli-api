@@ -2394,6 +2394,8 @@ WHERE a."customerId" = c."id"
       await this.ensureServiceComboSchema();
       await this.ensurePurchaseCorrectionSchema();
       await this.ensureAiInvoiceScanSchema();
+      await this.ensureAiInvoiceScanTelemetrySchema();
+      await this.ensureBusinessActivitySchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -9916,6 +9918,102 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 382a - Advertencia sincronizando esquema de lectura de facturas con IA: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 382i — Telemetría de costo y errores de la lectura de facturas con IA:
+   * Transacción idempotente con advisory lock 340030:
+   * - pos_ai_invoice_scans: agrega columnas nullable thoughtsTokens, totalTokens,
+   *   attempts, providerStatus, providerMessage (y garantiza model, durationMs, errorCode).
+   * - Relaja NOT NULL en inputTokens, outputTokens y estimatedCostUsd sin tocar filas existentes.
+   * - Garantiza índice (businessId, createdAt).
+   */
+  private async ensureAiInvoiceScanTelemetrySchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340030);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_ai_invoice_scans"
+            ADD COLUMN IF NOT EXISTS "model" VARCHAR(80),
+            ADD COLUMN IF NOT EXISTS "thoughtsTokens" INTEGER,
+            ADD COLUMN IF NOT EXISTS "totalTokens" INTEGER,
+            ADD COLUMN IF NOT EXISTS "durationMs" INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS "attempts" INTEGER,
+            ADD COLUMN IF NOT EXISTS "providerStatus" INTEGER,
+            ADD COLUMN IF NOT EXISTS "providerMessage" VARCHAR(300),
+            ADD COLUMN IF NOT EXISTS "errorCode" VARCHAR(60);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_ai_invoice_scans"
+            ALTER COLUMN "inputTokens" DROP NOT NULL,
+            ALTER COLUMN "inputTokens" DROP DEFAULT,
+            ALTER COLUMN "outputTokens" DROP NOT NULL,
+            ALTER COLUMN "outputTokens" DROP DEFAULT,
+            ALTER COLUMN "estimatedCostUsd" DROP NOT NULL,
+            ALTER COLUMN "estimatedCostUsd" DROP DEFAULT;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_ai_invoice_scans_businessId_createdAt_idx"
+            ON "pos_ai_invoice_scans"("businessId", "createdAt");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 382i - Columnas de telemetría (thoughtsTokens, totalTokens, attempts, providerStatus, providerMessage) y nulabilidad en pos_ai_invoice_scans sincronizadas',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 382i - Advertencia sincronizando telemetría de facturas IA: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 383b — Actividad de los negocios y último login:
+   * Transacción idempotente con advisory lock 340031:
+   * - businesses: columna nullable lastActivityAt + índice businesses_lastActivityAt_idx
+   * - users: columna nullable lastLoginAt
+   */
+  private async ensureBusinessActivitySchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340031);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "lastActivityAt" TIMESTAMP(3);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "businesses_lastActivityAt_idx"
+            ON "businesses"("lastActivityAt");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "users"
+            ADD COLUMN IF NOT EXISTS "lastLoginAt" TIMESTAMP(3);
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 383b - Columnas businesses.lastActivityAt (con índice) y users.lastLoginAt sincronizadas',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 383b - Advertencia sincronizando actividad de negocios: ${err?.message || err}`,
       );
       throw err;
     }

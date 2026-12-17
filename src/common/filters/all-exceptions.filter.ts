@@ -7,7 +7,51 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { SentryExceptionCaptured } from '@sentry/nestjs';
+import * as Sentry from '@sentry/nestjs';
+
+/**
+ * 383b — Construye etiquetas seguras para Sentry a partir del request HTTP.
+ * Nunca incluye correos, nombres de personas, claves, tokens ni body.
+ */
+export function buildSentryErrorTags(request: any): Record<string, string> {
+  const user = request?.user;
+  const headers = request?.headers || {};
+
+  const businessId =
+    typeof user?.businessId === 'string' && user.businessId.trim()
+      ? user.businessId.trim()
+      : 'none';
+  const userRole =
+    typeof user?.role === 'string' && user.role.trim()
+      ? user.role.trim()
+      : 'anon';
+
+  const platform =
+    String(headers['x-client-platform'] || headers['X-Client-Platform'] || '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 50) || 'unknown';
+  const appVersion =
+    String(headers['x-client-version'] || headers['X-Client-Version'] || '')
+      .trim()
+      .slice(0, 50) || 'unknown';
+
+  let route = 'unknown';
+  if (request?.route?.path) {
+    const base = typeof request.baseUrl === 'string' ? request.baseUrl : '';
+    route = `${base}${request.route.path}`;
+  } else if (typeof request?.originalUrl === 'string' || typeof request?.url === 'string') {
+    route = String(request.originalUrl || request.url).split('?')[0] || 'unknown';
+  }
+
+  return {
+    businessId,
+    userRole,
+    platform,
+    appVersion,
+    route: route.slice(0, 150),
+  };
+}
 
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -40,7 +84,6 @@ export class AllExceptionsFilter implements ExceptionFilter {
     return sanitized;
   }
 
-  @SentryExceptionCaptured()
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse();
@@ -97,8 +140,18 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     if (status >= 500) {
+      const sentryTags = buildSentryErrorTags(request);
+      // 383b: Enviar exactamente un evento a Sentry solo para 5xx / excepciones no HTTP.
+      // Sin SENTRY_DSN configurado, no se envía nada.
+      if (process.env.SENTRY_DSN?.trim() && Sentry.getClient()) {
+        Sentry.withScope((scope) => {
+          scope.setTags(sentryTags);
+          Sentry.captureException(exception);
+        });
+      }
+
       this.logger.error(
-        `${request.method} ${request.url} → ${status} | body=${bodyStr} | userId=${userId}${technicalLogDetail ? ` | ${technicalLogDetail}` : ''}`,
+        `${request.method} ${request.url} → ${status} | businessId=${sentryTags.businessId} | userRole=${sentryTags.userRole} | body=${bodyStr} | userId=${userId}${technicalLogDetail ? ` | ${technicalLogDetail}` : ''}`,
         exception instanceof Error ? exception.stack : String(exception)
       );
     } else if (status >= 400) {

@@ -529,6 +529,12 @@ export class AuthService {
     // 132a — Control de dispositivos POS
     await this.posDevicesService.validateAndRegisterOnLogin({ ...user, businessId: activeBusinessId }, req);
 
+    // 383b — Registrar último login en UTC explícito sin tocar updatedAt
+    const loginNowIso = new Date().toISOString();
+    await this.prisma
+      .$executeRaw`UPDATE "users" SET "lastLoginAt" = (CAST(${loginNowIso} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') WHERE "id" = ${user.id}`
+      .catch(() => {});
+
     const loginAccess = activeBusinessId
       ? await this.resolveBranchAccess(user, activeBusinessId)
       : { allowed: true, effectiveRole: user.role, isOrgOwner: false, organizationId: null };
@@ -852,6 +858,12 @@ export class AuthService {
 
     // Éxito: limpiar intentos fallidos, actualizar dispositivo y registrar auditoría LOGIN_PIN
     this.clearDevicePinFailures(limiterKeys);
+
+    // 383b — Registrar último login por PIN en UTC explícito sin tocar updatedAt
+    const pinLoginNowIso = new Date().toISOString();
+    await this.prisma
+      .$executeRaw`UPDATE "users" SET "lastLoginAt" = (CAST(${pinLoginNowIso} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') WHERE "id" = ${user.id}`
+      .catch(() => {});
 
     await this.prisma.posDevice.update({
       where: { id: matchedDevice.id },

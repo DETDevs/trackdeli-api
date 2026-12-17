@@ -126,6 +126,7 @@ export class InvoiceScanService {
 
     // 4. Llamar al proveedor de IA configurado (en memoria; nunca se guarda el archivo ni su contenido)
     const reader = this.resolveProvider();
+    const callStartedAt = Date.now();
     let readerOutput;
 
     try {
@@ -136,6 +137,7 @@ export class InvoiceScanService {
       });
     } catch (err: any) {
       if (err instanceof InvoiceReaderError) {
+        const errorCode = err.code.slice(0, 60);
         if (err.shouldLogScan) {
           await this.prisma.aiInvoiceScan
             .create({
@@ -147,10 +149,20 @@ export class InvoiceScanService {
                 pages: validatedFile.detectedPages,
                 inputTokens: err.inputTokens,
                 outputTokens: err.outputTokens,
-                estimatedCostUsd: new Prisma.Decimal(err.estimatedCostUsd.toFixed(6)),
+                thoughtsTokens: err.thoughtsTokens,
+                totalTokens: err.totalTokens,
+                estimatedCostUsd:
+                  err.estimatedCostUsd != null
+                    ? new Prisma.Decimal(err.estimatedCostUsd.toFixed(6))
+                    : null,
                 durationMs: err.durationMs,
+                attempts: err.attempts,
+                providerStatus: err.providerStatus,
+                providerMessage: err.providerMessage
+                  ? err.providerMessage.slice(0, 300)
+                  : null,
                 status: 'ERROR',
-                errorCode: err.code.slice(0, 60),
+                errorCode,
               },
             })
             .catch((logErr: any) => {
@@ -159,6 +171,20 @@ export class InvoiceScanService {
               );
             });
         }
+
+        this.logger.log(
+          JSON.stringify({
+            event: 'ai_invoice_scan',
+            businessId,
+            status: 'ERROR',
+            errorCode,
+            durationMs: err.durationMs,
+            totalTokens: err.totalTokens,
+            estimatedCostUsd: err.estimatedCostUsd,
+            attempts: err.attempts,
+            providerStatus: err.providerStatus,
+          }),
+        );
 
         if (err.httpStatus === 422) {
           throw new UnprocessableEntityException({
@@ -176,6 +202,44 @@ export class InvoiceScanService {
           message: err.publicMessage,
         });
       }
+
+      const fallbackDurationMs = Date.now() - callStartedAt;
+      await this.prisma.aiInvoiceScan
+        .create({
+          data: {
+            businessId,
+            userId,
+            provider: reader.providerName,
+            model: (process.env.INVOICE_AI_MODEL_GEMINI || 'gemini-2.5-flash').trim(),
+            pages: validatedFile.detectedPages,
+            inputTokens: null,
+            outputTokens: null,
+            thoughtsTokens: null,
+            totalTokens: null,
+            estimatedCostUsd: null,
+            durationMs: fallbackDurationMs,
+            attempts: 1,
+            providerStatus: null,
+            providerMessage: null,
+            status: 'ERROR',
+            errorCode: 'INVOICE_AI_UNAVAILABLE',
+          },
+        })
+        .catch(() => {});
+
+      this.logger.log(
+        JSON.stringify({
+          event: 'ai_invoice_scan',
+          businessId,
+          status: 'ERROR',
+          errorCode: 'INVOICE_AI_UNAVAILABLE',
+          durationMs: fallbackDurationMs,
+          totalTokens: null,
+          estimatedCostUsd: null,
+          attempts: 1,
+          providerStatus: null,
+        }),
+      );
 
       throw new ServiceUnavailableException({
         statusCode: 503,
@@ -196,15 +260,35 @@ export class InvoiceScanService {
         pages: validatedFile.detectedPages,
         inputTokens: readerOutput.inputTokens,
         outputTokens: readerOutput.outputTokens,
-        estimatedCostUsd: new Prisma.Decimal(
-          readerOutput.estimatedCostUsd.toFixed(6),
-        ),
+        thoughtsTokens: readerOutput.thoughtsTokens,
+        totalTokens: readerOutput.totalTokens,
+        estimatedCostUsd:
+          readerOutput.estimatedCostUsd != null
+            ? new Prisma.Decimal(readerOutput.estimatedCostUsd.toFixed(6))
+            : null,
         durationMs: readerOutput.durationMs,
+        attempts: readerOutput.attempts,
+        providerStatus: readerOutput.providerStatus,
+        providerMessage: null,
         status: 'OK',
         errorCode: null,
       },
       select: { id: true },
     });
+
+    this.logger.log(
+      JSON.stringify({
+        event: 'ai_invoice_scan',
+        businessId,
+        status: 'OK',
+        errorCode: null,
+        durationMs: readerOutput.durationMs,
+        totalTokens: readerOutput.totalTokens,
+        estimatedCostUsd: readerOutput.estimatedCostUsd,
+        attempts: readerOutput.attempts,
+        providerStatus: readerOutput.providerStatus,
+      }),
+    );
 
     // 6. Emparejar proveedor, verificar duplicado y emparejar líneas contra productos ACTIVOS
     const raw = readerOutput.data;
