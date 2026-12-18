@@ -35,6 +35,10 @@ export class ListSolvencyCertificatesQueryDto {
   businessId?: string;
 
   @IsOptional()
+  @IsUUID('4', { message: 'unitId debe ser un UUID válido.' })
+  unitId?: string;
+
+  @IsOptional()
   @IsUUID('4', { message: 'studentId debe ser un UUID válido.' })
   studentId?: string;
 

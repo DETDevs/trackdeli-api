@@ -2500,6 +2500,7 @@ WHERE a."customerId" = c."id"
       await this.ensureAiInvoiceScanSchema();
       await this.ensureAiInvoiceScanTelemetrySchema();
       await this.ensureBusinessActivitySchema();
+      await this.ensureCobrosUnitsSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10185,6 +10186,169 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 383b - Advertencia sincronizando actividad de negocios: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 388d — NEXOL Cobros multi-unidad (opt-in por negocio):
+   * Transacción idempotente con advisory lock 340032:
+   * - businesses.cobrosMultiUnitEnabled BOOLEAN NOT NULL DEFAULT false
+   * - tabla cobros_units + índices (incluido único parcial por prefijo activo)
+   * - columna nullable unitId + FK ON DELETE RESTRICT + índices en las 10 tablas de Cobros
+   */
+  private async ensureCobrosUnitsSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340032);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "cobrosMultiUnitEnabled" BOOLEAN NOT NULL DEFAULT false;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "cobros_units" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "code" VARCHAR(32) NOT NULL,
+              "name" VARCHAR(120) NOT NULL,
+              "verticalType" VARCHAR(20) NOT NULL DEFAULT 'COLEGIO',
+              "receiptTitle" VARCHAR(180),
+              "receiptAddress" TEXT,
+              "receiptPhone" VARCHAR(40),
+              "receiptTaxId" VARCHAR(60),
+              "receiptPrefix" VARCHAR(10) NOT NULL,
+              "receiptFooter" TEXT,
+              "lastReceiptNumber" INTEGER NOT NULL DEFAULT 0,
+              "lastStudentNumber" INTEGER NOT NULL DEFAULT 0,
+              "studentPrefix" VARCHAR(10) NOT NULL DEFAULT 'A',
+              "policyOverrides" JSONB,
+              "isDefault" BOOLEAN NOT NULL DEFAULT false,
+              "sortOrder" INTEGER NOT NULL DEFAULT 0,
+              "isActive" BOOLEAN NOT NULL DEFAULT true,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "cobros_units_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "cobros_units_businessId_fkey" FOREIGN KEY ("businessId")
+                REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_units_businessId_code_key"
+            ON "cobros_units"("businessId", "code");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "cobros_units_active_receipt_prefix_key"
+            ON "cobros_units"("businessId", "receiptPrefix")
+            WHERE "isActive" = true;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "cobros_units_businessId_isActive_sortOrder_idx"
+            ON "cobros_units"("businessId", "isActive", "sortOrder");
+          `);
+
+          const unitTables: Array<{ table: string; fk: string; idxName: string; idxCols: string }> = [
+            {
+              table: 'cobros_groups',
+              fk: 'cobros_groups_unitId_fkey',
+              idxName: 'cobros_groups_businessId_unitId_isActive_idx',
+              idxCols: '"businessId", "unitId", "isActive"',
+            },
+            {
+              table: 'cobros_plans',
+              fk: 'cobros_plans_unitId_fkey',
+              idxName: 'cobros_plans_businessId_unitId_academicYear_idx',
+              idxCols: '"businessId", "unitId", "academicYear"',
+            },
+            {
+              table: 'cobros_families',
+              fk: 'cobros_families_unitId_fkey',
+              idxName: 'cobros_families_businessId_unitId_idx',
+              idxCols: '"businessId", "unitId"',
+            },
+            {
+              table: 'cobros_students',
+              fk: 'cobros_students_unitId_fkey',
+              idxName: 'cobros_students_businessId_unitId_status_idx',
+              idxCols: '"businessId", "unitId", "status"',
+            },
+            {
+              table: 'cobros_charges',
+              fk: 'cobros_charges_unitId_fkey',
+              idxName: 'cobros_charges_businessId_unitId_status_dueDate_idx',
+              idxCols: '"businessId", "unitId", "status", "dueDate"',
+            },
+            {
+              table: 'cobros_payments',
+              fk: 'cobros_payments_unitId_fkey',
+              idxName: 'cobros_payments_businessId_unitId_collectedAt_idx',
+              idxCols: '"businessId", "unitId", "collectedAt"',
+            },
+            {
+              table: 'cobros_cash_movements',
+              fk: 'cobros_cash_movements_unitId_fkey',
+              idxName: 'cobros_cash_movements_businessId_unitId_idx',
+              idxCols: '"businessId", "unitId"',
+            },
+            {
+              table: 'cobros_expenses',
+              fk: 'cobros_expenses_unitId_fkey',
+              idxName: 'cobros_expenses_businessId_unitId_date_idx',
+              idxCols: '"businessId", "unitId", "date"',
+            },
+            {
+              table: 'cobros_solvency_certificates',
+              fk: 'cobros_solvency_certificates_unitId_fkey',
+              idxName: 'cobros_solvency_certificates_businessId_unitId_idx',
+              idxCols: '"businessId", "unitId"',
+            },
+            {
+              table: 'cobros_school_year_rollovers',
+              fk: 'cobros_school_year_rollovers_unitId_fkey',
+              idxName: 'cobros_school_year_rollovers_businessId_unitId_idx',
+              idxCols: '"businessId", "unitId"',
+            },
+          ];
+
+          for (const spec of unitTables) {
+            await tx.$executeRawUnsafe(`
+              ALTER TABLE "${spec.table}"
+              ADD COLUMN IF NOT EXISTS "unitId" TEXT;
+            `);
+            await tx.$executeRawUnsafe(`
+              DO $$
+              BEGIN
+                IF NOT EXISTS (
+                  SELECT 1 FROM pg_constraint WHERE conname = '${spec.fk}'
+                ) THEN
+                  ALTER TABLE "${spec.table}"
+                  ADD CONSTRAINT "${spec.fk}"
+                  FOREIGN KEY ("unitId") REFERENCES "cobros_units"("id")
+                  ON DELETE RESTRICT ON UPDATE CASCADE;
+                END IF;
+              END $$;
+            `);
+            await tx.$executeRawUnsafe(`
+              CREATE INDEX IF NOT EXISTS "${spec.idxName}"
+              ON "${spec.table}"(${spec.idxCols});
+            `);
+          }
+
+          this.logger.log(
+            '[PrismaService] ✓ 388d - Esquema NEXOL Cobros multi-unidad (cobros_units y unitId en 10 tablas) sincronizado',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 388d - Advertencia sincronizando unidades de Cobros: ${err?.message || err}`,
       );
       throw err;
     }

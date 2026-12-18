@@ -9,6 +9,7 @@ import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   addDaysToDateStr,
   DEFAULT_BUSINESS_TIMEZONE,
@@ -41,6 +42,7 @@ export class CobrosRolloverService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
 
   private async resolveActorName(actor: JwtPayload): Promise<string | null> {
@@ -78,6 +80,41 @@ export class CobrosRolloverService {
       .filter((id): id is string => Boolean(id));
     const allReferencedGroupIds = Array.from(new Set([...fromIds, ...toIds]));
 
+    // 388d: En negocios multi-unidad, la reinscripción anual se acota exclusivamente a unidades COLEGIO
+    const multiUnitState = await this.unitsService.getBusinessMultiUnitState(businessId);
+    let scopedSchoolUnitIds: string[] | null = null;
+    if (dto.unitId) {
+      const unit = await this.unitsService.validateUnitBelongsToBusiness(
+        businessId,
+        dto.unitId,
+      );
+      if (unit.verticalType !== 'COLEGIO') {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COBROS_ROLLOVER_SCHOOL_ONLY',
+          message:
+            'La reinscripción anual solo aplica a unidades de tipo Colegio.',
+        });
+      }
+      scopedSchoolUnitIds = [unit.id];
+    } else if (multiUnitState.enabled) {
+      const schoolUnits = multiUnitState.units.filter((u) => u.verticalType === 'COLEGIO');
+      if (schoolUnits.length === 0) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COBROS_ROLLOVER_SCHOOL_ONLY',
+          message:
+            'Este negocio no tiene ninguna unidad de tipo Colegio activa para aplicar reinscripción anual.',
+        });
+      }
+      scopedSchoolUnitIds = schoolUnits.map((u) => u.id);
+    }
+
+    const unitFilter =
+      scopedSchoolUnitIds !== null ? { unitId: { in: scopedSchoolUnitIds } } : {};
+
     const [existingRollover, allGroups, activeStudents, toYearPlans] =
       await Promise.all([
         this.prisma.cobrosSchoolYearRollover.findUnique({
@@ -86,13 +123,14 @@ export class CobrosRolloverService {
           },
         }),
         this.prisma.cobrosGroup.findMany({
-          where: { businessId },
+          where: { businessId, ...unitFilter },
           orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
         }),
         this.prisma.cobrosStudent.findMany({
-          where: { businessId, status: 'ACTIVE' },
+          where: { businessId, status: 'ACTIVE', ...unitFilter },
           select: {
             id: true,
+            unitId: true,
             groupId: true,
             status: true,
             withdrawnAt: true,
@@ -104,6 +142,7 @@ export class CobrosRolloverService {
             businessId,
             academicYear: dto.toYear,
             isActive: true,
+            ...unitFilter,
           },
         }),
       ]);
@@ -255,6 +294,7 @@ export class CobrosRolloverService {
       missingTuitionGroups.length === 0;
 
     return {
+      scopedSchoolUnitIds,
       existingRollover,
       enrollmentPlans,
       toYearPlans,
@@ -342,10 +382,21 @@ export class CobrosRolloverService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        const scopedUnitFilter =
+          analysis.scopedSchoolUnitIds !== null
+            ? { unitId: { in: analysis.scopedSchoolUnitIds } }
+            : {};
+        const rolloverUnitId =
+          dto.unitId ??
+          (analysis.scopedSchoolUnitIds && analysis.scopedSchoolUnitIds.length === 1
+            ? analysis.scopedSchoolUnitIds[0]
+            : null);
+
         // 1. Insertar registro único (businessId, toYear) primero para impedir ejecuciones concurrentes
         const rolloverRow = await tx.cobrosSchoolYearRollover.create({
           data: {
             businessId,
+            unitId: rolloverUnitId,
             fromYear: dto.fromYear,
             toYear: dto.toYear,
             mapping: dto.mapping.map((m) => ({
@@ -371,6 +422,7 @@ export class CobrosRolloverService {
               businessId,
               groupId: item.fromGroupId,
               status: 'ACTIVE',
+              ...scopedUnitFilter,
             },
             select: { id: true },
           });
@@ -399,39 +451,42 @@ export class CobrosRolloverService {
           }
         }
 
-        // 3. Si generateEnrollment = true, generar matrícula de toYear para todos los alumnos que siguen ACTIVE
+        // 3. Si generateEnrollment = true, generar matrícula de toYear para los alumnos escolares ACTIVE
         let enrollmentCreatedCount = 0;
         if (dto.generateEnrollment) {
-          const [settings, plans, remainingActiveStudents] = await Promise.all([
-            tx.cobrosSettings.upsert({
-              where: { businessId },
-              create: { businessId },
-              update: {},
-            }),
+          const [plans, remainingActiveStudents] = await Promise.all([
             tx.cobrosPlan.findMany({
               where: {
                 businessId,
                 academicYear: dto.toYear,
                 category: 'ENROLLMENT',
                 isActive: true,
+                ...scopedUnitFilter,
               },
             }),
             tx.cobrosStudent.findMany({
-              where: { businessId, status: 'ACTIVE' },
-              select: { id: true, groupId: true },
+              where: { businessId, status: 'ACTIVE', ...scopedUnitFilter },
+              select: { id: true, unitId: true, groupId: true },
             }),
           ]);
 
           const periodKey = `${dto.toYear}-MAT`;
-          const lateFeeApplies = resolveLateFeeApplies(settings, 'ENROLLMENT');
-          const lateFeeValStr = fromCents(toCents(settings.lateFeeValue)).toFixed(2);
-          const lateFeeMaxStr =
-            settings.lateFeeMaxAmount !== null &&
-            settings.lateFeeMaxAmount !== undefined
-              ? fromCents(toCents(settings.lateFeeMaxAmount)).toFixed(2)
-              : null;
 
           for (const plan of plans) {
+            const planUnitId = plan.unitId ?? null;
+            const settings = await this.unitsService.resolveEffectiveSettings(
+              businessId,
+              planUnitId,
+              tx,
+            );
+            const lateFeeApplies = resolveLateFeeApplies(settings, 'ENROLLMENT');
+            const lateFeeValStr = fromCents(toCents(settings.lateFeeValue)).toFixed(2);
+            const lateFeeMaxStr =
+              settings.lateFeeMaxAmount !== null &&
+              settings.lateFeeMaxAmount !== undefined
+                ? fromCents(toCents(settings.lateFeeMaxAmount)).toFixed(2)
+                : null;
+
             const dueDateYmd = plan.dueDate
               ? toManaguaYmd(plan.dueDate)
               : formatYearMonthDay(dto.toYear, 1, 31);
@@ -447,17 +502,20 @@ export class CobrosRolloverService {
             const concept = buildEnrollmentConcept(plan.name, dto.toYear);
             const principalStr = fromCents(toCents(plan.amount)).toFixed(2);
 
+            const unitStudents = remainingActiveStudents.filter(
+              (s) => (s.unitId ?? null) === planUnitId,
+            );
             const targetStudents =
               plan.groupIds.length === 0
-                ? remainingActiveStudents
-                : remainingActiveStudents.filter((s) =>
+                ? unitStudents
+                : unitStudents.filter((s) =>
                     plan.groupIds.includes(s.groupId),
                   );
 
             for (const st of targetStudents) {
               const inserted = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
                 INSERT INTO "cobros_charges" (
-                  "id", "businessId", "studentId", "planId", "kind", "category",
+                  "id", "businessId", "unitId", "studentId", "planId", "kind", "category",
                   "periodKey", "concept",
                   "principalAmount", "discountAmount", "discountNote",
                   "dueDate", "graceEndsAt",
@@ -467,7 +525,7 @@ export class CobrosRolloverService {
                   "status", "notes", "createdById", "createdAt", "updatedAt"
                 )
                 VALUES (
-                  ${randomUUID()}, ${businessId}, ${st.id}, ${plan.id}, 'PLAN', 'ENROLLMENT',
+                  ${randomUUID()}, ${businessId}, ${planUnitId}, ${st.id}, ${plan.id}, 'PLAN', 'ENROLLMENT',
                   ${periodKey}, ${concept},
                   CAST(${principalStr} AS DECIMAL(12, 2)),
                   0, NULL,

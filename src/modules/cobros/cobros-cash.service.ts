@@ -9,6 +9,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
 import { fromCents, toCents } from './cobros-late-fee.util';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   CloseCobrosCashRegisterDto,
   CreateCobrosCashMovementDto,
@@ -24,6 +25,7 @@ function formatMovement(m: any) {
   return {
     id: m.id,
     registerId: m.registerId,
+    ...(m.unitId ? { unitId: m.unitId } : {}),
     type: m.type,
     currency: m.currency,
     amount: fromCents(toCents(m.amount)),
@@ -36,15 +38,51 @@ function formatMovement(m: any) {
   };
 }
 
+export interface CobrosRegisterUnitSummary {
+  unitId: string | null;
+  code: string;
+  name: string;
+  verticalType: string | null;
+  isGeneral: boolean;
+  collectedCashNio: number;
+  collectedCashUsd: number;
+  collectedTransferNio: number;
+  totalAppliedNio: number;
+  movementsInNio: number;
+  movementsOutNio: number;
+  movementsInUsd: number;
+  movementsOutUsd: number;
+  netCashNio: number;
+  netCashUsd: number;
+  completedPaymentsCount: number;
+  voidedPaymentsCount: number;
+}
+
 export function computeRegisterLiveSummary(
   register: any,
   payments: Array<{
+    unitId?: string | null;
     status: string;
     changeNio: any;
     totalAppliedNio: any;
     tenders: Array<{ method: string; amount: any; amountNio: any }>;
   }>,
-  movements: Array<{ type: string; currency: string; amount: any }>,
+  movements: Array<{
+    unitId?: string | null;
+    type: string;
+    currency: string;
+    amount: any;
+  }>,
+  multiUnit?: {
+    enabled: boolean;
+    units: Array<{
+      id: string;
+      code: string;
+      name: string;
+      verticalType: string;
+      sortOrder?: number;
+    }>;
+  },
 ) {
   const openingCashNioCents = toCents(register.openingCashNio);
   const openingCashUsdCents = toCents(register.openingCashUsd);
@@ -63,6 +101,77 @@ export function computeRegisterLiveSummary(
   let completedPaymentsCount = 0;
   let voidedPaymentsCount = 0;
 
+  const includeByUnit = Boolean(multiUnit?.enabled);
+
+  type UnitAcc = {
+    unitId: string | null;
+    code: string;
+    name: string;
+    verticalType: string | null;
+    isGeneral: boolean;
+    drawerCashNio: number;
+    drawerCashUsd: number;
+    drawerChangeNio: number;
+    completedCashNioNet: number;
+    completedCashUsd: number;
+    completedTransferNio: number;
+    completedTotalAppliedNio: number;
+    movementsInNio: number;
+    movementsOutNio: number;
+    movementsInUsd: number;
+    movementsOutUsd: number;
+    completedPaymentsCount: number;
+    voidedPaymentsCount: number;
+  };
+
+  const GENERAL_KEY = '__GENERAL__';
+  const unitAccMap = new Map<string, UnitAcc>();
+
+  const makeAcc = (
+    unitId: string | null,
+    code: string,
+    name: string,
+    verticalType: string | null,
+    isGeneral: boolean,
+  ): UnitAcc => ({
+    unitId,
+    code,
+    name,
+    verticalType,
+    isGeneral,
+    drawerCashNio: 0,
+    drawerCashUsd: 0,
+    drawerChangeNio: 0,
+    completedCashNioNet: 0,
+    completedCashUsd: 0,
+    completedTransferNio: 0,
+    completedTotalAppliedNio: 0,
+    movementsInNio: 0,
+    movementsOutNio: 0,
+    movementsInUsd: 0,
+    movementsOutUsd: 0,
+    completedPaymentsCount: 0,
+    voidedPaymentsCount: 0,
+  });
+
+  if (includeByUnit) {
+    for (const u of multiUnit?.units || []) {
+      unitAccMap.set(u.id, makeAcc(u.id, u.code, u.name, u.verticalType, false));
+    }
+    unitAccMap.set(GENERAL_KEY, makeAcc(null, 'GENERAL', 'General (compartido)', null, true));
+  }
+
+  const getAcc = (unitId?: string | null): UnitAcc | null => {
+    if (!includeByUnit) return null;
+    const key = unitId || GENERAL_KEY;
+    let acc = unitAccMap.get(key);
+    if (!acc) {
+      acc = makeAcc(unitId || null, 'UNIDAD', 'Unidad', null, !unitId);
+      unitAccMap.set(key, acc);
+    }
+    return acc;
+  };
+
   for (const p of payments) {
     let payCashNio = 0;
     let payCashUsd = 0;
@@ -78,14 +187,29 @@ export function computeRegisterLiveSummary(
     drawerCashUsdReceivedCents += payCashUsd;
     drawerChangeNioCents += payChange;
 
+    const uAcc = getAcc(p.unitId);
+    if (uAcc) {
+      uAcc.drawerCashNio += payCashNio;
+      uAcc.drawerCashUsd += payCashUsd;
+      uAcc.drawerChangeNio += payChange;
+    }
+
     if (p.status === 'COMPLETED') {
       completedPaymentsCount++;
       completedCashNioNetCents += payCashNio - payChange;
       completedCashUsdCents += payCashUsd;
       completedTransferNioCents += payTransferNio;
       completedTotalAppliedNioCents += toCents(p.totalAppliedNio);
+      if (uAcc) {
+        uAcc.completedPaymentsCount++;
+        uAcc.completedCashNioNet += payCashNio - payChange;
+        uAcc.completedCashUsd += payCashUsd;
+        uAcc.completedTransferNio += payTransferNio;
+        uAcc.completedTotalAppliedNio += toCents(p.totalAppliedNio);
+      }
     } else if (p.status === 'VOIDED') {
       voidedPaymentsCount++;
+      if (uAcc) uAcc.voidedPaymentsCount++;
     }
   }
 
@@ -96,12 +220,23 @@ export function computeRegisterLiveSummary(
 
   for (const m of movements) {
     const amt = toCents(m.amount);
+    const uAcc = getAcc(m.unitId);
     if (m.currency === 'NIO') {
-      if (m.type === 'IN') movementsInNioCents += amt;
-      else if (m.type === 'OUT') movementsOutNioCents += amt;
+      if (m.type === 'IN') {
+        movementsInNioCents += amt;
+        if (uAcc) uAcc.movementsInNio += amt;
+      } else if (m.type === 'OUT') {
+        movementsOutNioCents += amt;
+        if (uAcc) uAcc.movementsOutNio += amt;
+      }
     } else if (m.currency === 'USD') {
-      if (m.type === 'IN') movementsInUsdCents += amt;
-      else if (m.type === 'OUT') movementsOutUsdCents += amt;
+      if (m.type === 'IN') {
+        movementsInUsdCents += amt;
+        if (uAcc) uAcc.movementsInUsd += amt;
+      } else if (m.type === 'OUT') {
+        movementsOutUsdCents += amt;
+        if (uAcc) uAcc.movementsOutUsd += amt;
+      }
     }
   }
 
@@ -117,6 +252,34 @@ export function computeRegisterLiveSummary(
     drawerCashUsdReceivedCents +
     movementsInUsdCents -
     movementsOutUsdCents;
+
+  const byUnit: CobrosRegisterUnitSummary[] | undefined = includeByUnit
+    ? Array.from(unitAccMap.values())
+        .sort((a, b) => Number(a.isGeneral) - Number(b.isGeneral))
+        .map((acc) => ({
+          unitId: acc.unitId,
+          code: acc.code,
+          name: acc.name,
+          verticalType: acc.verticalType,
+          isGeneral: acc.isGeneral,
+          collectedCashNio: fromCents(acc.completedCashNioNet),
+          collectedCashUsd: fromCents(acc.completedCashUsd),
+          collectedTransferNio: fromCents(acc.completedTransferNio),
+          totalAppliedNio: fromCents(acc.completedTotalAppliedNio),
+          movementsInNio: fromCents(acc.movementsInNio),
+          movementsOutNio: fromCents(acc.movementsOutNio),
+          movementsInUsd: fromCents(acc.movementsInUsd),
+          movementsOutUsd: fromCents(acc.movementsOutUsd),
+          netCashNio: fromCents(
+            acc.drawerCashNio - acc.drawerChangeNio + acc.movementsInNio - acc.movementsOutNio,
+          ),
+          netCashUsd: fromCents(
+            acc.drawerCashUsd + acc.movementsInUsd - acc.movementsOutUsd,
+          ),
+          completedPaymentsCount: acc.completedPaymentsCount,
+          voidedPaymentsCount: acc.voidedPaymentsCount,
+        }))
+    : undefined;
 
   return {
     openingCashNio: fromCents(openingCashNioCents),
@@ -135,6 +298,7 @@ export function computeRegisterLiveSummary(
     expectedCashUsd: fromCents(expectedCashUsdCents),
     completedPaymentsCount,
     voidedPaymentsCount,
+    ...(byUnit !== undefined ? { byUnit } : {}),
   };
 }
 
@@ -143,7 +307,29 @@ export class CobrosCashService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
+
+  private async loadMultiUnitContext(
+    businessId: string,
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    const [biz, units] = await Promise.all([
+      db.business.findUnique({
+        where: { id: businessId },
+        select: { cobrosMultiUnitEnabled: true },
+      }),
+      db.cobrosUnit.findMany({
+        where: { businessId },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        select: { id: true, code: true, name: true, verticalType: true, sortOrder: true, isActive: true },
+      }),
+    ]);
+    return {
+      enabled: Boolean(biz?.cobrosMultiUnitEnabled),
+      units,
+    };
+  }
 
   private async resolveActorName(actor: JwtPayload): Promise<string | null> {
     if (actor?.name) return actor.name;
@@ -204,19 +390,22 @@ export class CobrosCashService {
    * Devuelve la caja abierta actual con su resumen en vivo, o `null` si no hay caja abierta.
    */
   async getCurrent(businessId: string) {
-    const reg = await this.prisma.cobrosCashRegister.findFirst({
-      where: { businessId, status: 'OPEN' },
-      include: {
-        movements: { orderBy: { createdAt: 'asc' } },
-        payments: {
-          include: { tenders: true },
-          orderBy: { collectedAt: 'asc' },
+    const [reg, multiUnit] = await Promise.all([
+      this.prisma.cobrosCashRegister.findFirst({
+        where: { businessId, status: 'OPEN' },
+        include: {
+          movements: { orderBy: { createdAt: 'asc' } },
+          payments: {
+            include: { tenders: true },
+            orderBy: { collectedAt: 'asc' },
+          },
         },
-      },
-    });
+      }),
+      this.loadMultiUnitContext(businessId),
+    ]);
     if (!reg) return null;
 
-    const summary = computeRegisterLiveSummary(reg, reg.payments, reg.movements);
+    const summary = computeRegisterLiveSummary(reg, reg.payments, reg.movements, multiUnit);
     return {
       ...this.formatRegisterBase(reg, summary),
       movements: reg.movements.map(formatMovement),
@@ -281,7 +470,8 @@ export class CobrosCashService {
         return reg;
       });
 
-      const summary = computeRegisterLiveSummary(created, [], []);
+      const multiUnit = await this.loadMultiUnitContext(businessId);
+      const summary = computeRegisterLiveSummary(created, [], [], multiUnit);
       return {
         ...this.formatRegisterBase(created, summary),
         movements: [],
@@ -312,10 +502,13 @@ export class CobrosCashService {
       throw new BadRequestException('El motivo del movimiento es obligatorio.');
     }
 
-    const openReg = await this.prisma.cobrosCashRegister.findFirst({
-      where: { businessId, status: 'OPEN' },
-      select: { id: true },
-    });
+    const [openReg, multiUnitState] = await Promise.all([
+      this.prisma.cobrosCashRegister.findFirst({
+        where: { businessId, status: 'OPEN' },
+        select: { id: true },
+      }),
+      this.unitsService.getBusinessMultiUnitState(businessId),
+    ]);
     if (!openReg) {
       throw new ConflictException({
         statusCode: 409,
@@ -325,12 +518,43 @@ export class CobrosCashService {
       });
     }
 
+    let resolvedUnitId: string | null = null;
+    if (multiUnitState.enabled) {
+      if (dto.unitId && dto.general) {
+        throw new BadRequestException(
+          'Indicá una unidad específica o marcá el movimiento como General, no ambos a la vez.',
+        );
+      }
+      if (!dto.unitId && !dto.general) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COBROS_UNIT_REQUIRED',
+          message:
+            'En un negocio con varias unidades debés indicar a qué unidad pertenece el movimiento o marcarlo como General.',
+        });
+      }
+      if (dto.unitId) {
+        const u = await this.unitsService.validateUnitBelongsToBusiness(
+          businessId,
+          dto.unitId,
+          this.prisma,
+          { requireActive: true },
+        );
+        resolvedUnitId = u.id;
+      }
+    } else if (dto.unitId) {
+      const u = await this.unitsService.validateUnitBelongsToBusiness(businessId, dto.unitId);
+      resolvedUnitId = u.id;
+    }
+
     const actorName = await this.resolveActorName(actor);
 
     const created = await this.prisma.$transaction(async (tx) => {
       const mov = await tx.cobrosCashMovement.create({
         data: {
           businessId,
+          unitId: resolvedUnitId,
           registerId: openReg.id,
           type: dto.type,
           currency: dto.currency,
@@ -403,7 +627,8 @@ export class CobrosCashService {
         },
       });
 
-      const summary = computeRegisterLiveSummary(reg, reg.payments, reg.movements);
+      const multiUnit = await this.loadMultiUnitContext(businessId, tx);
+      const summary = computeRegisterLiveSummary(reg, reg.payments, reg.movements, multiUnit);
       const closingNioCents = toCents(dto.closingCashNio);
       const closingUsdCents = toCents(dto.closingCashUsd);
       const expectedNioCents = toCents(summary.expectedCashNio);
@@ -524,13 +749,15 @@ export class CobrosCashService {
       throw new NotFoundException('La caja indicada no existe en este negocio.');
     }
 
-    const summary = computeRegisterLiveSummary(reg, reg.payments, reg.movements);
+    const multiUnit = await this.loadMultiUnitContext(businessId);
+    const summary = computeRegisterLiveSummary(reg, reg.payments, reg.movements, multiUnit);
 
     return {
       ...this.formatRegisterBase(reg, summary),
       movements: reg.movements.map(formatMovement),
       payments: reg.payments.map((p) => ({
         id: p.id,
+        ...(p.unitId ? { unitId: p.unitId } : {}),
         receiptNumber: p.receiptNumber,
         collectedAt: p.collectedAt,
         status: p.status,

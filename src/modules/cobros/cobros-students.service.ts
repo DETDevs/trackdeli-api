@@ -17,6 +17,7 @@ import {
   PG_ACCENT_SRC,
 } from '../../common/utils/cobros.util';
 import { CobrosChargesService } from './cobros-charges.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   formatDateInTimezone,
   parseLocalDateToUtc,
@@ -74,6 +75,7 @@ function formatStudentRow(
   return {
     id: s.id,
     businessId: s.businessId,
+    ...(s.unitId ? { unitId: s.unitId } : {}),
     code: s.code,
     fullName: s.fullName,
     groupId: s.groupId,
@@ -138,6 +140,7 @@ export class CobrosStudentsService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     private readonly chargesService: CobrosChargesService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
 
   /**
@@ -216,13 +219,14 @@ export class CobrosStudentsService {
 
   private async ensureDiscountsEnabled(
     businessId: string,
+    unitId?: string | null,
     db: Prisma.TransactionClient | PrismaService = this.prisma,
   ) {
-    const settings = await db.cobrosSettings.upsert({
-      where: { businessId },
-      create: { businessId },
-      update: {},
-    });
+    const settings = await this.unitsService.resolveEffectiveSettings(
+      businessId,
+      unitId,
+      db,
+    );
     if (!settings.discountsEnabled) {
       throw new BadRequestException({
         statusCode: 400,
@@ -261,7 +265,10 @@ export class CobrosStudentsService {
     const limit = Math.min(100, Math.max(1, Number(query.limit ?? 25)));
     const skip = (page - 1) * limit;
 
-    // Aislamiento estricto: validar groupId y familyId si vienen como filtro
+    // Aislamiento estricto: validar unitId, groupId y familyId si vienen como filtro
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
     if (query.groupId) {
       const group = await this.prisma.cobrosGroup.findFirst({
         where: { id: query.groupId, businessId },
@@ -284,6 +291,9 @@ export class CobrosStudentsService {
 
     const conditions: Prisma.Sql[] = [Prisma.sql`s."businessId" = ${businessId}`];
 
+    if (query.unitId) {
+      conditions.push(Prisma.sql`s."unitId" = ${query.unitId}`);
+    }
     if (query.groupId) {
       conditions.push(Prisma.sql`s."groupId" = ${query.groupId}`);
     }
@@ -518,13 +528,41 @@ export class CobrosStudentsService {
       throw new BadRequestException('El nombre completo del alumno es obligatorio.');
     }
 
-    // Validar que el grado pertenezca al negocio
-    const group = await this.prisma.cobrosGroup.findFirst({
-      where: { id: dto.groupId, businessId },
-      select: { id: true, name: true, level: true, isActive: true },
-    });
-    if (!group) {
-      throw new NotFoundException('El grado indicado no existe en este negocio.');
+    // Resolver unidad objetivo (null si el negocio no es multi-unidad y no se envió unitId)
+    let explicitGroup: {
+      id: string;
+      name: string;
+      level: string;
+      isActive: boolean;
+      unitId: string | null;
+    } | null = null;
+    if (dto.groupId) {
+      explicitGroup = await this.prisma.cobrosGroup.findFirst({
+        where: { id: dto.groupId, businessId },
+        select: { id: true, name: true, level: true, isActive: true, unitId: true },
+      });
+      if (!explicitGroup) {
+        throw new NotFoundException('El grado indicado no existe en este negocio.');
+      }
+    }
+
+    const targetUnit = await this.unitsService.resolveTargetUnit(
+      businessId,
+      dto.unitId ?? explicitGroup?.unitId ?? null,
+      this.prisma,
+      { requireActive: true },
+    );
+
+    if (explicitGroup && targetUnit && explicitGroup.unitId && explicitGroup.unitId !== targetUnit.id) {
+      throw new BadRequestException(
+        'El grado indicado pertenece a otra unidad de cobro.',
+      );
+    }
+
+    const isNonSchoolUnit = Boolean(targetUnit && targetUnit.verticalType !== 'COLEGIO');
+
+    if (!explicitGroup && !isNonSchoolUnit) {
+      throw new BadRequestException('El grado es obligatorio.');
     }
 
     // Validar familia existente o datos inline de nueva familia
@@ -536,7 +574,7 @@ export class CobrosStudentsService {
       if (!existingFamily) {
         throw new NotFoundException('La familia indicada no existe en este negocio.');
       }
-    } else {
+    } else if (!isNonSchoolUnit) {
       const tutorName = dto.tutorName?.trim();
       const tutorPhone = dto.tutorPhone?.trim();
       if (!tutorName || !tutorPhone) {
@@ -563,7 +601,7 @@ export class CobrosStudentsService {
 
     this.validateScholarshipCoherence(scholarshipType, scholarshipValue);
     if (scholarshipType !== null) {
-      await this.ensureDiscountsEnabled(businessId);
+      await this.ensureDiscountsEnabled(businessId, targetUnit?.id ?? null);
     }
 
     const enrolledAt = dto.enrolledAt
@@ -573,17 +611,38 @@ export class CobrosStudentsService {
     const withdrawnAt = status === 'WITHDRAWN' ? new Date() : null;
 
     const created = await this.prisma.$transaction(async (tx) => {
+      let resolvedGroupId = explicitGroup?.id;
+      if (!resolvedGroupId && targetUnit) {
+        const autoGroup = await this.unitsService.ensureGenericUnitGroup(
+          tx,
+          businessId,
+          targetUnit.id,
+        );
+        resolvedGroupId = autoGroup.id;
+      }
+
       let familyId = dto.familyId;
       if (!familyId) {
+        const autoTutorName = dto.tutorName?.trim() || fullName;
+        const autoTutorPhone = dto.tutorPhone?.trim() || 'N/A';
+        const autoNotes =
+          dto.familyNotes !== undefined
+            ? dto.familyNotes
+              ? dto.familyNotes.trim() || null
+              : null
+            : isNonSchoolUnit
+              ? 'Responsable automático'
+              : null;
         const newFamily = await tx.cobrosFamily.create({
           data: {
             businessId,
-            tutorName: dto.tutorName!.trim(),
-            tutorPhone: dto.tutorPhone!.trim(),
+            unitId: targetUnit?.id ?? null,
+            tutorName: autoTutorName,
+            tutorPhone: autoTutorPhone,
             tutorIdNumber: dto.tutorIdNumber
               ? dto.tutorIdNumber.trim() || null
               : null,
-            notes: dto.familyNotes ? dto.familyNotes.trim() || null : null,
+            notes: autoNotes,
           },
           select: { id: true },
         });
@@ -607,6 +666,12 @@ export class CobrosStudentsService {
             message: `Ya existe un alumno con el código "${code}" en este negocio.`,
           });
         }
+      } else if (targetUnit) {
+        code = await this.unitsService.allocateUnitStudentCode(
+          tx,
+          businessId,
+          targetUnit.id,
+        );
       } else {
         code = await this.allocateStudentCode(tx, businessId);
       }
@@ -614,9 +679,10 @@ export class CobrosStudentsService {
       const student = await tx.cobrosStudent.create({
         data: {
           businessId,
+          unitId: targetUnit?.id ?? null,
           code,
           fullName,
-          groupId: group.id,
+          groupId: resolvedGroupId!,
           section: dto.section ? dto.section.trim() || null : null,
           familyId,
           status,
@@ -817,7 +883,7 @@ export class CobrosStudentsService {
       // Solo exigir discountsEnabled cuando se activa o modifica una beca vigente.
       // Quitar la beca (nextScholarshipType === null) o editar otros campos sin tocar beca siempre se permite.
       if (nextScholarshipType !== null) {
-        await this.ensureDiscountsEnabled(businessId);
+        await this.ensureDiscountsEnabled(businessId, existing.unitId ?? null);
       }
     }
 

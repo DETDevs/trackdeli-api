@@ -29,6 +29,12 @@ import { ExchangeRateService } from '../pos/exchange-rate/exchange-rate.service'
 import { UpdateExchangeRateDto } from '../pos/exchange-rate/dto/update-exchange-rate.dto';
 import { CobrosSettingsService } from './cobros-settings.service';
 import { UpdateCobrosSettingsDto } from './dto/update-cobros-settings.dto';
+import { CobrosUnitsService } from './cobros-units.service';
+import {
+  CreateCobrosUnitDto,
+  ListCobrosUnitsQueryDto,
+  UpdateCobrosUnitDto,
+} from './dto/cobros-units.dto';
 import { CobrosGroupsService } from './cobros-groups.service';
 import {
   CreateCobrosGroupDto,
@@ -119,6 +125,7 @@ import {
 export class CobrosController {
   constructor(
     private readonly settingsService: CobrosSettingsService,
+    private readonly unitsService: CobrosUnitsService,
     private readonly posDevicesService: PosDevicesService,
     private readonly exchangeRateService: ExchangeRateService,
     private readonly groupsService: CobrosGroupsService,
@@ -187,6 +194,38 @@ export class CobrosController {
     @Query('businessId') qBid?: string,
   ) {
     return this.settingsService.updateSettings(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  // ── Unidades de cobro (388d, opt-in por negocio) ────────────────────────
+
+  @Get('units')
+  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  listUnits(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: ListCobrosUnitsQueryDto,
+  ) {
+    return this.unitsService.findAll(resolveBusinessId(user, query.businessId), query);
+  }
+
+  @Post('units')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  createUnit(
+    @CurrentUser() user: JwtPayload,
+    @Body() dto: CreateCobrosUnitDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.unitsService.create(resolveBusinessId(user, qBid), dto, user);
+  }
+
+  @Patch('units/:id')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  updateUnit(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: UpdateCobrosUnitDto,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.unitsService.update(resolveBusinessId(user, qBid), id, dto, user);
   }
 
   /**
@@ -379,11 +418,13 @@ export class CobrosController {
   async getStudentsImportTemplate(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid: string | undefined,
+    @Query('unitId') unitId: string | undefined,
     @Res() res: Response,
   ) {
     const { buffer, filename } =
       await this.studentsImportService.generateImportTemplate(
         resolveBusinessId(user, qBid),
+        unitId,
       );
     this.sendXlsx(buffer, filename, res);
   }
@@ -434,6 +475,7 @@ export class CobrosController {
   async downloadStudentsImportErrorsFile(
     @UploadedFile() file: Express.Multer.File,
     @Query('businessId') qBid: string | undefined,
+    @Query('unitId') unitId: string | undefined,
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
   ) {
@@ -442,6 +484,7 @@ export class CobrosController {
         resolveBusinessId(user, qBid),
         file,
         user,
+        unitId,
       );
     this.sendXlsx(buffer, filename, res);
   }
@@ -565,6 +608,7 @@ export class CobrosController {
       resolveBusinessId(user, qBid),
       dto.period,
       user.sub ?? null,
+      dto.unitId,
     );
   }
 
@@ -579,6 +623,7 @@ export class CobrosController {
       resolveBusinessId(user, qBid),
       dto.academicYear,
       user.sub ?? null,
+      dto.unitId,
     );
   }
 
@@ -790,8 +835,9 @@ export class CobrosController {
   getDashboard(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Query('unitId') unitId?: string,
   ) {
-    return this.reportsService.getDashboard(resolveBusinessId(user, qBid), user);
+    return this.reportsService.getDashboard(resolveBusinessId(user, qBid), user, unitId);
   }
 
   // ── Reportes (/cobros/reports/*) ────────────────────────────────────────
@@ -873,8 +919,9 @@ export class CobrosController {
   getNotices(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Query('unitId') unitId?: string,
   ) {
-    return this.noticesService.getNotices(resolveBusinessId(user, qBid), user);
+    return this.noticesService.getNotices(resolveBusinessId(user, qBid), user, unitId);
   }
 
   @Post('notices/:type/dismiss')

@@ -9,6 +9,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
 import {
+  CobrosUnitsService,
+  EffectiveCobrosSettings,
+} from './cobros-units.service';
+import {
   addDaysToDateStr,
   DEFAULT_BUSINESS_TIMEZONE,
   formatDateInTimezone,
@@ -103,6 +107,7 @@ function formatChargeRow(
   return {
     id: ch.id,
     businessId: ch.businessId,
+    ...(ch.unitId ? { unitId: ch.unitId } : {}),
     studentId: ch.studentId,
     planId: ch.planId ?? null,
     kind: ch.kind,
@@ -168,7 +173,25 @@ export class CobrosChargesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
+
+  private async resolveSettingsByUnit(
+    businessId: string,
+    unitIds: Array<string | null | undefined>,
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<(unitId?: string | null) => EffectiveCobrosSettings> {
+    const distinctKeys = Array.from(
+      new Set<string | null>([null, ...unitIds.map((u) => u ?? null)]),
+    );
+    const map = new Map<string, EffectiveCobrosSettings>();
+    for (const uId of distinctKeys) {
+      const eff = await this.unitsService.resolveEffectiveSettings(businessId, uId, db);
+      map.set(uId ?? '__DEFAULT__', eff);
+    }
+    return (unitId?: string | null) =>
+      map.get(unitId ?? '__DEFAULT__') ?? map.get('__DEFAULT__')!;
+  }
 
   /**
    * Calcula `siblingOrder` (1, 2, 3…) para alumnos `ACTIVE` de los `familyIds` indicados.
@@ -279,6 +302,7 @@ export class CobrosChargesService {
     db: Prisma.TransactionClient | PrismaService,
     params: {
       businessId: string;
+      unitId?: string | null;
       studentId: string;
       planId: string;
       category: string;
@@ -326,7 +350,7 @@ export class CobrosChargesService {
 
     const rows = await db.$queryRaw<Array<{ id: string }>>(Prisma.sql`
       INSERT INTO "cobros_charges" (
-        "id", "businessId", "studentId", "planId", "kind", "category",
+        "id", "businessId", "unitId", "studentId", "planId", "kind", "category",
         "periodKey", "concept",
         "principalAmount", "discountAmount", "discountNote",
         "dueDate", "graceEndsAt",
@@ -336,7 +360,7 @@ export class CobrosChargesService {
         "status", "notes", "createdById", "createdAt", "updatedAt"
       )
       VALUES (
-        ${id}, ${params.businessId}, ${params.studentId}, ${params.planId}, 'PLAN', ${params.category},
+        ${id}, ${params.businessId}, ${params.unitId ?? null}, ${params.studentId}, ${params.planId}, 'PLAN', ${params.category},
         ${params.periodKey}, ${params.concept},
         CAST(${principalStr} AS DECIMAL(12, 2)),
         CAST(${discountStr} AS DECIMAL(12, 2)),
@@ -373,6 +397,7 @@ export class CobrosChargesService {
     businessId: string,
     students: Array<{
       id: string;
+      unitId?: string | null;
       groupId: string;
       familyId: string;
       status: string;
@@ -392,12 +417,12 @@ export class CobrosChargesService {
     const currentYear = Number(todayYmd.slice(0, 4));
     const currentMonth = Number(todayYmd.slice(5, 7));
 
-    const [settings, plans, siblingOrderMap] = await Promise.all([
-      tx.cobrosSettings.upsert({
-        where: { businessId },
-        create: { businessId },
-        update: {},
-      }),
+    const [getSettingsForUnit, plans, siblingOrderMap] = await Promise.all([
+      this.resolveSettingsByUnit(
+        businessId,
+        activeStudents.map((s) => s.unitId),
+        tx,
+      ),
       tx.cobrosPlan.findMany({
         where: {
           businessId,
@@ -427,10 +452,15 @@ export class CobrosChargesService {
     let created = 0;
 
     for (const student of activeStudents) {
+      const studentUnitId = student.unitId ?? null;
+      const settings = getSettingsForUnit(studentUnitId);
       const siblingOrder = siblingOrderMap.get(student.id) ?? null;
 
-      // 1. Planes ENROLLMENT del año actual
+      // 1. Planes ENROLLMENT del año actual de la misma unidad
       for (const plan of enrollmentPlans) {
+        if ((plan.unitId ?? null) !== studentUnitId) {
+          continue;
+        }
         if (plan.groupIds.length > 0 && !plan.groupIds.includes(student.groupId)) {
           continue;
         }
@@ -445,6 +475,7 @@ export class CobrosChargesService {
 
         const inserted = await this.insertPlanChargeIdempotent(tx, {
           businessId,
+          unitId: studentUnitId,
           studentId: student.id,
           planId: plan.id,
           category: plan.category,
@@ -462,8 +493,11 @@ export class CobrosChargesService {
         if (inserted) created++;
       }
 
-      // 2. Planes MONTHLY del año actual que incluyan el mes en curso
+      // 2. Planes MONTHLY del año actual que incluyan el mes en curso de la misma unidad
       for (const plan of monthlyPlans) {
+        if ((plan.unitId ?? null) !== studentUnitId) {
+          continue;
+        }
         if (plan.groupIds.length > 0 && !plan.groupIds.includes(student.groupId)) {
           continue;
         }
@@ -486,6 +520,7 @@ export class CobrosChargesService {
 
         const inserted = await this.insertPlanChargeIdempotent(tx, {
           businessId,
+          unitId: studentUnitId,
           studentId: student.id,
           planId: plan.id,
           category: plan.category,
@@ -515,6 +550,7 @@ export class CobrosChargesService {
     businessId: string,
     student: {
       id: string;
+      unitId?: string | null;
       groupId: string;
       familyId: string;
       status: string;
@@ -535,22 +571,22 @@ export class CobrosChargesService {
   }
 
   /**
-   * Genera cargos MONTHLY del período `YYYY-MM` para todos los alumnos ACTIVE del negocio.
+   * Genera cargos MONTHLY del período `YYYY-MM` para todos los alumnos ACTIVE del negocio (o de la unidad).
    * Idempotente gracias al índice único parcial (`ON CONFLICT ... DO NOTHING`).
+   * Resuelve políticas efectivas por unidad (`resolveEffectiveSettings`).
    */
   async generateMonthlyCharges(
     businessId: string,
     period: string,
     actorId: string | null,
+    unitId?: string | null,
   ) {
     const { year, month, periodKey } = parsePeriod(period);
+    if (unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, unitId);
+    }
 
-    const [settings, plans, activeStudents] = await Promise.all([
-      this.prisma.cobrosSettings.upsert({
-        where: { businessId },
-        create: { businessId },
-        update: {},
-      }),
+    const [plans, activeStudents] = await Promise.all([
       this.prisma.cobrosPlan.findMany({
         where: {
           businessId,
@@ -558,13 +594,19 @@ export class CobrosChargesService {
           frequency: 'MONTHLY',
           isActive: true,
           activeMonths: { has: month },
+          ...(unitId ? { unitId } : {}),
         },
         orderBy: [{ category: 'asc' }, { name: 'asc' }],
       }),
       this.prisma.cobrosStudent.findMany({
-        where: { businessId, status: 'ACTIVE' },
+        where: {
+          businessId,
+          status: 'ACTIVE',
+          ...(unitId ? { unitId } : {}),
+        },
         select: {
           id: true,
+          unitId: true,
           groupId: true,
           familyId: true,
           scholarshipType: true,
@@ -584,23 +626,34 @@ export class CobrosChargesService {
       };
     }
 
-    const siblingOrderMap = await this.computeSiblingOrderMap(
-      businessId,
-      activeStudents.map((s) => s.familyId),
-    );
+    const [getSettingsForUnit, siblingOrderMap] = await Promise.all([
+      this.resolveSettingsByUnit(
+        businessId,
+        [...plans.map((p) => p.unitId), ...activeStudents.map((s) => s.unitId)],
+      ),
+      this.computeSiblingOrderMap(
+        businessId,
+        activeStudents.map((s) => s.familyId),
+      ),
+    ]);
 
     const maxDay = getDaysInMonth(year, month);
     let created = 0;
     let skipped = 0;
 
     for (const plan of plans) {
+      const planUnitId = plan.unitId ?? null;
+      const settings = getSettingsForUnit(planUnitId);
       const dueDay = Math.min(Math.max(1, Number(plan.dueDay ?? 1)), maxDay);
       const dueDateYmd = formatYearMonthDay(year, month, dueDay);
       const concept = buildMonthlyConcept(plan, year, month);
+      const unitStudents = activeStudents.filter(
+        (st) => (st.unitId ?? null) === planUnitId,
+      );
       const targetStudents =
         plan.groupIds.length === 0
-          ? activeStudents
-          : activeStudents.filter((st) => plan.groupIds.includes(st.groupId));
+          ? unitStudents
+          : unitStudents.filter((st) => plan.groupIds.includes(st.groupId));
 
       for (const student of targetStudents) {
         const siblingOrder = siblingOrderMap.get(student.id) ?? null;
@@ -614,6 +667,7 @@ export class CobrosChargesService {
 
         const inserted = await this.insertPlanChargeIdempotent(this.prisma, {
           businessId,
+          unitId: planUnitId,
           studentId: student.id,
           planId: plan.id,
           category: plan.category,
@@ -650,32 +704,37 @@ export class CobrosChargesService {
     businessId: string,
     academicYear: number,
     actorId: string | null,
+    unitId?: string | null,
   ) {
     if (!Number.isInteger(academicYear) || academicYear < 2000 || academicYear > 2100) {
       throw new BadRequestException('El año lectivo debe estar entre 2000 y 2100.');
     }
+    if (unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, unitId);
+    }
 
     const periodKey = `${academicYear}-MAT`;
 
-    const [settings, plans, activeStudents] = await Promise.all([
-      this.prisma.cobrosSettings.upsert({
-        where: { businessId },
-        create: { businessId },
-        update: {},
-      }),
+    const [plans, activeStudents] = await Promise.all([
       this.prisma.cobrosPlan.findMany({
         where: {
           businessId,
           academicYear,
           category: 'ENROLLMENT',
           isActive: true,
+          ...(unitId ? { unitId } : {}),
         },
         orderBy: [{ name: 'asc' }],
       }),
       this.prisma.cobrosStudent.findMany({
-        where: { businessId, status: 'ACTIVE' },
+        where: {
+          businessId,
+          status: 'ACTIVE',
+          ...(unitId ? { unitId } : {}),
+        },
         select: {
           id: true,
+          unitId: true,
           groupId: true,
         },
       }),
@@ -690,22 +749,33 @@ export class CobrosChargesService {
       };
     }
 
+    const getSettingsForUnit = await this.resolveSettingsByUnit(
+      businessId,
+      [...plans.map((p) => p.unitId), ...activeStudents.map((s) => s.unitId)],
+    );
+
     let created = 0;
     let skipped = 0;
 
     for (const plan of plans) {
+      const planUnitId = plan.unitId ?? null;
+      const settings = getSettingsForUnit(planUnitId);
       const dueDateYmd = plan.dueDate
         ? toManaguaYmd(plan.dueDate)
         : formatYearMonthDay(academicYear, 1, 31);
       const concept = buildEnrollmentConcept(plan, academicYear);
+      const unitStudents = activeStudents.filter(
+        (st) => (st.unitId ?? null) === planUnitId,
+      );
       const targetStudents =
         plan.groupIds.length === 0
-          ? activeStudents
-          : activeStudents.filter((st) => plan.groupIds.includes(st.groupId));
+          ? unitStudents
+          : unitStudents.filter((st) => plan.groupIds.includes(st.groupId));
 
       for (const student of targetStudents) {
         const inserted = await this.insertPlanChargeIdempotent(this.prisma, {
           businessId,
+          unitId: planUnitId,
           studentId: student.id,
           planId: plan.id,
           category: 'ENROLLMENT',
@@ -779,11 +849,11 @@ export class CobrosChargesService {
     }
 
     // Validar aislamiento y estado de studentIds explícitos
-    const targetStudentIdSet = new Set<string>();
+    const targetStudentUnitMap = new Map<string, string | null>();
     if (uniqueStudentIds.length > 0) {
       const foundStudents = await this.prisma.cobrosStudent.findMany({
         where: { businessId, id: { in: uniqueStudentIds } },
-        select: { id: true, status: true, fullName: true },
+        select: { id: true, status: true, fullName: true, unitId: true },
       });
       if (foundStudents.length !== uniqueStudentIds.length) {
         throw new NotFoundException(
@@ -796,7 +866,7 @@ export class CobrosChargesService {
           `El alumno "${inactive.fullName}" no está activo y no puede recibir cargos nuevos.`,
         );
       }
-      for (const s of foundStudents) targetStudentIdSet.add(s.id);
+      for (const s of foundStudents) targetStudentUnitMap.set(s.id, s.unitId ?? null);
     }
 
     // Agregar alumnos ACTIVE de los grados seleccionados
@@ -807,37 +877,39 @@ export class CobrosChargesService {
           groupId: { in: uniqueGroupIds },
           status: 'ACTIVE',
         },
-        select: { id: true },
+        select: { id: true, unitId: true },
       });
-      for (const s of groupStudents) targetStudentIdSet.add(s.id);
+      for (const s of groupStudents) targetStudentUnitMap.set(s.id, s.unitId ?? null);
     }
 
-    const targetIds = Array.from(targetStudentIdSet);
-    if (targetIds.length === 0) {
+    const targetEntries = Array.from(targetStudentUnitMap.entries());
+    if (targetEntries.length === 0) {
       throw new BadRequestException(
         'No se encontraron alumnos activos para asignar el cargo extra.',
       );
     }
 
-    const settings = await this.prisma.cobrosSettings.upsert({
-      where: { businessId },
-      create: { businessId },
-      update: {},
-    });
+    const getSettingsForUnit = await this.resolveSettingsByUnit(
+      businessId,
+      targetEntries.map(([, uId]) => uId),
+    );
 
     const dueDateUtc = parseLocalDateToUtc(dueDateYmd, '12:00:00.000');
-    const graceEndsAtYmd = addDaysToDateStr(dueDateYmd, Number(settings.graceDays));
-    const graceEndsAtUtc = parseLocalDateToUtc(graceEndsAtYmd, '12:00:00.000');
-    const lateFeeApplies = Boolean(settings.lateFeeEnabled && dto.appliesLateFee);
     const amountDec = toMoneyDecimal(Number(dto.amount));
     const todayYmd = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
 
     const createdRows = await this.prisma.$transaction(async (tx) => {
       const rows: any[] = [];
-      for (const studentId of targetIds) {
+      for (const [studentId, studentUnitId] of targetEntries) {
+        const settings = getSettingsForUnit(studentUnitId);
+        const graceEndsAtYmd = addDaysToDateStr(dueDateYmd, Number(settings.graceDays));
+        const graceEndsAtUtc = parseLocalDateToUtc(graceEndsAtYmd, '12:00:00.000');
+        const lateFeeApplies = Boolean(settings.lateFeeEnabled && dto.appliesLateFee);
+
         const created = await tx.cobrosCharge.create({
           data: {
             businessId,
+            unitId: studentUnitId,
             studentId,
             planId: null,
             kind: 'EXTRA',
@@ -852,9 +924,12 @@ export class CobrosChargesService {
             lateFeeEnabled: Boolean(settings.lateFeeEnabled),
             graceDays: Number(settings.graceDays),
             lateFeeType: settings.lateFeeType,
-            lateFeeValue: settings.lateFeeValue,
+            lateFeeValue: new Prisma.Decimal(fromCents(toCents(settings.lateFeeValue)).toFixed(2)),
             lateFeeMode: settings.lateFeeMode,
-            lateFeeMaxAmount: settings.lateFeeMaxAmount,
+            lateFeeMaxAmount:
+              settings.lateFeeMaxAmount !== null && settings.lateFeeMaxAmount !== undefined
+                ? new Prisma.Decimal(fromCents(toCents(settings.lateFeeMaxAmount)).toFixed(2))
+                : null,
             lateFeeAppliesTo: settings.lateFeeAppliesTo,
             lateFeeApplies,
             status: 'PENDING',
@@ -924,6 +999,10 @@ export class CobrosChargesService {
       ? validateYmdCalendarDate(query.asOf, 'La fecha asOf')
       : formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
 
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
+
     if (query.studentId) {
       const studentExists = await this.prisma.cobrosStudent.findFirst({
         where: { id: query.studentId, businessId },
@@ -946,6 +1025,7 @@ export class CobrosChargesService {
 
     const where: Prisma.CobrosChargeWhereInput = { businessId };
 
+    if (query.unitId) where.unitId = query.unitId;
     if (query.studentId) where.studentId = query.studentId;
     if (query.period && query.period.trim()) where.periodKey = query.period.trim();
     if (query.category) where.category = query.category;
@@ -1028,21 +1108,6 @@ export class CobrosChargesService {
       throw new BadRequestException('El motivo de exoneración es obligatorio.');
     }
 
-    const settings = await this.prisma.cobrosSettings.upsert({
-      where: { businessId },
-      create: { businessId },
-      update: {},
-    });
-    if (!settings.allowLateFeeWaiver) {
-      throw new BadRequestException({
-        statusCode: 400,
-        error: 'Bad Request',
-        code: 'COBROS_LATE_FEE_WAIVER_DISABLED',
-        message:
-          'La exoneración de mora está desactivada en las Políticas de NEXOL Cobros.',
-      });
-    }
-
     const existing = await this.prisma.cobrosCharge.findFirst({
       where: { id: chargeId, businessId },
       include: {
@@ -1063,6 +1128,20 @@ export class CobrosChargesService {
     });
     if (!existing) {
       throw new NotFoundException('El cargo indicado no existe en este negocio.');
+    }
+
+    const settings = await this.unitsService.resolveEffectiveSettings(
+      businessId,
+      existing.unitId,
+    );
+    if (!settings.allowLateFeeWaiver) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_LATE_FEE_WAIVER_DISABLED',
+        message:
+          'La exoneración de mora está desactivada en las Políticas de NEXOL Cobros.',
+      });
     }
     if (existing.status === 'VOIDED') {
       throw new BadRequestException('No podés exonerar mora en un cargo anulado.');

@@ -16,6 +16,7 @@ import {
   toCents,
 } from './cobros-late-fee.util';
 import { computeRegisterLiveSummary } from './cobros-cash.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   buildUtf8BomCsv,
   calendarDaysDiff,
@@ -47,7 +48,10 @@ export interface CsvExportResult {
 
 @Injectable()
 export class CobrosReportsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly unitsService: CobrosUnitsService,
+  ) {}
 
   /**
    * Agregación SQL de cobros COMPLETED en un rango UTC (sin multiplicar changeNio por tenders).
@@ -56,7 +60,10 @@ export class CobrosReportsService {
     businessId: string,
     startUtc: Date,
     endUtc: Date,
+    unitId?: string,
   ) {
+    const unitClause = unitId ? Prisma.sql`AND "unitId" = ${unitId}` : Prisma.empty;
+    const unitClauseP = unitId ? Prisma.sql`AND p."unitId" = ${unitId}` : Prisma.empty;
     const [payAgg, tenderRows] = await Promise.all([
       this.prisma.$queryRaw<
         Array<{
@@ -78,6 +85,7 @@ export class CobrosReportsService {
           AND "status" = 'COMPLETED'
           AND "collectedAt" >= ${startUtc}
           AND "collectedAt" <= ${endUtc}
+          ${unitClause}
       `),
       this.prisma.$queryRaw<
         Array<{
@@ -98,6 +106,7 @@ export class CobrosReportsService {
           AND p."status" = 'COMPLETED'
           AND p."collectedAt" >= ${startUtc}
           AND p."collectedAt" <= ${endUtc}
+          ${unitClauseP}
         GROUP BY t."method"
       `),
     ]);
@@ -151,7 +160,9 @@ export class CobrosReportsService {
     businessId: string,
     startUtc: Date,
     endUtc: Date,
+    unitId?: string,
   ) {
+    const unitClauseE = unitId ? Prisma.sql`AND e."unitId" = ${unitId}` : Prisma.empty;
     const rows = await this.prisma.$queryRaw<
       Array<{
         category_id: string;
@@ -171,6 +182,7 @@ export class CobrosReportsService {
         AND e."status" = 'ACTIVE'
         AND e."date" >= ${startUtc}
         AND e."date" <= ${endUtc}
+        ${unitClauseE}
       GROUP BY c.id, c.name
       ORDER BY total_nio DESC, c.name ASC
     `);
@@ -205,7 +217,13 @@ export class CobrosReportsService {
   private async computeArrearsSnapshot(
     businessId: string,
     todayYmd: string,
-    filters?: { groupId?: string; section?: string; minDays?: number; sortBy?: 'amount' | 'days' },
+    filters?: {
+      unitId?: string;
+      groupId?: string;
+      section?: string;
+      minDays?: number;
+      sortBy?: 'amount' | 'days';
+    },
   ) {
     const todayStartUtc = parseLocalDateToUtc(todayYmd, '00:00:00.000');
 
@@ -221,6 +239,7 @@ export class CobrosReportsService {
     const overdueChargeRows = await this.prisma.cobrosCharge.findMany({
       where: {
         businessId,
+        ...(filters?.unitId ? { unitId: filters.unitId } : {}),
         status: { in: ['PENDING', 'PARTIAL'] },
         graceEndsAt: { lt: todayStartUtc },
         ...(Object.keys(studentWhere).length > 0 ? { student: studentWhere } : {}),
@@ -421,7 +440,10 @@ export class CobrosReportsService {
   // 1. INICIO — GET /cobros/dashboard
   // ═══════════════════════════════════════════════════════════════════════════
 
-  async getDashboard(businessId: string, actor: JwtPayload) {
+  async getDashboard(businessId: string, actor: JwtPayload, unitId?: string) {
+    if (unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, unitId);
+    }
     const todayYmd = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
     const year = Number(todayYmd.slice(0, 4));
     const month = Number(todayYmd.slice(5, 7));
@@ -438,6 +460,8 @@ export class CobrosReportsService {
     const isManager =
       actor.role === UserRole.ENCARGADO || actor.role === UserRole.SUPERADMIN;
 
+    const projUnitClause = unitId ? Prisma.sql`AND "unitId" = ${unitId}` : Prisma.empty;
+
     const [
       collectedToday,
       collectedMonth,
@@ -446,13 +470,15 @@ export class CobrosReportsService {
       openRegister,
       projectionRows,
       expensesMonth,
+      multiUnitState,
     ] = await Promise.all([
-      this.aggregateCompletedCollections(businessId, todayStartUtc, todayEndUtc),
-      this.aggregateCompletedCollections(businessId, monthStartUtc, todayEndUtc),
-      this.computeArrearsSnapshot(businessId, todayYmd),
+      this.aggregateCompletedCollections(businessId, todayStartUtc, todayEndUtc, unitId),
+      this.aggregateCompletedCollections(businessId, monthStartUtc, todayEndUtc, unitId),
+      this.computeArrearsSnapshot(businessId, todayYmd, unitId ? { unitId } : undefined),
       this.prisma.cobrosCharge.findMany({
         where: {
           businessId,
+          ...(unitId ? { unitId } : {}),
           status: { in: ['PENDING', 'PARTIAL'] },
           dueDate: { gte: todayStartUtc, lte: upcomingEndUtc },
         },
@@ -491,10 +517,12 @@ export class CobrosReportsService {
         WHERE "businessId" = ${businessId}
           AND "periodKey" = ${currentPeriod}
           AND "status" <> 'VOIDED'
+          ${projUnitClause}
       `),
       isManager
-        ? this.aggregateActiveExpenses(businessId, monthStartUtc, todayEndUtc)
+        ? this.aggregateActiveExpenses(businessId, monthStartUtc, todayEndUtc, unitId)
         : Promise.resolve(null),
+      this.unitsService.getBusinessMultiUnitState(businessId),
     ]);
 
     const upcomingDue = upcomingRows
@@ -525,6 +553,7 @@ export class CobrosReportsService {
         openRegister,
         openRegister.payments,
         openRegister.movements,
+        multiUnitState.enabled ? multiUnitState : undefined,
       );
       cash = {
         isOpen: true,
@@ -537,6 +566,7 @@ export class CobrosReportsService {
         openedByName: openRegister.openedByName ?? null,
         expectedCashNio: live.expectedCashNio,
         expectedCashUsd: live.expectedCashUsd,
+        ...(live.byUnit !== undefined ? { byUnit: live.byUnit } : {}),
       };
     } else {
       cash = {
@@ -613,10 +643,16 @@ export class CobrosReportsService {
     businessId: string,
     query: CobrosDateRangeReportQueryDto,
   ): Promise<any | CsvExportResult> {
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
     const range = resolveCobrosReportDateRange(query.from, query.to);
+    const unitClauseP = query.unitId
+      ? Prisma.sql`AND p."unitId" = ${query.unitId}`
+      : Prisma.empty;
 
     const [totals, byDayRows, byCategoryRows, byCashierRows] = await Promise.all([
-      this.aggregateCompletedCollections(businessId, range.startUtc, range.endUtc),
+      this.aggregateCompletedCollections(businessId, range.startUtc, range.endUtc, query.unitId),
       this.prisma.$queryRaw<
         Array<{ day: string; cnt: number; total_nio: any }>
       >(Prisma.sql`
@@ -629,6 +665,7 @@ export class CobrosReportsService {
           AND p."status" = 'COMPLETED'
           AND p."collectedAt" >= ${range.startUtc}
           AND p."collectedAt" <= ${range.endUtc}
+          ${unitClauseP}
         GROUP BY day
         ORDER BY day ASC
       `),
@@ -646,6 +683,7 @@ export class CobrosReportsService {
           AND p."status" = 'COMPLETED'
           AND p."collectedAt" >= ${range.startUtc}
           AND p."collectedAt" <= ${range.endUtc}
+          ${unitClauseP}
         GROUP BY c."category"
         ORDER BY c."category" ASC
       `),
@@ -662,6 +700,7 @@ export class CobrosReportsService {
           AND p."status" = 'COMPLETED'
           AND p."collectedAt" >= ${range.startUtc}
           AND p."collectedAt" <= ${range.endUtc}
+          ${unitClauseP}
         GROUP BY p."receivedById"
         ORDER BY total_nio DESC
       `),
@@ -747,6 +786,9 @@ export class CobrosReportsService {
     businessId: string,
     query: CobrosArrearsReportQueryDto,
   ): Promise<any | CsvExportResult> {
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
     if (query.groupId) {
       const exists = await this.prisma.cobrosGroup.findFirst({
         where: { id: query.groupId, businessId },
@@ -759,6 +801,7 @@ export class CobrosReportsService {
 
     const todayYmd = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
     const snapshot = await this.computeArrearsSnapshot(businessId, todayYmd, {
+      unitId: query.unitId,
       groupId: query.groupId,
       section: query.section,
       minDays: query.minDays !== undefined ? Number(query.minDays) : 0,
@@ -838,12 +881,16 @@ export class CobrosReportsService {
     businessId: string,
     query: CobrosDateRangeReportQueryDto,
   ): Promise<any | CsvExportResult> {
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
     const range = resolveCobrosReportDateRange(query.from, query.to);
 
     const [voidedPaymentsRaw, waiverAuditRows] = await Promise.all([
       this.prisma.cobrosPayment.findMany({
         where: {
           businessId,
+          ...(query.unitId ? { unitId: query.unitId } : {}),
           status: 'VOIDED',
           voidedAt: { gte: range.startUtc, lte: range.endUtc },
         },
@@ -915,7 +962,13 @@ export class CobrosReportsService {
     });
 
     let waivedTotalCents = 0;
-    const waivedLateFees = waiverAuditRows.map((a) => {
+    const filteredWaiverAuditRows = query.unitId
+      ? waiverAuditRows.filter((a) => {
+          const ch = a.entityId ? chargeMap.get(a.entityId) : undefined;
+          return ch?.unitId === query.unitId;
+        })
+      : waiverAuditRows;
+    const waivedLateFees = filteredWaiverAuditRows.map((a) => {
       const afterObj: any = a.after || {};
       const waivedAmt = Number(afterObj.waivedAmountNow ?? 0);
       waivedTotalCents += toCents(waivedAmt);
@@ -1005,11 +1058,14 @@ export class CobrosReportsService {
     businessId: string,
     query: CobrosDateRangeReportQueryDto,
   ): Promise<any | CsvExportResult> {
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
     const range = resolveCobrosReportDateRange(query.from, query.to);
 
     const [income, expenses] = await Promise.all([
-      this.aggregateCompletedCollections(businessId, range.startUtc, range.endUtc),
-      this.aggregateActiveExpenses(businessId, range.startUtc, range.endUtc),
+      this.aggregateCompletedCollections(businessId, range.startUtc, range.endUtc, query.unitId),
+      this.aggregateActiveExpenses(businessId, range.startUtc, range.endUtc, query.unitId),
     ]);
 
     const netResultNio = fromCents(
@@ -1065,6 +1121,18 @@ export class CobrosReportsService {
     query: CobrosDateRangeReportQueryDto,
   ): Promise<any | CsvExportResult> {
     const range = resolveCobrosReportDateRange(query.from, query.to);
+    const [biz, allUnits] = await Promise.all([
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { cobrosMultiUnitEnabled: true },
+      }),
+      this.prisma.cobrosUnit.findMany({
+        where: { businessId },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        select: { id: true, code: true, name: true, verticalType: true, sortOrder: true },
+      }),
+    ]);
+    const multiUnitEnabled = Boolean(biz?.cobrosMultiUnitEnabled);
 
     const registers = await this.prisma.cobrosCashRegister.findMany({
       where: {
@@ -1072,6 +1140,14 @@ export class CobrosReportsService {
         status: 'CLOSED',
         closedAt: { gte: range.startUtc, lte: range.endUtc },
       },
+      ...(multiUnitEnabled
+        ? {
+            include: {
+              movements: true,
+              payments: { include: { tenders: true } },
+            },
+          }
+        : {}),
       orderBy: [{ closedAt: 'desc' }],
     });
 
@@ -1082,7 +1158,7 @@ export class CobrosReportsService {
     let sumClosingUsd = 0;
     let sumDiffUsd = 0;
 
-    const data = registers.map((r) => {
+    const data = registers.map((r: any) => {
       const expNio = toCents(r.expectedCashNio ?? 0);
       const clsNio = toCents(r.closingCashNio ?? 0);
       const difNio = toCents(r.differenceNio ?? 0);
@@ -1096,6 +1172,13 @@ export class CobrosReportsService {
       sumExpectedUsd += expUsd;
       sumClosingUsd += clsUsd;
       sumDiffUsd += difUsd;
+
+      const byUnit = multiUnitEnabled
+        ? computeRegisterLiveSummary(r, r.payments || [], r.movements || [], {
+            enabled: true,
+            units: allUnits,
+          }).byUnit
+        : undefined;
 
       return {
         id: r.id,
@@ -1116,6 +1199,7 @@ export class CobrosReportsService {
         closingCashUsd: fromCents(clsUsd),
         differenceUsd: fromCents(difUsd),
         closingNotes: r.closingNotes ?? null,
+        ...(byUnit !== undefined ? { byUnit } : {}),
       };
     });
 
@@ -1135,6 +1219,46 @@ export class CobrosReportsService {
     };
 
     if (query.format === 'csv') {
+      if (multiUnitEnabled) {
+        const rows = data.map((r) => [
+          r.closedDate ?? '',
+          r.openedByName ?? '',
+          r.closedByName ?? '',
+          r.expectedCashNio,
+          r.closingCashNio,
+          r.differenceNio,
+          r.expectedCashUsd,
+          r.closingCashUsd,
+          r.differenceUsd,
+          (r.byUnit || [])
+            .map(
+              (u) =>
+                `${u.name}: neto C$${u.netCashNio.toFixed(2)} / US$${u.netCashUsd.toFixed(2)} (recibos ${u.completedPaymentsCount})`,
+            )
+            .join(' | '),
+          r.closingNotes ?? '',
+        ]);
+        return {
+          isCsv: true,
+          filename: `cobros-cierres-caja-${range.fromYmd}-al-${range.toYmd}.csv`,
+          csvData: buildUtf8BomCsv(
+            [
+              'Fecha cierre',
+              'Abrió',
+              'Cerró',
+              'Esperado C$',
+              'Contado C$',
+              'Diferencia C$',
+              'Esperado US$',
+              'Contado US$',
+              'Diferencia US$',
+              'Desglose por unidad',
+              'Notas',
+            ],
+            rows,
+          ),
+        };
+      }
       const rows = data.map((r) => [
         r.closedDate ?? '',
         r.openedByName ?? '',

@@ -28,6 +28,10 @@ export class GenerateMonthlyChargesDto {
     message: 'El período debe tener formato YYYY-MM (por ejemplo, 2026-03).',
   })
   period: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }
 
 export class GenerateEnrollmentChargesDto {
@@ -36,6 +40,10 @@ export class GenerateEnrollmentChargesDto {
   @Min(2000, { message: 'El año lectivo mínimo es 2000.' })
   @Max(2100, { message: 'El año lectivo máximo es 2100.' })
   academicYear: number;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }
 
 export class CreateExtraChargeDto {
@@ -103,6 +111,10 @@ export class ListCobrosChargesQueryDto {
   businessId?: string;
 
   @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
+
+  @IsOptional()
   @IsUUID('4', { message: 'El identificador de alumno no es válido.' })
   studentId?: string;
 
@@ -160,6 +172,10 @@ export class StudentStatementQueryDto {
   @IsOptional()
   @IsString()
   businessId?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, {

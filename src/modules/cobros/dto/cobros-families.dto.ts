@@ -3,6 +3,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   MaxLength,
   Min,
@@ -32,6 +33,10 @@ export class CreateCobrosFamilyDto {
   @IsString({ message: 'Las notas deben ser texto.' })
   @MaxLength(1000, { message: 'Las notas no pueden superar 1000 caracteres.' })
   notes?: string | null;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }
 
 export class UpdateCobrosFamilyDto {
@@ -58,12 +63,20 @@ export class UpdateCobrosFamilyDto {
   @IsString({ message: 'Las notas deben ser texto.' })
   @MaxLength(1000, { message: 'Las notas no pueden superar 1000 caracteres.' })
   notes?: string | null;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }
 
 export class ListCobrosFamiliesQueryDto {
   @IsOptional()
   @IsString()
   businessId?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 
   @IsOptional()
   @IsString()

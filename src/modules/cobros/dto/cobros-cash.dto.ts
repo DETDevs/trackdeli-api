@@ -1,14 +1,17 @@
 import { Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsIn,
   IsInt,
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 import {
   COBROS_CASH_MOVEMENT_TYPES,
@@ -63,6 +66,15 @@ export class CreateCobrosCashMovementDto {
   @MinLength(1, { message: 'El motivo del movimiento es obligatorio.' })
   @MaxLength(500, { message: 'El motivo no puede superar 500 caracteres.' })
   reason: string;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string | null;
+
+  @IsOptional()
+  @IsBoolean({ message: 'general debe ser verdadero o falso.' })
+  general?: boolean;
 }
 
 export class CloseCobrosCashRegisterDto {

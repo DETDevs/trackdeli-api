@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   escapeLikePattern,
   PG_ACCENT_DST,
@@ -37,6 +38,7 @@ export function formatCobrosFamily(f: any) {
   return {
     id: f.id,
     businessId: f.businessId,
+    ...(f.unitId ? { unitId: f.unitId } : {}),
     tutorName: f.tutorName,
     tutorPhone: f.tutorPhone,
     tutorIdNumber: f.tutorIdNumber ?? null,
@@ -50,13 +52,23 @@ export function formatCobrosFamily(f: any) {
 
 @Injectable()
 export class CobrosFamiliesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly unitsService: CobrosUnitsService,
+  ) {}
 
   async findAll(businessId: string, query: ListCobrosFamiliesQueryDto) {
     const page = Math.max(1, Number(query.page ?? 1));
     const limit = Math.min(100, Math.max(1, Number(query.limit ?? 25)));
     const skip = (page - 1) * limit;
     const trimmedQ = query.q?.trim() ?? '';
+
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
+    const unitSqlFilter = query.unitId
+      ? Prisma.sql`AND f."unitId" = ${query.unitId}`
+      : Prisma.empty;
 
     const studentInclude = {
       students: {
@@ -86,6 +98,7 @@ export class CobrosFamiliesService {
         SELECT COUNT(*)::bigint AS total
         FROM cobros_families f
         WHERE f."businessId" = ${businessId}
+          ${unitSqlFilter}
           AND (
             translate(lower(f."tutorName"), ${PG_ACCENT_SRC}, ${PG_ACCENT_DST})
               LIKE translate(lower(${likePattern}), ${PG_ACCENT_SRC}, ${PG_ACCENT_DST}) ESCAPE '\\'
@@ -111,6 +124,7 @@ export class CobrosFamiliesService {
         SELECT f.id
         FROM cobros_families f
         WHERE f."businessId" = ${businessId}
+          ${unitSqlFilter}
           AND (
             translate(lower(f."tutorName"), ${PG_ACCENT_SRC}, ${PG_ACCENT_DST})
               LIKE translate(lower(${likePattern}), ${PG_ACCENT_SRC}, ${PG_ACCENT_DST}) ESCAPE '\\'
@@ -141,10 +155,14 @@ export class CobrosFamiliesService {
       };
     }
 
+    const where: Prisma.CobrosFamilyWhereInput = {
+      businessId,
+      ...(query.unitId ? { unitId: query.unitId } : {}),
+    };
     const [total, rows] = await Promise.all([
-      this.prisma.cobrosFamily.count({ where: { businessId } }),
+      this.prisma.cobrosFamily.count({ where }),
       this.prisma.cobrosFamily.findMany({
-        where: { businessId },
+        where,
         include: studentInclude,
         orderBy: [{ tutorName: 'asc' }, { createdAt: 'asc' }],
         skip,
@@ -171,9 +189,17 @@ export class CobrosFamiliesService {
       throw new BadRequestException('El teléfono del tutor es obligatorio.');
     }
 
+    const targetUnit = await this.unitsService.resolveTargetUnit(
+      businessId,
+      dto.unitId,
+      this.prisma,
+      { requireActive: true },
+    );
+
     const created = await this.prisma.cobrosFamily.create({
       data: {
         businessId,
+        unitId: targetUnit?.id ?? null,
         tutorName,
         tutorPhone,
         tutorIdNumber: dto.tutorIdNumber ? dto.tutorIdNumber.trim() || null : null,

@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   CreateCobrosGroupDto,
   ListCobrosGroupsQueryDto,
@@ -17,6 +18,7 @@ export function formatCobrosGroup(g: any) {
   return {
     id: g.id,
     businessId: g.businessId,
+    ...(g.unitId ? { unitId: g.unitId } : {}),
     name: g.name,
     level: g.level,
     sortOrder: Number(g.sortOrder ?? 0),
@@ -29,10 +31,17 @@ export function formatCobrosGroup(g: any) {
 
 @Injectable()
 export class CobrosGroupsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly unitsService: CobrosUnitsService,
+  ) {}
 
   async findAll(businessId: string, query: ListCobrosGroupsQueryDto) {
     const where: Prisma.CobrosGroupWhereInput = { businessId };
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+      where.unitId = query.unitId;
+    }
     if (query.isActive === 'true') where.isActive = true;
     else if (query.isActive === 'false') where.isActive = false;
 
@@ -89,9 +98,17 @@ export class CobrosGroupsService {
       sortOrder = (maxRow._max.sortOrder ?? -1) + 1;
     }
 
+    const targetUnit = await this.unitsService.resolveTargetUnit(
+      businessId,
+      dto.unitId,
+      this.prisma,
+      { requireActive: true },
+    );
+
     const created = await this.prisma.cobrosGroup.create({
       data: {
         businessId,
+        unitId: targetUnit?.id ?? null,
         name,
         level,
         sortOrder,

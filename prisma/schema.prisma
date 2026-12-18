@@ -411,6 +411,9 @@ model Business {
   // 382a - Lectura de facturas de compra con IA
   aiInvoiceScanEnabled           Boolean            @default(false)
   aiInvoiceScanDailyLimit        Int                @default(30)
+  // 388d - NEXOL Cobros multi-unidad (opt-in por negocio)
+  cobrosMultiUnitEnabled         Boolean            @default(false)
+  cobrosUnits                    CobrosUnit[]
   supplierProductCodes           SupplierProductCode[]
   aiInvoiceScans                 AiInvoiceScan[]
   warrantyCounter                PosWarrantyCounter?
@@ -4190,6 +4193,48 @@ model CobrosSettings {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// 388d — NEXOL COBROS: UNIDADES DE COBRO (OPT-IN POR NEGOCIO)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model CobrosUnit {
+  id                String                      @id @default(uuid())
+  businessId        String
+  business          Business                    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  code              String                      @db.VarChar(32)
+  name              String                      @db.VarChar(120)
+  verticalType      String                      @default("COLEGIO") @db.VarChar(20) // COLEGIO | AGUA | GENERICO
+  receiptTitle      String?                     @db.VarChar(180)
+  receiptAddress    String?                     @db.Text
+  receiptPhone      String?                     @db.VarChar(40)
+  receiptTaxId      String?                     @db.VarChar(60)
+  receiptPrefix     String                      @db.VarChar(10)
+  receiptFooter     String?                     @db.Text
+  lastReceiptNumber Int                         @default(0)
+  lastStudentNumber Int                         @default(0)
+  studentPrefix     String                      @default("A") @db.VarChar(10)
+  policyOverrides   Json?
+  isDefault         Boolean                     @default(false)
+  sortOrder         Int                         @default(0)
+  isActive          Boolean                     @default(true)
+  groups            CobrosGroup[]
+  plans             CobrosPlan[]
+  families          CobrosFamily[]
+  students          CobrosStudent[]
+  charges           CobrosCharge[]
+  payments          CobrosPayment[]
+  cashMovements     CobrosCashMovement[]
+  expenses          CobrosExpense[]
+  solvencyCertificates CobrosSolvencyCertificate[]
+  rollovers         CobrosSchoolYearRollover[]
+  createdAt         DateTime                    @default(now())
+  updatedAt         DateTime                    @updatedAt
+
+  @@unique([businessId, code])
+  @@index([businessId, isActive, sortOrder])
+  @@map("cobros_units")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // 361a — NEXOL COBROS: GRADOS, PLANES DE COBRO, FAMILIAS Y ALUMNOS
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -4197,6 +4242,8 @@ model CobrosGroup {
   id         String          @id @default(uuid())
   businessId String
   business   Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId     String?
+  unit       CobrosUnit?     @relation(fields: [unitId], references: [id], onDelete: Restrict)
   name       String          @db.VarChar(100)
   level      String          @db.VarChar(60)
   sortOrder  Int             @default(0)
@@ -4207,29 +4254,33 @@ model CobrosGroup {
 
   @@unique([businessId, name])
   @@index([businessId, isActive, sortOrder])
+  @@index([businessId, unitId, isActive])
   @@map("cobros_groups")
 }
 
 model CobrosPlan {
-  id           String    @id @default(uuid())
+  id           String         @id @default(uuid())
   businessId   String
-  business     Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  name         String    @db.VarChar(150)
+  business     Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId       String?
+  unit         CobrosUnit?    @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  name         String         @db.VarChar(150)
   academicYear Int
-  category     String    @db.VarChar(20) // ENROLLMENT | TUITION | OTHER
-  amount       Decimal   @db.Decimal(12, 2)
-  frequency    String    @db.VarChar(20) // MONTHLY | ONCE
+  category     String         @db.VarChar(20) // ENROLLMENT | TUITION | OTHER
+  amount       Decimal        @db.Decimal(12, 2)
+  frequency    String         @db.VarChar(20) // MONTHLY | ONCE
   dueDay       Int?
-  activeMonths Int[]     @default([])
+  activeMonths Int[]          @default([])
   dueDate      DateTime?
   groupIds     String[]       @default([])
   isActive     Boolean        @default(true)
   charges      CobrosCharge[]
   createdAt    DateTime       @default(now())
-  updatedAt    DateTime  @updatedAt
+  updatedAt    DateTime       @updatedAt
 
   @@index([businessId, academicYear, isActive])
   @@index([businessId, category])
+  @@index([businessId, unitId, academicYear])
   @@map("cobros_plans")
 }
 
@@ -4237,6 +4288,8 @@ model CobrosFamily {
   id            String          @id @default(uuid())
   businessId    String
   business      Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId        String?
+  unit          CobrosUnit?     @relation(fields: [unitId], references: [id], onDelete: Restrict)
   tutorName     String          @db.VarChar(150)
   tutorPhone    String          @db.VarChar(40)
   tutorIdNumber String?         @db.VarChar(40)
@@ -4247,6 +4300,7 @@ model CobrosFamily {
 
   @@index([businessId, tutorPhone])
   @@index([businessId, tutorName])
+  @@index([businessId, unitId])
   @@map("cobros_families")
 }
 
@@ -4259,35 +4313,38 @@ model CobrosStudentCounter {
 }
 
 model CobrosStudent {
-  id               String       @id @default(uuid())
-  businessId       String
-  business         Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  code             String       @db.VarChar(32)
-  fullName         String       @db.VarChar(160)
-  groupId          String
-  group            CobrosGroup  @relation(fields: [groupId], references: [id], onDelete: Restrict)
-  section          String?      @db.VarChar(20)
-  familyId         String
-  family           CobrosFamily @relation(fields: [familyId], references: [id], onDelete: Restrict)
-  status           String       @default("ACTIVE") @db.VarChar(20) // ACTIVE | WITHDRAWN | GRADUATED | SUSPENDED
-  enrolledAt       DateTime     @default(now())
-  withdrawnAt      DateTime?
-  scholarshipType  String?      @db.VarChar(20) // PERCENT | FIXED | null
-  scholarshipValue Decimal?     @db.Decimal(12, 2)
-  scholarshipNote  String?      @db.Text
-  creditBalance    Decimal      @default(0) @db.Decimal(12, 2)
-  notes            String?                     @db.Text
-  charges          CobrosCharge[]
-  payments         CobrosPayment[]
+  id                   String                      @id @default(uuid())
+  businessId           String
+  business             Business                    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId               String?
+  unit                 CobrosUnit?                 @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  code                 String                      @db.VarChar(32)
+  fullName             String                      @db.VarChar(160)
+  groupId              String
+  group                CobrosGroup                 @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  section              String?                     @db.VarChar(20)
+  familyId             String
+  family               CobrosFamily                @relation(fields: [familyId], references: [id], onDelete: Restrict)
+  status               String                      @default("ACTIVE") @db.VarChar(20) // ACTIVE | WITHDRAWN | GRADUATED | SUSPENDED
+  enrolledAt           DateTime                    @default(now())
+  withdrawnAt          DateTime?
+  scholarshipType      String?                     @db.VarChar(20) // PERCENT | FIXED | null
+  scholarshipValue     Decimal?                    @db.Decimal(12, 2)
+  scholarshipNote      String?                     @db.Text
+  creditBalance        Decimal                     @default(0) @db.Decimal(12, 2)
+  notes                String?                     @db.Text
+  charges              CobrosCharge[]
+  payments             CobrosPayment[]
   solvencyCertificates CobrosSolvencyCertificate[]
-  createdAt        DateTime                    @default(now())
-  updatedAt        DateTime       @updatedAt
+  createdAt            DateTime                    @default(now())
+  updatedAt            DateTime                    @updatedAt
 
   @@unique([businessId, code])
   @@index([businessId, fullName])
   @@index([businessId, familyId])
   @@index([businessId, groupId, status])
   @@index([businessId, status])
+  @@index([businessId, unitId, status])
   @@map("cobros_students")
 }
 
@@ -4299,6 +4356,8 @@ model CobrosCharge {
   id               String        @id @default(uuid())
   businessId       String
   business         Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId           String?
+  unit             CobrosUnit?   @relation(fields: [unitId], references: [id], onDelete: Restrict)
   studentId        String
   student          CobrosStudent @relation(fields: [studentId], references: [id], onDelete: Restrict)
   planId           String?
@@ -4344,6 +4403,7 @@ model CobrosCharge {
   @@index([businessId, studentId, status])
   @@index([businessId, periodKey])
   @@index([businessId, category])
+  @@index([businessId, unitId, status, dueDate])
   @@map("cobros_charges")
 }
 
@@ -4386,6 +4446,8 @@ model CobrosCashRegister {
 model CobrosCashMovement {
   id            String             @id @default(uuid())
   businessId    String
+  unitId        String?
+  unit          CobrosUnit?        @relation(fields: [unitId], references: [id], onDelete: Restrict)
   registerId    String
   register      CobrosCashRegister @relation(fields: [registerId], references: [id], onDelete: Cascade)
   type          String             @db.VarChar(10) // IN | OUT
@@ -4400,6 +4462,7 @@ model CobrosCashMovement {
 
   @@index([registerId, createdAt])
   @@index([businessId, createdAt])
+  @@index([businessId, unitId])
   @@map("cobros_cash_movements")
 }
 
@@ -4415,6 +4478,8 @@ model CobrosPayment {
   id                   String                    @id @default(uuid())
   businessId           String
   business             Business                  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId               String?
+  unit                 CobrosUnit?               @relation(fields: [unitId], references: [id], onDelete: Restrict)
   studentId            String
   student              CobrosStudent             @relation(fields: [studentId], references: [id], onDelete: Restrict)
   registerId           String
@@ -4443,6 +4508,7 @@ model CobrosPayment {
   @@unique([businessId, receiptNumber])
   @@index([businessId, collectedAt])
   @@index([businessId, studentId, collectedAt])
+  @@index([businessId, unitId, collectedAt])
   @@index([registerId, status])
   @@map("cobros_payments")
 }
@@ -4487,6 +4553,8 @@ model CobrosSolvencyCertificate {
   id           String        @id @default(uuid())
   businessId   String
   business     Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId       String?
+  unit         CobrosUnit?   @relation(fields: [unitId], references: [id], onDelete: Restrict)
   studentId    String
   student      CobrosStudent @relation(fields: [studentId], references: [id], onDelete: Restrict)
   number       String        @db.VarChar(40)
@@ -4507,6 +4575,7 @@ model CobrosSolvencyCertificate {
 
   @@unique([businessId, number])
   @@index([businessId, studentId, issuedAt])
+  @@index([businessId, unitId])
   @@map("cobros_solvency_certificates")
 }
 
@@ -4547,6 +4616,8 @@ model CobrosExpense {
   id               String                @id @default(uuid())
   businessId       String
   business         Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId           String?
+  unit             CobrosUnit?           @relation(fields: [unitId], references: [id], onDelete: Restrict)
   date             DateTime
   categoryId       String
   category         CobrosExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
@@ -4571,26 +4642,30 @@ model CobrosExpense {
 
   @@index([businessId, date, status])
   @@index([businessId, categoryId, status])
+  @@index([businessId, unitId, date])
   @@index([registerId])
   @@map("cobros_expenses")
 }
 
 model CobrosSchoolYearRollover {
-  id                     String   @id @default(uuid())
+  id                     String      @id @default(uuid())
   businessId             String
-  business               Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  business               Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId                 String?
+  unit                   CobrosUnit? @relation(fields: [unitId], references: [id], onDelete: Restrict)
   fromYear               Int
   toYear                 Int
   mapping                Json
-  movedCount             Int      @default(0)
-  graduatedCount         Int      @default(0)
-  enrollmentCreatedCount Int      @default(0)
-  appliedById            String   @db.VarChar(100)
-  appliedByName          String?  @db.VarChar(120)
-  appliedAt              DateTime @default(now())
+  movedCount             Int         @default(0)
+  graduatedCount         Int         @default(0)
+  enrollmentCreatedCount Int         @default(0)
+  appliedById            String      @db.VarChar(100)
+  appliedByName          String?     @db.VarChar(120)
+  appliedAt              DateTime    @default(now())
 
   @@unique([businessId, toYear])
   @@index([businessId, appliedAt])
+  @@index([businessId, unitId])
   @@map("cobros_school_year_rollovers")
 }
 

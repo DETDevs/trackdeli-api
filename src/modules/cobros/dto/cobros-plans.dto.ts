@@ -8,6 +8,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   MaxLength,
   Min,
@@ -75,6 +76,10 @@ export class CreateCobrosPlanDto {
   @IsArray({ message: 'groupIds debe ser un arreglo de identificadores de grados.' })
   @IsString({ each: true })
   groupIds?: string[];
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }
 
 export class UpdateCobrosPlanDto {
@@ -165,6 +170,10 @@ export class ListCobrosPlansQueryDto {
   @IsOptional()
   @IsBooleanString()
   isActive?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }
 
 export class CopyCobrosPlansYearDto {
@@ -186,4 +195,8 @@ export class CopyCobrosPlansYearDto {
   @Min(-90, { message: 'adjustPercent no puede ser menor a -90 %.' })
   @Max(500, { message: 'adjustPercent no puede ser mayor a 500 %.' })
   adjustPercent?: number;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }

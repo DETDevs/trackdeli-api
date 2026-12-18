@@ -10,6 +10,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
 import { ExchangeRateService } from '../pos/exchange-rate/exchange-rate.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   formatDateInTimezone,
@@ -50,6 +51,7 @@ function formatExpense(e: any) {
   return {
     id: e.id,
     businessId: e.businessId,
+    ...(e.unitId ? { unitId: e.unitId } : {}),
     date: formatDateInTimezone(e.date, DEFAULT_BUSINESS_TIMEZONE),
     dateIso: e.date,
     categoryId: e.categoryId,
@@ -82,6 +84,7 @@ export class CobrosExpensesService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     private readonly exchangeRateService: ExchangeRateService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
 
   private async resolveActorName(actor: JwtPayload): Promise<string | null> {
@@ -227,6 +230,10 @@ export class CobrosExpensesService {
     const limit = Math.min(100, Math.max(1, Number(query.limit ?? 25)));
     const skip = (page - 1) * limit;
 
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
+
     if (query.categoryId) {
       const cat = await this.prisma.cobrosExpenseCategory.findFirst({
         where: { id: query.categoryId, businessId },
@@ -240,6 +247,7 @@ export class CobrosExpensesService {
     }
 
     const where: Prisma.CobrosExpenseWhereInput = { businessId };
+    if (query.unitId) where.unitId = query.unitId;
     if (query.categoryId) where.categoryId = query.categoryId;
     if (query.method) where.method = query.method;
     if (query.currency) where.currency = query.currency;
@@ -289,6 +297,37 @@ export class CobrosExpensesService {
       throw new BadRequestException(
         'Solo los gastos en efectivo (method: CASH) pueden registrarse como salida de caja.',
       );
+    }
+
+    const multiUnitState = await this.unitsService.getBusinessMultiUnitState(businessId);
+    let resolvedUnitId: string | null = null;
+    if (multiUnitState.enabled) {
+      if (dto.unitId && dto.general) {
+        throw new BadRequestException(
+          'Indicá una unidad específica o marcá el gasto como General, no ambos a la vez.',
+        );
+      }
+      if (!dto.unitId && !dto.general) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COBROS_UNIT_REQUIRED',
+          message:
+            'En un negocio con varias unidades debés indicar a qué unidad pertenece el gasto o marcarlo como General.',
+        });
+      }
+      if (dto.unitId) {
+        const u = await this.unitsService.validateUnitBelongsToBusiness(
+          businessId,
+          dto.unitId,
+          this.prisma,
+          { requireActive: true },
+        );
+        resolvedUnitId = u.id;
+      }
+    } else if (dto.unitId) {
+      const u = await this.unitsService.validateUnitBelongsToBusiness(businessId, dto.unitId);
+      resolvedUnitId = u.id;
     }
 
     const category = await this.prisma.cobrosExpenseCategory.findFirst({
@@ -342,6 +381,7 @@ export class CobrosExpensesService {
       const expense = await tx.cobrosExpense.create({
         data: {
           businessId,
+          unitId: resolvedUnitId,
           date: dateUtc,
           categoryId: category.id,
           description,
@@ -366,6 +406,7 @@ export class CobrosExpensesService {
         await tx.cobrosCashMovement.create({
           data: {
             businessId,
+            unitId: resolvedUnitId,
             registerId,
             type: 'OUT',
             currency,
@@ -467,6 +508,7 @@ export class CobrosExpensesService {
           await tx.cobrosCashMovement.create({
             data: {
               businessId,
+              unitId: existing.unitId ?? null,
               registerId: existing.registerId,
               type: 'IN',
               currency: existing.currency,

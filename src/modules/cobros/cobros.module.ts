@@ -7,6 +7,7 @@ import { ExchangeRateModule } from '../pos/exchange-rate/exchange-rate.module';
 import { CobrosGuard } from '../../common/guards/cobros.guard';
 import { CobrosController } from './cobros.controller';
 import { CobrosSettingsService } from './cobros-settings.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import { CobrosGroupsService } from './cobros-groups.service';
 import { CobrosPlansService } from './cobros-plans.service';
 import { CobrosFamiliesService } from './cobros-families.service';
@@ -34,6 +35,7 @@ import { CobrosStudentsImportService } from './cobros-students-import.service';
   providers: [
     CobrosGuard,
     CobrosSettingsService,
+    CobrosUnitsService,
     CobrosGroupsService,
     CobrosPlansService,
     CobrosFamiliesService,
@@ -52,6 +54,7 @@ import { CobrosStudentsImportService } from './cobros-students-import.service';
   exports: [
     CobrosGuard,
     CobrosSettingsService,
+    CobrosUnitsService,
     CobrosGroupsService,
     CobrosPlansService,
     CobrosFamiliesService,

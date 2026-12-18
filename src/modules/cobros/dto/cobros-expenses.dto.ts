@@ -93,6 +93,15 @@ export class CreateCobrosExpenseDto {
   @IsOptional()
   @IsBoolean({ message: 'fromCashRegister debe ser verdadero o falso.' })
   fromCashRegister?: boolean;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null)
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string | null;
+
+  @IsOptional()
+  @IsBoolean({ message: 'general debe ser verdadero o falso.' })
+  general?: boolean;
 }
 
 export class VoidCobrosExpenseDto {
@@ -106,6 +115,10 @@ export class ListCobrosExpensesQueryDto {
   @IsOptional()
   @IsString()
   businessId?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'unitId debe ser un UUID válido.' })
+  unitId?: string;
 
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from debe tener formato YYYY-MM-DD.' })

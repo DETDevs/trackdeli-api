@@ -61,6 +61,11 @@ export function formatStudentCode(num: number): string {
   return `${COBROS_STUDENT_CODE_PREFIX}-${String(num).padStart(4, '0')}`;
 }
 
+export function formatUnitStudentCode(prefix: string, num: number): string {
+  const cleanPrefix = (prefix || COBROS_STUDENT_CODE_PREFIX).trim().toUpperCase();
+  return `${cleanPrefix}-${String(num).padStart(4, '0')}`;
+}
+
 /**
  * Escapa comodines de LIKE (`\`, `%`, `_`) para búsquedas seguras parametrizadas con `ESCAPE '\'`.
  */

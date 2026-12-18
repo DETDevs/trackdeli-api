@@ -16,6 +16,10 @@ export class CobrosDateRangeReportQueryDto {
   businessId?: string;
 
   @IsOptional()
+  @IsUUID('4', { message: 'unitId debe ser un UUID válido.' })
+  unitId?: string;
+
+  @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from debe tener formato YYYY-MM-DD.' })
   from?: string;
 
@@ -32,6 +36,10 @@ export class CobrosArrearsReportQueryDto {
   @IsOptional()
   @IsString()
   businessId?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'unitId debe ser un UUID válido.' })
+  unitId?: string;
 
   @IsOptional()
   @IsUUID('4', { message: 'groupId debe ser un UUID válido.' })

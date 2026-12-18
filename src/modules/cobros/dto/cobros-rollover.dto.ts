@@ -46,6 +46,10 @@ export class PreviewSchoolYearRolloverDto {
   @ValidateNested({ each: true })
   @Type(() => RolloverGroupMappingItemDto)
   mapping: RolloverGroupMappingItemDto[];
+
+  @IsOptional()
+  @IsUUID('4', { message: 'unitId debe ser un UUID válido.' })
+  unitId?: string;
 }
 
 export class ApplySchoolYearRolloverDto extends PreviewSchoolYearRolloverDto {
