@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   formatDateInTimezone,
   formatYearMonthDay,
@@ -58,6 +59,7 @@ export function formatCobrosPlan(
   return {
     id: plan.id,
     businessId: plan.businessId,
+    ...(plan.unitId ? { unitId: plan.unitId } : {}),
     name: plan.name,
     academicYear: Number(plan.academicYear),
     category: plan.category,
@@ -80,7 +82,10 @@ export function formatCobrosPlan(
 
 @Injectable()
 export class CobrosPlansService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly unitsService: CobrosUnitsService,
+  ) {}
 
   private async validateGroupIdsBelongToBusiness(
     businessId: string,
@@ -163,6 +168,10 @@ export class CobrosPlansService {
 
   async findAll(businessId: string, query: ListCobrosPlansQueryDto) {
     const where: Prisma.CobrosPlanWhereInput = { businessId };
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+      where.unitId = query.unitId;
+    }
     if (query.academicYear !== undefined) {
       where.academicYear = Number(query.academicYear);
     }
@@ -220,6 +229,13 @@ export class CobrosPlansService {
       dueDate: parsedDueDate,
     });
 
+    const targetUnit = await this.unitsService.resolveTargetUnit(
+      businessId,
+      dto.unitId,
+      this.prisma,
+      { requireActive: true },
+    );
+
     const cleanGroupIds = await this.validateGroupIdsBelongToBusiness(
       businessId,
       dto.groupIds || [],
@@ -228,6 +244,7 @@ export class CobrosPlansService {
     const created = await this.prisma.cobrosPlan.create({
       data: {
         businessId,
+        unitId: targetUnit?.id ?? null,
         name,
         academicYear: dto.academicYear,
         category: dto.category,
@@ -337,14 +354,27 @@ export class CobrosPlansService {
       throw new BadRequestException('El porcentaje de ajuste genera un monto inválido.');
     }
 
+    if (dto.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, dto.unitId);
+    }
+
     const [sourcePlans, existingTargetPlans, groups] = await Promise.all([
       this.prisma.cobrosPlan.findMany({
-        where: { businessId, academicYear: dto.fromYear, isActive: true },
+        where: {
+          businessId,
+          academicYear: dto.fromYear,
+          isActive: true,
+          ...(dto.unitId ? { unitId: dto.unitId } : {}),
+        },
         orderBy: [{ category: 'asc' }, { name: 'asc' }],
       }),
       this.prisma.cobrosPlan.findMany({
-        where: { businessId, academicYear: dto.toYear },
-        select: { id: true, name: true },
+        where: {
+          businessId,
+          academicYear: dto.toYear,
+          ...(dto.unitId ? { unitId: dto.unitId } : {}),
+        },
+        select: { id: true, name: true, unitId: true },
       }),
       this.prisma.cobrosGroup.findMany({
         where: { businessId },
@@ -409,6 +439,7 @@ export class CobrosPlansService {
         const newPlan = await tx.cobrosPlan.create({
           data: {
             businessId,
+            unitId: plan.unitId ?? null,
             name: replacedName,
             academicYear: dto.toYear,
             category: plan.category,

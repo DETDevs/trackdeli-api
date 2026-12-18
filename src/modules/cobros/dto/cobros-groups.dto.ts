@@ -5,6 +5,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUUID,
   MaxLength,
   Min,
 } from 'class-validator';
@@ -29,6 +30,9 @@ export class CreateCobrosGroupDto {
   @IsInt({ message: 'El orden debe ser un número entero.' })
   @Min(0, { message: 'El orden no puede ser negativo.' })
   sortOrder?: number;
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }
 
 export class UpdateCobrosGroupDto {
@@ -67,4 +71,8 @@ export class ListCobrosGroupsQueryDto {
   @IsOptional()
   @IsString()
   level?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 }

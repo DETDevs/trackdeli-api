@@ -98,6 +98,7 @@ import { ClientVersionService } from '../client-version/client-version.service';
 import { PushService } from '../pos/push/push.service';
 import { PushCategory } from '../pos/push/push.constants';
 import { BroadcastPushDto } from '../pos/push/dto/broadcast-push.dto';
+import { CobrosUnitsService } from '../cobros/cobros-units.service';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   formatDateInTimezone,
@@ -118,6 +119,7 @@ export class SuperAdminService {
     private readonly pushService: PushService,
     private readonly commercialService: CommercialService,
     private readonly sharedCatalogService: SharedCatalogService,
+    private readonly cobrosUnitsService: CobrosUnitsService,
   ) { }
 
   private async fetchEnrichedBusinesses(now: Date = new Date()) {
@@ -568,6 +570,7 @@ export class SuperAdminService {
         warrantyMaxReplacementsPerUnit: (b as any).warrantyMaxReplacementsPerUnit ?? null,
         warrantyLimitAction: (b as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
         aiInvoiceScanEnabled: Boolean((b as any).aiInvoiceScanEnabled),
+        cobrosMultiUnitEnabled: Boolean((b as any).cobrosMultiUnitEnabled),
         aiInvoiceScanDailyLimit: Number((b as any).aiInvoiceScanDailyLimit ?? 30),
         deliveryChannelEnabled: b.deliveryChannelEnabled,
         pedidosYaChannelEnabled: b.pedidosYaChannelEnabled,
@@ -1754,6 +1757,7 @@ export class SuperAdminService {
       warrantyMaxReplacementsPerUnit: (business as any).warrantyMaxReplacementsPerUnit ?? null,
       warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
+      cobrosMultiUnitEnabled: Boolean((business as any).cobrosMultiUnitEnabled),
       aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
       deliveryChannelEnabled: business.deliveryChannelEnabled,
       pedidosYaChannelEnabled: business.pedidosYaChannelEnabled,
@@ -3465,9 +3469,12 @@ export class SuperAdminService {
       }
     }
 
-    const updated = await this.prisma.business.update({
-      where: { id },
-      data: {
+    const previousCobrosMultiUnit = Boolean((business as any).cobrosMultiUnitEnabled);
+    const cobrosMultiUnitChanged =
+      dto.cobrosMultiUnitEnabled !== undefined &&
+      dto.cobrosMultiUnitEnabled !== previousCobrosMultiUnit;
+
+    const updateBusinessData = {
         ...(dto.name !== undefined && { name: dto.name }),
         ...(dto.type !== undefined && { type: dto.type }),
         ...(dto.industryId !== undefined && { industryId: dto.industryId }),
@@ -3518,6 +3525,9 @@ export class SuperAdminService {
         ...(dto.aiInvoiceScanDailyLimit !== undefined && {
           aiInvoiceScanDailyLimit: dto.aiInvoiceScanDailyLimit,
         }),
+        ...(dto.cobrosMultiUnitEnabled !== undefined && {
+          cobrosMultiUnitEnabled: dto.cobrosMultiUnitEnabled,
+        }),
         ...(dto.deliveryChannelEnabled !== undefined && { deliveryChannelEnabled: dto.deliveryChannelEnabled }),
         ...(dto.pedidosYaChannelEnabled !== undefined && { pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled }),
         ...(addressToUpdate !== undefined && { posAddress: addressToUpdate }),
@@ -3541,8 +3551,42 @@ export class SuperAdminService {
         }),
         ...(rawContactTaxId !== undefined && { contactTaxId: rawContactTaxId }),
         ...(rawContactNotes !== undefined && { contactNotes: rawContactNotes }),
-      },
-    });
+    };
+
+    const updated = cobrosMultiUnitChanged
+      ? await this.prisma.$transaction(async (tx) => {
+          if (dto.cobrosMultiUnitEnabled === false) {
+            await this.cobrosUnitsService.assertCanDeactivateMultiUnitInTx(tx, id);
+          }
+          const updatedRow = await tx.business.update({
+            where: { id },
+            data: updateBusinessData,
+          });
+          if (dto.cobrosMultiUnitEnabled === true) {
+            await this.cobrosUnitsService.activateMultiUnitInTx(tx, id);
+          }
+          await this.auditService.record(
+            {
+              businessId: id,
+              userId: performedBy || 'system-superadmin',
+              userRole: UserRole.SUPERADMIN,
+              action: 'BUSINESS_COBROS_MULTI_UNIT_CHANGED',
+              entityType: 'Business',
+              entityId: id,
+              before: { cobrosMultiUnitEnabled: previousCobrosMultiUnit },
+              after: { cobrosMultiUnitEnabled: dto.cobrosMultiUnitEnabled },
+              reason: dto.cobrosMultiUnitEnabled
+                ? 'Activación de múltiples unidades de cobro (NEXOL Cobros)'
+                : 'Desactivación de múltiples unidades de cobro (NEXOL Cobros)',
+            },
+            tx,
+          );
+          return updatedRow;
+        })
+      : await this.prisma.business.update({
+          where: { id },
+          data: updateBusinessData,
+        });
 
     if (nextAccountType !== undefined && nextAccountType !== previousAccountType) {
       await this.auditService.record({

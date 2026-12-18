@@ -7,6 +7,7 @@ import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   formatDateInTimezone,
@@ -45,6 +46,7 @@ function formatCertificate(cert: any) {
   return {
     id: cert.id,
     businessId: cert.businessId,
+    ...(cert.unitId ? { unitId: cert.unitId } : {}),
     studentId: cert.studentId,
     number: cert.number,
     issuedAt: cert.issuedAt,
@@ -69,6 +71,7 @@ export class CobrosSolvencyService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
 
   private async allocateSolvencyNumber(
@@ -99,6 +102,7 @@ export class CobrosSolvencyService {
       where: { id: studentId, businessId },
       include: {
         business: { select: { name: true } },
+        unit: { select: { id: true, name: true, receiptTitle: true } },
         group: { select: { id: true, name: true, level: true } },
         family: { select: { id: true, tutorName: true, tutorPhone: true } },
       },
@@ -233,6 +237,7 @@ export class CobrosSolvencyService {
       const created = await tx.cobrosSolvencyCertificate.create({
         data: {
           businessId,
+          unitId: student.unitId ?? null,
           studentId: student.id,
           number,
           issuedAt: new Date(),
@@ -240,7 +245,11 @@ export class CobrosSolvencyService {
           issuedByName,
           validUntil: validUntilUtc,
           purpose: dto.purpose?.trim() || null,
-          businessName: student.business?.name || 'Centro Educativo',
+          businessName:
+            student.unit?.receiptTitle ||
+            student.unit?.name ||
+            student.business?.name ||
+            'Centro Educativo',
           studentName: student.fullName,
           studentCode: student.code,
           groupName: student.group?.name || '',
@@ -287,6 +296,10 @@ export class CobrosSolvencyService {
     const limit = Math.min(100, Math.max(1, Number(query.limit ?? 25)));
     const skip = (page - 1) * limit;
 
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
+
     if (query.studentId) {
       const exists = await this.prisma.cobrosStudent.findFirst({
         where: { id: query.studentId, businessId },
@@ -298,6 +311,7 @@ export class CobrosSolvencyService {
     }
 
     const where: Prisma.CobrosSolvencyCertificateWhereInput = { businessId };
+    if (query.unitId) where.unitId = query.unitId;
     if (query.studentId) where.studentId = query.studentId;
 
     const [total, rows] = await Promise.all([

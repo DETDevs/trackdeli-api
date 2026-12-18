@@ -32,8 +32,13 @@ export class CreateCobrosStudentDto {
   @MaxLength(160, { message: 'El nombre completo no puede superar 160 caracteres.' })
   fullName: string;
 
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
+
+  @IsOptional()
   @IsUUID('4', { message: 'El identificador de grado no es válido.' })
-  groupId: string;
+  groupId?: string;
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null)
@@ -199,6 +204,10 @@ export class ListCobrosStudentsQueryDto {
   @IsOptional()
   @IsString()
   businessId?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 
   @IsOptional()
   @IsString()

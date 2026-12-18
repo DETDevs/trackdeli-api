@@ -373,6 +373,35 @@ export class AuthService {
     const cobrosVertical = cobrosEnabled
       ? (productsMap.COBROS?.cobrosVertical ?? null)
       : null;
+    const cobrosMultiUnitEnabled = Boolean((b as any).cobrosMultiUnitEnabled);
+    const cobrosUnits =
+      cobrosEnabled && cobrosMultiUnitEnabled
+        ? (
+            await this.prisma.cobrosUnit.findMany({
+              where: { businessId: b.id, isActive: true },
+              orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                verticalType: true,
+                receiptPrefix: true,
+                studentPrefix: true,
+                isDefault: true,
+                sortOrder: true,
+              },
+            })
+          ).map((u) => ({
+            id: u.id,
+            code: u.code,
+            name: u.name,
+            verticalType: u.verticalType,
+            receiptPrefix: u.receiptPrefix,
+            studentPrefix: u.studentPrefix || 'A',
+            isDefault: Boolean(u.isDefault),
+            sortOrder: Number(u.sortOrder ?? 0),
+          }))
+        : [];
 
     return {
       businessData: {
@@ -396,6 +425,8 @@ export class AuthService {
         activeProducts,
         cobrosEnabled,
         cobrosVertical,
+        cobrosMultiUnitEnabled,
+        cobrosUnits,
         taxId: b.taxId ?? null,
         billing_anchor_day: billing.billing_anchor_day,
         current_period_start: billing.current_period_start,

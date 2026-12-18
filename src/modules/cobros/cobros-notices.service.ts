@@ -3,6 +3,7 @@ import { Prisma, UserRole } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   addDaysToDateStr,
   DEFAULT_BUSINESS_TIMEZONE,
@@ -25,13 +26,21 @@ export interface CobrosNoticeItem {
 
 @Injectable()
 export class CobrosNoticesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly unitsService: CobrosUnitsService,
+  ) {}
 
   /**
    * Calcula los avisos internos del sistema al vuelo (sin WhatsApp, correo ni push)
    * y filtra los que el usuario actual ya descartó hoy en Managua.
    */
-  async getNotices(businessId: string, actor: JwtPayload) {
+  async getNotices(businessId: string, actor: JwtPayload, unitId?: string) {
+    if (unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, unitId);
+    }
+    const unitClauseC = unitId ? Prisma.sql`AND c."unitId" = ${unitId}` : Prisma.empty;
+    const unitClauseS = unitId ? Prisma.sql`AND s."unitId" = ${unitId}` : Prisma.empty;
     const now = new Date();
     const todayYmd = formatDateInTimezone(now, DEFAULT_BUSINESS_TIMEZONE);
     const todayStartUtc = parseLocalDateToUtc(todayYmd, '00:00:00.000');
@@ -71,6 +80,7 @@ export class CobrosNoticesService {
       this.prisma.cobrosCharge.count({
         where: {
           businessId,
+          ...(unitId ? { unitId } : {}),
           status: { in: ['PENDING', 'PARTIAL'] },
           dueDate: { gte: todayStartUtc, lte: in3DaysEndUtc },
         },
@@ -83,6 +93,7 @@ export class CobrosNoticesService {
           AND c."status" IN ('PENDING', 'PARTIAL')
           AND c."graceEndsAt" >= ${minus7DaysStartUtc}
           AND c."graceEndsAt" < ${todayStartUtc}
+          ${unitClauseC}
       `),
       // 3. Caja abierta desde un día anterior
       this.prisma.cobrosCashRegister.findFirst({
@@ -95,6 +106,7 @@ export class CobrosNoticesService {
         FROM "cobros_students" s
         INNER JOIN "cobros_plans" p
           ON p."businessId" = s."businessId"
+         AND COALESCE(p."unitId", '') = COALESCE(s."unitId", '')
          AND p."academicYear" = ${currentYear}
          AND p."frequency" = 'MONTHLY'
          AND p."isActive" = true
@@ -108,6 +120,7 @@ export class CobrosNoticesService {
         WHERE s."businessId" = ${businessId}
           AND s."status" = 'ACTIVE'
           AND c.id IS NULL
+          ${unitClauseS}
       `),
       // 5. Tasa de cambio del negocio
       this.prisma.posExchangeRate.findFirst({
@@ -120,6 +133,7 @@ export class CobrosNoticesService {
         ? this.prisma.cobrosPayment.count({
             where: {
               businessId,
+              ...(unitId ? { unitId } : {}),
               status: 'VOIDED',
               voidedAt: { gte: todayStartUtc, lte: todayEndUtc },
             },

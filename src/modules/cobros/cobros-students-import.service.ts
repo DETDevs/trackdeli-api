@@ -17,6 +17,7 @@ import {
   COBROS_STUDENTS_TEMPLATE_HEADERS,
   escapeLikePattern,
   formatStudentCode,
+  formatUnitStudentCode,
   normalizeCobrosPhone,
   normalizeCobrosText,
   PG_ACCENT_DST,
@@ -30,6 +31,7 @@ import {
 } from '../../common/utils/date.util';
 import { buildUtf8BomCsv } from './cobros-csv.util';
 import { CobrosChargesService } from './cobros-charges.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   ExportCobrosStudentsQueryDto,
   ImportCobrosFileQueryDto,
@@ -294,6 +296,7 @@ export class CobrosStudentsImportService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     private readonly chargesService: CobrosChargesService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
 
   /**
@@ -314,14 +317,29 @@ export class CobrosStudentsImportService {
       );
     }
 
+    const targetUnit = await this.unitsService.resolveTargetUnit(
+      businessId,
+      dto.unitId,
+      this.prisma,
+      { requireActive: true },
+    );
+    const targetUnitId = targetUnit?.id ?? null;
+
     // 1. Precarga en memoria (3 consultas planas, cero N+1)
     const [activeGroups, existingFamilies, existingStudents] = await Promise.all([
       this.prisma.cobrosGroup.findMany({
-        where: { businessId, isActive: true },
+        where: {
+          businessId,
+          isActive: true,
+          ...(targetUnitId ? { unitId: targetUnitId } : {}),
+        },
         select: { id: true, name: true },
       }),
       this.prisma.cobrosFamily.findMany({
-        where: { businessId },
+        where: {
+          businessId,
+          ...(targetUnitId ? { unitId: targetUnitId } : {}),
+        },
         select: { id: true, tutorName: true, tutorPhone: true, tutorIdNumber: true },
         orderBy: [{ createdAt: 'asc' }],
       }),
@@ -640,18 +658,32 @@ export class CobrosStudentsImportService {
       return await this.prisma.$transaction(
         async (tx) => {
           // 3a. Bloquear contador de códigos con FOR UPDATE y reservar códigos automáticos necesarios
-          await tx.$executeRaw(Prisma.sql`
-            INSERT INTO "cobros_student_counters" ("businessId", "lastNumber")
-            VALUES (${businessId}, 0)
-            ON CONFLICT ("businessId") DO NOTHING
-          `);
+          let cursor = 0;
+          let unitStudentPrefix: string | null = null;
+          if (targetUnitId) {
+            const unitRows = await tx.$queryRaw<
+              Array<{ lastStudentNumber: number; studentPrefix: string }>
+            >(Prisma.sql`
+              SELECT "lastStudentNumber", "studentPrefix" FROM "cobros_units"
+              WHERE "id" = ${targetUnitId} AND "businessId" = ${businessId}
+              FOR UPDATE
+            `);
+            cursor = Number(unitRows[0]?.lastStudentNumber ?? 0);
+            unitStudentPrefix = unitRows[0]?.studentPrefix || 'A';
+          } else {
+            await tx.$executeRaw(Prisma.sql`
+              INSERT INTO "cobros_student_counters" ("businessId", "lastNumber")
+              VALUES (${businessId}, 0)
+              ON CONFLICT ("businessId") DO NOTHING
+            `);
 
-          const counterRows = await tx.$queryRaw<Array<{ lastNumber: number }>>(Prisma.sql`
-            SELECT "lastNumber" FROM "cobros_student_counters"
-            WHERE "businessId" = ${businessId}
-            FOR UPDATE
-          `);
-          let cursor = Number(counterRows[0]?.lastNumber ?? 0);
+            const counterRows = await tx.$queryRaw<Array<{ lastNumber: number }>>(Prisma.sql`
+              SELECT "lastNumber" FROM "cobros_student_counters"
+              WHERE "businessId" = ${businessId}
+              FOR UPDATE
+            `);
+            cursor = Number(counterRows[0]?.lastNumber ?? 0);
+          }
 
           const currentDbCodes = await tx.cobrosStudent.findMany({
             where: { businessId },
@@ -687,7 +719,9 @@ export class CobrosStudentsImportService {
               let candidate = '';
               for (let guard = 0; guard < 100000; guard++) {
                 cursor++;
-                candidate = formatStudentCode(cursor);
+                candidate = unitStudentPrefix
+                  ? formatUnitStudentCode(unitStudentPrefix, cursor)
+                  : formatStudentCode(cursor);
                 if (!occupiedCodes.has(candidate.toLowerCase())) {
                   occupiedCodes.add(candidate.toLowerCase());
                   break;
@@ -698,10 +732,17 @@ export class CobrosStudentsImportService {
           }
 
           if (needsAutoCount > 0) {
-            await tx.cobrosStudentCounter.update({
-              where: { businessId },
-              data: { lastNumber: cursor },
-            });
+            if (targetUnitId) {
+              await tx.cobrosUnit.update({
+                where: { id: targetUnitId },
+                data: { lastStudentNumber: cursor },
+              });
+            } else {
+              await tx.cobrosStudentCounter.update({
+                where: { businessId },
+                data: { lastNumber: cursor },
+              });
+            }
           }
 
           // 3b. Crear familias nuevas en bloque (createMany)
@@ -710,6 +751,7 @@ export class CobrosStudentsImportService {
             .map((f) => ({
               id: f.id,
               businessId,
+              unitId: targetUnitId,
               tutorName: f.tutorName,
               tutorPhone: f.tutorPhone,
               tutorIdNumber: f.tutorIdNumber,
@@ -724,6 +766,7 @@ export class CobrosStudentsImportService {
           const studentsToCreate = preparedValidRows.map((row, idx) => ({
             id: randomUUID(),
             businessId,
+            unitId: targetUnitId,
             code: assignedCodes[idx],
             fullName: row.fullName,
             groupId: row.groupId,
@@ -747,6 +790,7 @@ export class CobrosStudentsImportService {
                 businessId,
                 studentsToCreate.map((s) => ({
                   id: s.id,
+                  unitId: s.unitId,
                   groupId: s.groupId,
                   familyId: s.familyId,
                   status: s.status,
@@ -1181,6 +1225,7 @@ export class CobrosStudentsImportService {
       {
         dryRun: query.dryRun ?? true,
         generateCharges: query.generateCharges ?? false,
+        unitId: query.unitId,
         rows,
       },
       actor,
@@ -1298,6 +1343,10 @@ export class CobrosStudentsImportService {
     }
 
     const conditions: Prisma.Sql[] = [Prisma.sql`s."businessId" = ${businessId}`];
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+      conditions.push(Prisma.sql`s."unitId" = ${query.unitId}`);
+    }
     if (query.groupId) conditions.push(Prisma.sql`s."groupId" = ${query.groupId}`);
     if (query.familyId) conditions.push(Prisma.sql`s."familyId" = ${query.familyId}`);
     if (query.status) conditions.push(Prisma.sql`s."status" = ${query.status}`);

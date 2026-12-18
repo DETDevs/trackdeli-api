@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
 import { UpdateCobrosSettingsDto } from './dto/update-cobros-settings.dto';
+import { formatCobrosUnitSummary } from './cobros-units.service';
 
 function toNum(v: any, fallback = 0): number {
   if (v === null || v === undefined) return fallback;
@@ -66,12 +67,29 @@ export class CobrosSettingsService {
    * Si aún no existen, las crea con los valores por defecto la primera vez que se leen.
    */
   async getSettings(businessId: string) {
-    const row = await this.prisma.cobrosSettings.upsert({
-      where: { businessId },
-      create: { businessId },
-      update: {},
-    });
-    return this.formatSettings(row);
+    const [row, biz] = await Promise.all([
+      this.prisma.cobrosSettings.upsert({
+        where: { businessId },
+        create: { businessId },
+        update: {},
+      }),
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { cobrosMultiUnitEnabled: true },
+      }),
+    ]);
+    const cobrosMultiUnitEnabled = Boolean(biz?.cobrosMultiUnitEnabled);
+    const units = cobrosMultiUnitEnabled
+      ? await this.prisma.cobrosUnit.findMany({
+          where: { businessId, isActive: true },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        })
+      : [];
+    return {
+      ...this.formatSettings(row),
+      cobrosMultiUnitEnabled,
+      cobrosUnits: units.map(formatCobrosUnitSummary),
+    };
   }
 
   /**

@@ -9,6 +9,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { AuditService } from '../pos/audit/audit.service';
 import { ExchangeRateService } from '../pos/exchange-rate/exchange-rate.service';
+import { CobrosUnitsService } from './cobros-units.service';
 import {
   buildBusinessDateRange,
   DEFAULT_BUSINESS_TIMEZONE,
@@ -37,6 +38,7 @@ export class CobrosPaymentsService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     private readonly exchangeRateService: ExchangeRateService,
+    private readonly unitsService: CobrosUnitsService,
   ) {}
 
   private async resolveActorName(actor: JwtPayload): Promise<string | null> {
@@ -85,6 +87,20 @@ export class CobrosPaymentsService {
             cobrosSettings: {
               select: { receiptFooter: true, receiptPrefix: true },
             },
+          },
+        },
+        unit: {
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            verticalType: true,
+            receiptTitle: true,
+            receiptAddress: true,
+            receiptPhone: true,
+            receiptTaxId: true,
+            receiptPrefix: true,
+            receiptFooter: true,
           },
         },
         student: {
@@ -175,16 +191,28 @@ export class CobrosPaymentsService {
       tenders.reduce((acc, t) => acc + toCents(t.amountNio), 0),
     );
 
+    const unit = payment.unit ?? null;
     const receipt = {
       receiptNumber: payment.receiptNumber,
       status: payment.status,
       collectedAt: payment.collectedAt,
       collectedDate: formatDateInTimezone(payment.collectedAt, DEFAULT_BUSINESS_TIMEZONE),
+      ...(unit
+        ? {
+            unit: {
+              id: unit.id,
+              code: unit.code,
+              name: unit.name,
+              verticalType: unit.verticalType,
+              receiptPrefix: unit.receiptPrefix,
+            },
+          }
+        : {}),
       school: {
-        name: payment.business?.name || '',
-        address: payment.business?.posAddress ?? null,
-        phone: payment.business?.posPhone ?? null,
-        taxId: payment.business?.taxId ?? null,
+        name: unit?.receiptTitle || unit?.name || payment.business?.name || '',
+        address: unit?.receiptAddress ?? payment.business?.posAddress ?? null,
+        phone: unit?.receiptPhone ?? payment.business?.posPhone ?? null,
+        taxId: unit?.receiptTaxId ?? payment.business?.taxId ?? null,
       },
       cashier: {
         id: payment.receivedById,
@@ -213,12 +241,13 @@ export class CobrosPaymentsService {
         toCents(payment.student.creditBalance),
       ),
       notes: payment.notes ?? null,
-      footer: payment.business?.cobrosSettings?.receiptFooter ?? null,
+      footer: unit?.receiptFooter ?? payment.business?.cobrosSettings?.receiptFooter ?? null,
     };
 
     return {
       id: payment.id,
       businessId: payment.businessId,
+      ...(payment.unitId ? { unitId: payment.unitId } : {}),
       studentId: payment.studentId,
       registerId: payment.registerId,
       receiptNumber: payment.receiptNumber,
@@ -291,16 +320,58 @@ export class CobrosPaymentsService {
       );
     }
 
-    // 3. Cargar Políticas y tasa de cambio vigente del negocio
-    const [settings, rateInfo, actorName] = await Promise.all([
-      this.prisma.cobrosSettings.upsert({
-        where: { businessId },
-        create: { businessId },
-        update: {},
+    // 3. Verificar unidad de los cargos solicitados (un recibo pertenece a una sola unidad)
+    const [preStudent, preCharges, rateInfo, actorName] = await Promise.all([
+      this.prisma.cobrosStudent.findFirst({
+        where: { id: dto.studentId, businessId },
+        select: { id: true, unitId: true },
+      }),
+      this.prisma.cobrosCharge.findMany({
+        where: { businessId, id: { in: requestedChargeIds }, status: { not: 'VOIDED' } },
+        select: { id: true, studentId: true, unitId: true },
       }),
       this.exchangeRateService.getCurrentRate(businessId),
       this.resolveActorName(actor),
     ]);
+
+    if (!preStudent) {
+      throw new NotFoundException('El alumno indicado no existe en este negocio.');
+    }
+
+    const distinctChargeUnits = new Set(
+      preCharges.map((c) => c.unitId ?? null).filter((u) => u !== null),
+    );
+    if (distinctChargeUnits.size > 1) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_MIXED_UNITS_PAYMENT',
+        message:
+          'No podés cobrar cargos de distintas unidades en un mismo recibo. Generá un recibo por cada unidad.',
+      });
+    }
+    const studentUnitId = preStudent.unitId ?? null;
+    if (
+      studentUnitId !== null &&
+      preCharges.some((c) => c.unitId !== null && c.unitId !== studentUnitId)
+    ) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'COBROS_MIXED_UNITS_PAYMENT',
+        message:
+          'No podés cobrar cargos de distintas unidades en un mismo recibo. Generá un recibo por cada unidad.',
+      });
+    }
+
+    const paymentUnitId =
+      studentUnitId ?? (preCharges.find((c) => c.unitId)?.unitId ?? null);
+
+    // Cargar Políticas efectivas de la unidad (métodos de pago a nivel negocio + overrides de la unidad)
+    const settings = await this.unitsService.resolveEffectiveSettings(
+      businessId,
+      paymentUnitId,
+    );
 
     const exchangeRate = Number(rateInfo.rate);
 
@@ -641,17 +712,24 @@ export class CobrosPaymentsService {
         const changeNioCents = excessTo === 'CREDIT' ? 0 : excessCents;
         const toCreditBalanceNioCents = excessTo === 'CREDIT' ? excessCents : 0;
 
-        // Correlativo atómico de recibo
-        const receiptNumber = await this.allocateReceiptNumber(
-          tx,
-          businessId,
-          settings.receiptPrefix || 'REC',
-        );
+        // Correlativo atómico de recibo (por unidad si tiene unitId, o contador global del negocio)
+        const receiptNumber = paymentUnitId
+          ? await this.unitsService.allocateUnitReceiptNumber(
+              tx,
+              paymentUnitId,
+              settings.receiptPrefix || 'REC',
+            )
+          : await this.allocateReceiptNumber(
+              tx,
+              businessId,
+              settings.receiptPrefix || 'REC',
+            );
 
         // Crear pago, tenders y allocations
         const payment = await tx.cobrosPayment.create({
           data: {
             businessId,
+            unitId: paymentUnitId,
             studentId: student.id,
             registerId,
             receiptNumber,
@@ -778,6 +856,10 @@ export class CobrosPaymentsService {
     const limit = Math.min(100, Math.max(1, Number(query.limit ?? 25)));
     const skip = (page - 1) * limit;
 
+    if (query.unitId) {
+      await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId);
+    }
+
     if (query.studentId) {
       const exists = await this.prisma.cobrosStudent.findFirst({
         where: { id: query.studentId, businessId },
@@ -789,6 +871,7 @@ export class CobrosPaymentsService {
     }
 
     const where: Prisma.CobrosPaymentWhereInput = { businessId };
+    if (query.unitId) where.unitId = query.unitId;
     if (query.studentId) where.studentId = query.studentId;
     if (query.receivedById) where.receivedById = query.receivedById;
     if (query.status) where.status = query.status;
@@ -832,6 +915,7 @@ export class CobrosPaymentsService {
       data: rows.map((p) => ({
         id: p.id,
         businessId: p.businessId,
+        ...(p.unitId ? { unitId: p.unitId } : {}),
         studentId: p.studentId,
         registerId: p.registerId,
         receiptNumber: p.receiptNumber,
@@ -1066,6 +1150,7 @@ export class CobrosPaymentsService {
         await tx.cobrosCashMovement.create({
           data: {
             businessId,
+            unitId: payment.unitId ?? null,
             registerId: payment.registerId,
             type: 'OUT',
             currency: 'NIO',
@@ -1081,6 +1166,7 @@ export class CobrosPaymentsService {
         await tx.cobrosCashMovement.create({
           data: {
             businessId,
+            unitId: payment.unitId ?? null,
             registerId: payment.registerId,
             type: 'IN',
             currency: 'NIO',
@@ -1097,6 +1183,7 @@ export class CobrosPaymentsService {
         await tx.cobrosCashMovement.create({
           data: {
             businessId,
+            unitId: payment.unitId ?? null,
             registerId: payment.registerId,
             type: 'OUT',
             currency: 'USD',

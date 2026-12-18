@@ -39,6 +39,17 @@ export class TokenResponseDto {
       activeProducts?: BusinessProductType[];
       cobrosEnabled?: boolean;
       cobrosVertical?: string | null;
+      cobrosMultiUnitEnabled?: boolean;
+      cobrosUnits?: Array<{
+        id: string;
+        code: string;
+        name: string;
+        verticalType: string;
+        receiptPrefix: string;
+        studentPrefix: string;
+        isDefault: boolean;
+        sortOrder: number;
+      }>;
     } | null;
     salonProfile?: string | null;
     salonLabels?: any;

@@ -80,6 +80,10 @@ export class ImportCobrosStudentsDto {
   @IsBoolean({ message: 'generateCharges debe ser verdadero o falso.' })
   generateCharges?: boolean;
 
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
+
   @IsArray({ message: 'rows debe ser una lista de filas.' })
   @ArrayMinSize(1, { message: 'Debés enviar al menos una fila para importar.' })
   @ArrayMaxSize(COBROS_IMPORT_MAX_ROWS, {
@@ -94,6 +98,10 @@ export class ExportCobrosStudentsQueryDto {
   @IsOptional()
   @IsString()
   businessId?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 
   @IsOptional()
   @IsString()
@@ -145,6 +153,10 @@ export class ImportCobrosFileQueryDto {
   @IsOptional()
   @IsString()
   businessId?: string;
+
+  @IsOptional()
+  @IsUUID('4', { message: 'El identificador de unidad no es válido.' })
+  unitId?: string;
 
   @IsOptional()
   @Transform(parseOptionalQueryBoolean)
