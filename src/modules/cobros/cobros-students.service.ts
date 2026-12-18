@@ -403,6 +403,7 @@ export class CobrosStudentsService {
     const students = await this.prisma.cobrosStudent.findMany({
       where: { businessId, id: { in: ids } },
       include: {
+        unit: { select: { id: true, verticalType: true } },
         group: { select: { id: true, name: true, level: true, isActive: true } },
         family: {
           select: {
@@ -448,6 +449,7 @@ export class CobrosStudentsService {
     const student = await this.prisma.cobrosStudent.findFirst({
       where: { id, businessId },
       include: {
+        unit: { select: { id: true, verticalType: true } },
         group: { select: { id: true, name: true, level: true, isActive: true } },
         family: {
           select: {
@@ -553,13 +555,21 @@ export class CobrosStudentsService {
       { requireActive: true },
     );
 
-    if (explicitGroup && targetUnit && explicitGroup.unitId && explicitGroup.unitId !== targetUnit.id) {
+    const isNonSchoolUnit = Boolean(targetUnit && targetUnit.verticalType !== 'COLEGIO');
+
+    if (explicitGroup && targetUnit && explicitGroup.unitId !== targetUnit.id) {
       throw new BadRequestException(
-        'El grado indicado pertenece a otra unidad de cobro.',
+        isNonSchoolUnit
+          ? 'El grupo indicado pertenece a otra unidad de cobro.'
+          : 'El grado indicado pertenece a otra unidad de cobro.',
       );
     }
 
-    const isNonSchoolUnit = Boolean(targetUnit && targetUnit.verticalType !== 'COLEGIO');
+    if (explicitGroup && isNonSchoolUnit && !explicitGroup.isActive) {
+      throw new BadRequestException(
+        'El grupo indicado está inactivo. Elegí un grupo activo.',
+      );
+    }
 
     if (!explicitGroup && !isNonSchoolUnit) {
       throw new BadRequestException('El grado es obligatorio.');
@@ -783,6 +793,7 @@ export class CobrosStudentsService {
     const existing = await this.prisma.cobrosStudent.findFirst({
       where: { id, businessId },
       include: {
+        unit: { select: { id: true, verticalType: true } },
         group: { select: { id: true, name: true, level: true, isActive: true } },
         family: {
           select: {
@@ -815,16 +826,43 @@ export class CobrosStudentsService {
     }
 
     // Validar aislamiento de groupId y familyId si vienen en el PATCH
+    const existingIsNonSchool = Boolean(
+      existing.unit && existing.unit.verticalType !== 'COLEGIO',
+    );
     let nextGroup = existing.group;
-    if (dto.groupId !== undefined && dto.groupId !== existing.groupId) {
-      const foundGroup = await this.prisma.cobrosGroup.findFirst({
-        where: { id: dto.groupId, businessId },
-        select: { id: true, name: true, level: true, isActive: true },
-      });
-      if (!foundGroup) {
-        throw new NotFoundException('El grado indicado no existe en este negocio.');
+    let shouldAssignAutoGenericGroup = false;
+    if (dto.groupId !== undefined) {
+      if (dto.groupId === null || dto.groupId === '') {
+        if (!existingIsNonSchool || !existing.unitId) {
+          throw new BadRequestException('El grado es obligatorio.');
+        }
+        shouldAssignAutoGenericGroup = true;
+      } else if (dto.groupId !== existing.groupId) {
+        const foundGroup = await this.prisma.cobrosGroup.findFirst({
+          where: { id: dto.groupId, businessId },
+          select: { id: true, name: true, level: true, isActive: true, unitId: true },
+        });
+        if (!foundGroup) {
+          throw new NotFoundException(
+            existingIsNonSchool
+              ? 'El grupo indicado no existe en este negocio.'
+              : 'El grado indicado no existe en este negocio.',
+          );
+        }
+        if (existing.unitId && foundGroup.unitId !== existing.unitId) {
+          throw new BadRequestException(
+            existingIsNonSchool
+              ? 'El grupo indicado pertenece a otra unidad de cobro.'
+              : 'El grado indicado pertenece a otra unidad de cobro.',
+          );
+        }
+        if (existingIsNonSchool && !foundGroup.isActive) {
+          throw new BadRequestException(
+            'El grupo indicado está inactivo. Elegí un grupo activo.',
+          );
+        }
+        nextGroup = foundGroup;
       }
-      nextGroup = foundGroup;
     }
 
     if (dto.familyId !== undefined && dto.familyId !== existing.familyId) {
@@ -925,7 +963,7 @@ export class CobrosStudentsService {
       updateData.fullName = fullName;
     }
 
-    if (dto.groupId !== undefined) {
+    if (dto.groupId !== undefined && !shouldAssignAutoGenericGroup && dto.groupId) {
       updateData.groupId = dto.groupId;
     }
 
@@ -988,6 +1026,20 @@ export class CobrosStudentsService {
       dto.status !== undefined && dto.status !== existing.status;
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      if (shouldAssignAutoGenericGroup && existing.unitId) {
+        const autoGroup = await this.unitsService.ensureGenericUnitGroup(
+          tx,
+          businessId,
+          existing.unitId,
+        );
+        updateData.groupId = autoGroup.id;
+        nextGroup = {
+          id: autoGroup.id,
+          name: autoGroup.name,
+          level: autoGroup.level,
+          isActive: true,
+        };
+      }
       const student = await tx.cobrosStudent.update({
         where: { id: existing.id },
         data: updateData,
