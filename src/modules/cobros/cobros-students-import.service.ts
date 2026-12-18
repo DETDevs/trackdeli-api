@@ -31,7 +31,10 @@ import {
 } from '../../common/utils/date.util';
 import { buildUtf8BomCsv } from './cobros-csv.util';
 import { CobrosChargesService } from './cobros-charges.service';
-import { CobrosUnitsService } from './cobros-units.service';
+import {
+  COBROS_GENERIC_DEFAULT_GROUP_NAME,
+  CobrosUnitsService,
+} from './cobros-units.service';
 import {
   ExportCobrosStudentsQueryDto,
   ImportCobrosFileQueryDto,
@@ -87,6 +90,11 @@ const IMPORT_HEADER_SPECS: Record<string, HeaderColumnSpec> = {
     label: 'Teléfono del tutor',
     required: true,
   },
+  [normalizeCobrosText('Teléfono')]: {
+    field: 'tutorPhone',
+    label: 'Teléfono',
+    required: false,
+  },
   [normalizeCobrosText('Cédula del tutor')]: {
     field: 'tutorIdNumber',
     label: 'Cédula del tutor',
@@ -99,6 +107,14 @@ const IMPORT_HEADER_SPECS: Record<string, HeaderColumnSpec> = {
   },
   [normalizeCobrosText('Notas')]: { field: 'notes', label: 'Notas', required: false },
 };
+
+const COBROS_CLIENTS_TEMPLATE_HEADERS = [
+  'Código',
+  'Nombre completo',
+  'Teléfono',
+  'Fecha de ingreso',
+  'Notas',
+] as const;
 
 const REQUIRED_IMPORT_FIELDS: HeaderColumnSpec[] = Object.values(IMPORT_HEADER_SPECS).filter(
   (spec) => spec.required,
@@ -324,6 +340,7 @@ export class CobrosStudentsImportService {
       { requireActive: true },
     );
     const targetUnitId = targetUnit?.id ?? null;
+    const isGenericUnit = Boolean(targetUnit && targetUnit.verticalType !== 'COLEGIO');
 
     // 1. Precarga en memoria (3 consultas planas, cero N+1)
     const [activeGroups, existingFamilies, existingStudents] = await Promise.all([
@@ -345,9 +362,28 @@ export class CobrosStudentsImportService {
       }),
       this.prisma.cobrosStudent.findMany({
         where: { businessId },
-        select: { id: true, code: true, fullName: true, familyId: true, status: true },
+        select: { id: true, unitId: true, code: true, fullName: true, familyId: true, status: true },
       }),
     ]);
+
+    const existingGenericClientByName = new Map<string, string>();
+    if (isGenericUnit && targetUnitId) {
+      for (const st of existingStudents) {
+        if (st.unitId === targetUnitId && st.status === 'ACTIVE') {
+          const normName = normalizeCobrosText(st.fullName);
+          if (normName && !existingGenericClientByName.has(normName)) {
+            existingGenericClientByName.set(normName, st.code);
+          }
+        }
+      }
+    }
+    const existingGenericDefaultGroup = isGenericUnit
+      ? activeGroups.find(
+          (g) =>
+            normalizeCobrosText(g.name) ===
+            normalizeCobrosText(COBROS_GENERIC_DEFAULT_GROUP_NAME),
+        ) ?? activeGroups[0] ?? null
+      : null;
 
     // Índice de grados activos normalizados (detecta ambigüedad si 2 grados coinciden al normalizar)
     const groupsByNormName = new Map<string, Array<{ id: string; name: string }>>();
@@ -436,14 +472,31 @@ export class CobrosStudentsImportService {
 
       // Nombre completo
       if (!fullName) {
-        errors.push('El nombre completo del alumno es obligatorio.');
+        errors.push(
+          isGenericUnit
+            ? 'El nombre completo del cliente es obligatorio.'
+            : 'El nombre completo del alumno es obligatorio.',
+        );
       } else if (fullName.length > 160) {
         errors.push('El nombre completo no puede superar 160 caracteres.');
       }
 
-      // Grado (solo grados activos; error si no existe o si es ambiguo)
+      // Grado (en unidades no escolares no se exige: usa grupo automático "Capillas")
       let matchedGroup: { id: string; name: string } | null = null;
-      if (!groupName) {
+      if (isGenericUnit) {
+        if (groupName) {
+          const matches = groupsByNormName.get(normalizeCobrosText(groupName)) || [];
+          matchedGroup = matches[0] ?? existingGenericDefaultGroup ?? {
+            id: '__AUTO_GENERIC_GROUP__',
+            name: COBROS_GENERIC_DEFAULT_GROUP_NAME,
+          };
+        } else {
+          matchedGroup = existingGenericDefaultGroup ?? {
+            id: '__AUTO_GENERIC_GROUP__',
+            name: COBROS_GENERIC_DEFAULT_GROUP_NAME,
+          };
+        }
+      } else if (!groupName) {
         errors.push('El grado es obligatorio.');
       } else {
         const matches = groupsByNormName.get(normalizeCobrosText(groupName)) || [];
@@ -471,18 +524,25 @@ export class CobrosStudentsImportService {
         errors.push('Las notas no pueden superar 1000 caracteres.');
       }
 
-      // Tutor y teléfono normalizado
-      if (!tutorName) {
-        errors.push('El nombre del tutor es obligatorio.');
-      } else if (tutorName.length > 150) {
-        errors.push('El nombre del tutor no puede superar 150 caracteres.');
-      }
-
+      // Tutor y teléfono normalizado (en unidades no escolares son opcionales: responsable automático)
+      const effectiveTutorName = isGenericUnit ? tutorName || fullName : tutorName;
+      const effectiveTutorPhone = isGenericUnit ? tutorPhone || 'N/A' : tutorPhone;
       const normPhone = normalizeCobrosPhone(tutorPhone);
-      if (!tutorPhone || !normPhone) {
-        errors.push('El teléfono del tutor es obligatorio.');
-      } else if (tutorPhone.length > 40) {
-        errors.push('El teléfono del tutor no puede superar 40 caracteres.');
+
+      if (!isGenericUnit) {
+        if (!tutorName) {
+          errors.push('El nombre del tutor es obligatorio.');
+        } else if (tutorName.length > 150) {
+          errors.push('El nombre del tutor no puede superar 150 caracteres.');
+        }
+
+        if (!tutorPhone || !normPhone) {
+          errors.push('El teléfono del tutor es obligatorio.');
+        } else if (tutorPhone.length > 40) {
+          errors.push('El teléfono del tutor no puede superar 40 caracteres.');
+        }
+      } else if (tutorPhone && tutorPhone.length > 40) {
+        errors.push('El teléfono no puede superar 40 caracteres.');
       }
 
       // Fecha de ingreso (opcional; si viene debe ser válida y entre 2000–2100)
@@ -518,9 +578,33 @@ export class CobrosStudentsImportService {
       let familyAction: ImportFamilyAction = 'NEW';
       let resolvedFamilyId = '';
       const normFullName = normalizeCobrosText(fullName);
-      const normTutorName = normalizeCobrosText(tutorName);
+      const normTutorName = normalizeCobrosText(effectiveTutorName);
 
-      if (normPhone) {
+      if (isGenericUnit) {
+        if (normFullName) {
+          const existingCode = existingGenericClientByName.get(normFullName);
+          if (existingCode) {
+            errors.push(`Este cliente ya está registrado (${existingCode}).`);
+          }
+          const prevRow = seenStudentsInFile.get(`generic::${normFullName}`);
+          if (prevRow !== undefined) {
+            errors.push(`Cliente duplicado dentro del mismo archivo (fila ${prevRow}).`);
+          } else {
+            seenStudentsInFile.set(`generic::${normFullName}`, rowNumber);
+          }
+        }
+        const newId = randomUUID();
+        familyAction = 'NEW';
+        resolvedFamilyId = newId;
+        newFamiliesByPhone.set(`generic::${newId}`, {
+          id: newId,
+          firstRowNumber: rowNumber,
+          tutorName: effectiveTutorName || fullName,
+          normTutorName,
+          tutorPhone: effectiveTutorPhone || 'N/A',
+          tutorIdNumber: tutorIdNumber || null,
+        });
+      } else if (normPhone) {
         const existingFam = existingFamilyByPhone.get(normPhone);
         if (existingFam) {
           familyAction = 'EXISTING';
@@ -746,6 +830,20 @@ export class CobrosStudentsImportService {
           }
 
           // 3b. Crear familias nuevas en bloque (createMany)
+          let autoGenericGroupId: string | null = null;
+          if (
+            isGenericUnit &&
+            targetUnitId &&
+            preparedValidRows.some((r) => r.groupId === '__AUTO_GENERIC_GROUP__')
+          ) {
+            const autoGroup = await this.unitsService.ensureGenericUnitGroup(
+              tx,
+              businessId,
+              targetUnitId,
+            );
+            autoGenericGroupId = autoGroup.id;
+          }
+
           const familiesToCreate = Array.from(newFamiliesByPhone.values())
             .filter((f) => usedNewFamilyIds.has(f.id))
             .map((f) => ({
@@ -755,6 +853,7 @@ export class CobrosStudentsImportService {
               tutorName: f.tutorName,
               tutorPhone: f.tutorPhone,
               tutorIdNumber: f.tutorIdNumber,
+              ...(isGenericUnit ? { notes: 'Responsable automático' } : {}),
             }));
 
           if (familiesToCreate.length > 0) {
@@ -769,7 +868,10 @@ export class CobrosStudentsImportService {
             unitId: targetUnitId,
             code: assignedCodes[idx],
             fullName: row.fullName,
-            groupId: row.groupId,
+            groupId:
+              row.groupId === '__AUTO_GENERIC_GROUP__' && autoGenericGroupId
+                ? autoGenericGroupId
+                : row.groupId,
             section: row.section,
             familyId: row.familyId,
             status: 'ACTIVE',
@@ -904,6 +1006,7 @@ export class CobrosStudentsImportService {
    */
   private async parseUploadedFileToImportRows(
     file: Express.Multer.File | undefined,
+    isGenericUnit = false,
   ): Promise<{
     rows: ImportCobrosStudentRowDto[];
     rawByRowNumber: Map<number, RawImportRowValues>;
@@ -937,9 +1040,12 @@ export class CobrosStudentsImportService {
       try {
         const workbook = await this.loadExcelWorkbook(file.buffer);
         const ws =
-          workbook.worksheets.find(
-            (sheet) => normalizeCobrosText(sheet.name) === 'alumnos',
-          ) ?? workbook.worksheets[0];
+          workbook.worksheets.find((sheet) => {
+            const normSheet = normalizeCobrosText(sheet.name);
+            return isGenericUnit
+              ? normSheet === 'clientes' || normSheet === 'alumnos'
+              : normSheet === 'alumnos';
+          }) ?? workbook.worksheets[0];
 
         if (!ws) {
           this.throwBadFile();
@@ -1031,9 +1137,13 @@ export class CobrosStudentsImportService {
       });
     }
 
-    const missingLabels = REQUIRED_IMPORT_FIELDS.filter(
-      (spec) => !fieldToColIndex.has(spec.field),
-    ).map((spec) => spec.label);
+    const requiredFields = isGenericUnit
+      ? REQUIRED_IMPORT_FIELDS.filter((spec) => spec.field === 'fullName')
+      : REQUIRED_IMPORT_FIELDS;
+
+    const missingLabels = requiredFields
+      .filter((spec) => !fieldToColIndex.has(spec.field))
+      .map((spec) => spec.label);
 
     if (missingLabels.length > 0) {
       throw new BadRequestException({
@@ -1133,14 +1243,59 @@ export class CobrosStudentsImportService {
   }
 
   /**
-   * 365c — Plantilla Excel (.xlsx) con hoja "Alumnos" (9 encabezados + 1 fila de ejemplo
-   * usando el primer grado activo del colegio) y hoja "Grados" (catálogo de grados activos).
+   * 365c / 388d — Plantilla Excel (.xlsx).
+   * - Sin unitId o en unidad COLEGIO: hoja "Alumnos" (9 encabezados + ejemplo) y hoja "Grados".
+   * - En unidad GENERICO (no escolar): hoja "Clientes" (5 encabezados sin columnas escolares).
    */
   async generateImportTemplate(
     businessId: string,
+    unitId?: string,
   ): Promise<{ buffer: Buffer; filename: string }> {
+    const unit = unitId
+      ? await this.unitsService.validateUnitBelongsToBusiness(businessId, unitId)
+      : null;
+    const isGenericUnit = Boolean(unit && unit.verticalType !== 'COLEGIO');
+
+    const todayYmd = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+    const workbook = new exceljs.Workbook();
+    workbook.creator = 'NEXOL Cobros';
+    workbook.created = new Date();
+
+    if (isGenericUnit) {
+      const wsClientes = workbook.addWorksheet('Clientes');
+      wsClientes.columns = [
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[1], key: 'fullName', width: 32 },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[2], key: 'phone', width: 20, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[3], key: 'enrolledAt', width: 18, style: { numFmt: 'dd/mm/yyyy' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[4], key: 'notes', width: 36 },
+      ];
+      wsClientes.getRow(1).font = { bold: true };
+
+      const sampleRow = wsClientes.addRow({
+        code: '',
+        fullName: 'Capilla San Pedro',
+        phone: '8822-3301',
+        enrolledAt: ymdToExcelUtcDate(todayYmd),
+        notes: 'Fila de ejemplo (podés reemplazarla o borrarla)',
+      });
+      sampleRow.getCell('code').numFmt = '@';
+      sampleRow.getCell('phone').numFmt = '@';
+      sampleRow.getCell('enrolledAt').numFmt = 'dd/mm/yyyy';
+
+      const arrayBuf = await workbook.xlsx.writeBuffer();
+      return {
+        buffer: Buffer.from(arrayBuf),
+        filename: 'Plantilla clientes.xlsx',
+      };
+    }
+
     const activeGroups = await this.prisma.cobrosGroup.findMany({
-      where: { businessId, isActive: true },
+      where: {
+        businessId,
+        isActive: true,
+        ...(unit ? { unitId: unit.id } : {}),
+      },
       select: { name: true, level: true },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
@@ -1153,11 +1308,6 @@ export class CobrosStudentsImportService {
         message: 'Primero creá los grados en Configuración → Grados y tarifas.',
       });
     }
-
-    const todayYmd = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
-    const workbook = new exceljs.Workbook();
-    workbook.creator = 'NEXOL Cobros';
-    workbook.created = new Date();
 
     // Hoja 1: Alumnos
     const wsAlumnos = workbook.addWorksheet('Alumnos');
@@ -1219,7 +1369,11 @@ export class CobrosStudentsImportService {
     query: ImportCobrosFileQueryDto,
     actor: JwtPayload,
   ) {
-    const { rows } = await this.parseUploadedFileToImportRows(file);
+    const unit = query.unitId
+      ? await this.unitsService.validateUnitBelongsToBusiness(businessId, query.unitId)
+      : null;
+    const isGenericUnit = Boolean(unit && unit.verticalType !== 'COLEGIO');
+    const { rows } = await this.parseUploadedFileToImportRows(file, isGenericUnit);
     return this.importStudents(
       businessId,
       {
@@ -1233,20 +1387,30 @@ export class CobrosStudentsImportService {
   }
 
   /**
-   * 365c — Valida el archivo en dryRun y genera un .xlsx con únicamente las filas con error
-   * (`Fila` + 9 columnas originales + `Error`). Si no hay errores responde 400 COBROS_IMPORT_NO_ERRORS.
+   * 365c / 388d — Valida el archivo en dryRun y genera un .xlsx con únicamente las filas con error.
+   * Si no hay errores responde 400 COBROS_IMPORT_NO_ERRORS.
    */
   async buildImportErrorsWorkbook(
     businessId: string,
     file: Express.Multer.File | undefined,
     actor: JwtPayload,
+    unitId?: string,
   ): Promise<{ buffer: Buffer; filename: string }> {
-    const { rows, rawByRowNumber } = await this.parseUploadedFileToImportRows(file);
+    const unit = unitId
+      ? await this.unitsService.validateUnitBelongsToBusiness(businessId, unitId)
+      : null;
+    const isGenericUnit = Boolean(unit && unit.verticalType !== 'COLEGIO');
+
+    const { rows, rawByRowNumber } = await this.parseUploadedFileToImportRows(
+      file,
+      isGenericUnit,
+    );
     const analysis = (await this.importStudents(
       businessId,
       {
         dryRun: true,
         generateCharges: false,
+        unitId,
         rows,
       },
       actor,
@@ -1274,6 +1438,41 @@ export class CobrosStudentsImportService {
     workbook.created = new Date();
 
     const ws = workbook.addWorksheet('Errores');
+    if (isGenericUnit) {
+      ws.columns = [
+        { header: 'Fila', key: 'rowNumber', width: 10 },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[1], key: 'fullName', width: 32 },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[2], key: 'phone', width: 20, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[3], key: 'enrolledAt', width: 18, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[4], key: 'notes', width: 32 },
+        { header: 'Error', key: 'error', width: 55 },
+      ];
+      ws.getRow(1).font = { bold: true };
+
+      for (const errRow of errorRows) {
+        const raw = rawByRowNumber.get(errRow.rowNumber);
+        const added = ws.addRow({
+          rowNumber: errRow.rowNumber,
+          code: neutralizeExcelFormula(raw?.code ?? ''),
+          fullName: neutralizeExcelFormula(raw?.fullName ?? ''),
+          phone: neutralizeExcelFormula(raw?.tutorPhone ?? ''),
+          enrolledAt: neutralizeExcelFormula(raw?.enrolledAt ?? ''),
+          notes: neutralizeExcelFormula(raw?.notes ?? ''),
+          error: neutralizeExcelFormula(errRow.errors.join('; ')),
+        });
+        added.getCell('code').numFmt = '@';
+        added.getCell('phone').numFmt = '@';
+        added.getCell('enrolledAt').numFmt = '@';
+      }
+
+      const arrayBuf = await workbook.xlsx.writeBuffer();
+      return {
+        buffer: Buffer.from(arrayBuf),
+        filename: `Errores importación clientes ${todayYmd}.xlsx`,
+      };
+    }
+
     ws.columns = [
       { header: 'Fila', key: 'rowNumber', width: 10 },
       { header: COBROS_STUDENTS_TEMPLATE_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },

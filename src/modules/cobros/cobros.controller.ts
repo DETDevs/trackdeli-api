@@ -418,11 +418,13 @@ export class CobrosController {
   async getStudentsImportTemplate(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid: string | undefined,
+    @Query('unitId') unitId: string | undefined,
     @Res() res: Response,
   ) {
     const { buffer, filename } =
       await this.studentsImportService.generateImportTemplate(
         resolveBusinessId(user, qBid),
+        unitId,
       );
     this.sendXlsx(buffer, filename, res);
   }
@@ -473,6 +475,7 @@ export class CobrosController {
   async downloadStudentsImportErrorsFile(
     @UploadedFile() file: Express.Multer.File,
     @Query('businessId') qBid: string | undefined,
+    @Query('unitId') unitId: string | undefined,
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
   ) {
@@ -481,6 +484,7 @@ export class CobrosController {
         resolveBusinessId(user, qBid),
         file,
         user,
+        unitId,
       );
     this.sendXlsx(buffer, filename, res);
   }

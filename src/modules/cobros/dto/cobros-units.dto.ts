@@ -37,8 +37,8 @@ export class CobrosUnitPolicyOverridesDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
-  @Min(0)
-  @Max(90)
+  @Min(0, { message: 'Los días de gracia deben estar entre 0 y 60.' })
+  @Max(60, { message: 'Los días de gracia deben estar entre 0 y 60.' })
   graceDays?: number;
 
   @IsOptional()
