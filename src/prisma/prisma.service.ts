@@ -2501,6 +2501,7 @@ WHERE a."customerId" = c."id"
       await this.ensureAiInvoiceScanTelemetrySchema();
       await this.ensureBusinessActivitySchema();
       await this.ensureCobrosUnitsSchema();
+      await this.ensurePurchasePackagingLevelsSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10349,6 +10350,115 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 388d - Advertencia sincronizando unidades de Cobros: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 390c — Presentaciones multinivel al registrar compras y memoria por proveedor:
+   * Transacción idempotente con advisory lock 340033:
+   * - pos_product_presentations: sellEnabled (DEFAULT true), childPresentationId (FK), unitsPerParent
+   * - pos_purchase_items: packagingLevels JSONB
+   * - pos_supplier_product_codes: packagingName, conversionFactor, packagingLevels
+   * - tabla pos_supplier_product_packagings con único (businessId, supplierId, productId)
+   */
+  private async ensurePurchasePackagingLevelsSchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340033);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_product_presentations"
+            ADD COLUMN IF NOT EXISTS "sellEnabled" BOOLEAN NOT NULL DEFAULT true,
+            ADD COLUMN IF NOT EXISTS "childPresentationId" TEXT,
+            ADD COLUMN IF NOT EXISTS "unitsPerParent" DECIMAL(12, 3);
+          `);
+
+          await tx.$executeRawUnsafe(`
+            DO $$
+            BEGIN
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'pos_product_presentations_childPresentationId_fkey'
+              ) THEN
+                ALTER TABLE "pos_product_presentations"
+                ADD CONSTRAINT "pos_product_presentations_childPresentationId_fkey"
+                FOREIGN KEY ("childPresentationId") REFERENCES "pos_product_presentations"("id")
+                ON DELETE SET NULL ON UPDATE CASCADE;
+              END IF;
+            END $$;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_product_presentations_biz_prod_active_sell_idx"
+            ON "pos_product_presentations"("businessId", "productId", "isActive", "sellEnabled", "sortOrder");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_purchase_items"
+            ADD COLUMN IF NOT EXISTS "packagingLevels" JSONB;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_supplier_product_codes"
+            ADD COLUMN IF NOT EXISTS "packagingName" VARCHAR(100),
+            ADD COLUMN IF NOT EXISTS "conversionFactor" DECIMAL(12, 3),
+            ADD COLUMN IF NOT EXISTS "packagingLevels" JSONB;
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "pos_supplier_product_packagings" (
+              "id" TEXT NOT NULL,
+              "businessId" TEXT NOT NULL,
+              "supplierId" TEXT NOT NULL,
+              "productId" TEXT NOT NULL,
+              "presentationId" TEXT,
+              "packagingName" VARCHAR(100),
+              "conversionFactor" DECIMAL(12, 3) NOT NULL DEFAULT 1,
+              "packagingLevels" JSONB,
+              "lastUnitCost" DECIMAL(12, 4),
+              "lastBaseUnitCost" DECIMAL(12, 4),
+              "lastUsedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CONSTRAINT "pos_supplier_product_packagings_pkey" PRIMARY KEY ("id"),
+              CONSTRAINT "pos_supplier_product_packagings_businessId_fkey"
+                FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_supplier_product_packagings_supplierId_fkey"
+                FOREIGN KEY ("supplierId") REFERENCES "pos_suppliers"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_supplier_product_packagings_productId_fkey"
+                FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+              CONSTRAINT "pos_supplier_product_packagings_presentationId_fkey"
+                FOREIGN KEY ("presentationId") REFERENCES "pos_product_presentations"("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE UNIQUE INDEX IF NOT EXISTS "pos_supplier_product_packagings_biz_sup_prod_key"
+            ON "pos_supplier_product_packagings"("businessId", "supplierId", "productId");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_supplier_product_packagings_biz_sup_idx"
+            ON "pos_supplier_product_packagings"("businessId", "supplierId");
+          `);
+
+          await tx.$executeRawUnsafe(`
+            CREATE INDEX IF NOT EXISTS "pos_supplier_product_packagings_productId_idx"
+            ON "pos_supplier_product_packagings"("productId");
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 390c - Esquema de presentaciones multinivel y memoria de empaque por proveedor sincronizado',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 390c - Advertencia sincronizando presentaciones multinivel: ${err?.message || err}`,
       );
       throw err;
     }

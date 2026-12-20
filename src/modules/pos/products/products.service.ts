@@ -552,9 +552,13 @@ export class ProductsService {
       sort?: string;
       groupVariants?: boolean;
       pharmacyItemType?: string;
+      includePurchaseOnly?: boolean;
     },
     userRole?: string,
   ) {
+    const canSeePurchaseOnly =
+      Boolean(filters?.includePurchaseOnly) &&
+      (!userRole || userRole === UserRole.ENCARGADO || userRole === UserRole.SUPERADMIN);
     const where: any = { businessId };
 
     if (filters?.isActive !== undefined) {
@@ -612,7 +616,7 @@ export class ProductsService {
         { name: { contains: filters.search, mode: "insensitive" } },
         { barcode: { contains: filters.search, mode: "insensitive" } },
         { sku: { contains: filters.search, mode: "insensitive" } },
-        { presentations: { some: { isActive: true, barcode: { contains: filters.search, mode: "insensitive" } } } },
+        { presentations: { some: { isActive: true, ...(canSeePurchaseOnly ? {} : { sellEnabled: true }), barcode: { contains: filters.search, mode: "insensitive" } } } },
         ...(filters?.groupVariants
           ? [
               {
@@ -639,7 +643,7 @@ export class ProductsService {
           category: true,
           supplier: { select: { id: true, name: true } },
           presentations: {
-            where: { isActive: true },
+            where: { isActive: true, ...(canSeePurchaseOnly ? {} : { sellEnabled: true }) },
             orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
           },
           recipeComponents: {
@@ -882,14 +886,22 @@ export class ProductsService {
     return mapped;
   }
 
-  async findOne(id: string, businessId: string, userRole?: string) {
+  async findOne(
+    id: string,
+    businessId: string,
+    userRole?: string,
+    includePurchaseOnly = false,
+  ) {
+    const canSeePurchaseOnly =
+      includePurchaseOnly &&
+      (!userRole || userRole === UserRole.ENCARGADO || userRole === UserRole.SUPERADMIN);
     const product = await this.prisma.product.findFirst({
       where: { id, businessId },
       include: {
         category: true,
         supplier: true,
         presentations: {
-          where: { isActive: true },
+          where: { isActive: true, ...(canSeePurchaseOnly ? {} : { sellEnabled: true }) },
           orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
         },
         recipeComponents: {
@@ -985,7 +997,7 @@ export class ProductsService {
       include: {
         category: true,
         presentations: {
-          where: { isActive: true },
+          where: { isActive: true, sellEnabled: true },
           orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
         },
         recipeComponents: {
@@ -1007,6 +1019,7 @@ export class ProductsService {
           businessId,
           barcode: trimmedBarcode,
           isActive: true,
+          sellEnabled: true,
           product: { isActive: true, isVariantParent: false },
         },
         include: {
@@ -1014,7 +1027,7 @@ export class ProductsService {
             include: {
               category: true,
               presentations: {
-                where: { isActive: true },
+                where: { isActive: true, sellEnabled: true },
                 orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
               },
               recipeComponents: {
@@ -2309,7 +2322,7 @@ export class ProductsService {
           category: true,
           supplier: { select: { id: true, name: true } },
           presentations: {
-            where: { isActive: true },
+            where: { isActive: true, sellEnabled: true },
             orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
           },
           recipeComponents: {
@@ -2516,7 +2529,7 @@ export class ProductsService {
             category: true,
             supplier: { select: { id: true, name: true } },
             presentations: {
-              where: { isActive: true },
+              where: { isActive: true, sellEnabled: true },
               orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
             },
             recipeComponents: {

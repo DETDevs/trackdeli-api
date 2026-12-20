@@ -415,6 +415,7 @@ model Business {
   cobrosMultiUnitEnabled         Boolean            @default(false)
   cobrosUnits                    CobrosUnit[]
   supplierProductCodes           SupplierProductCode[]
+  supplierProductPackagings      SupplierProductPackaging[]
   aiInvoiceScans                 AiInvoiceScan[]
   warrantyCounter                PosWarrantyCounter?
   warranties                 PosWarranty[]
@@ -1183,7 +1184,8 @@ model Supplier {
   purchases  Purchase[]
   payableAccounts      PayableAccount[]
   warrantyDamagedUnits PosWarrantyDamagedUnit[]
-  supplierProductCodes SupplierProductCode[]
+  supplierProductCodes      SupplierProductCode[]
+  supplierProductPackagings SupplierProductPackaging[]
   createdAt  DateTime   @default(now())
   updatedAt  DateTime   @default(now()) @updatedAt
 
@@ -1277,6 +1279,7 @@ model Product {
   replacementWarrantyClaims   PosWarrantyClaim[]       @relation("WarrantyClaimReplacementProduct")
   warrantyDamagedUnits        PosWarrantyDamagedUnit[]
   supplierProductCodes        SupplierProductCode[]
+  supplierProductPackagings   SupplierProductPackaging[]
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -1508,18 +1511,25 @@ model ProductPresentation {
   isDefaultPurchase    Boolean  @default(false)
   sortOrder            Int      @default(0)
   isActive             Boolean  @default(true)
+  sellEnabled          Boolean  @default(true)
+  childPresentationId  String?
+  childPresentation    ProductPresentation?  @relation("PresentationHierarchy", fields: [childPresentationId], references: [id], onDelete: SetNull)
+  parentPresentations  ProductPresentation[] @relation("PresentationHierarchy")
+  unitsPerParent       Decimal? @db.Decimal(12, 3)
   sharedPresentationId String?  @map("shared_presentation_id")
   priceOverridden      Boolean  @default(false) @map("price_overridden")
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
-  saleItems            SaleItem[]
-  purchaseItems        PurchaseItem[]
-  preorderItems        PosPreorderItem[]
-  supplierProductCodes SupplierProductCode[]
+  saleItems                 SaleItem[]
+  purchaseItems             PurchaseItem[]
+  preorderItems             PosPreorderItem[]
+  supplierProductCodes      SupplierProductCode[]
+  supplierProductPackagings SupplierProductPackaging[]
 
   @@unique([businessId, barcode])
   @@index([businessId, productId, isActive, sortOrder])
+  @@index([businessId, productId, isActive, sellEnabled, sortOrder], map: "pos_product_presentations_biz_prod_active_sell_idx")
   @@index([productId])
   @@map("pos_product_presentations")
 }
@@ -2094,6 +2104,7 @@ model PurchaseItem {
   presentation     ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
   presentationName String?              @db.VarChar(100)
   conversionFactor Decimal              @default(1) @db.Decimal(12, 3)
+  packagingLevels  Json?
   createdAt        DateTime             @default(now())
 
   batches    ProductBatch[]
@@ -4674,24 +4685,53 @@ model CobrosSchoolYearRollover {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 model SupplierProductCode {
-  id             String               @id @default(uuid())
-  businessId     String
-  business       Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  supplierId     String
-  supplier       Supplier             @relation(fields: [supplierId], references: [id], onDelete: Cascade)
-  supplierCode   String               @db.VarChar(100)
-  productId      String
-  product        Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
-  presentationId String?
-  presentation   ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
-  lastUsedAt     DateTime             @default(now())
-  createdAt      DateTime             @default(now())
-  updatedAt      DateTime             @updatedAt
+  id               String               @id @default(uuid())
+  businessId       String
+  business         Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  supplierId       String
+  supplier         Supplier             @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  supplierCode     String               @db.VarChar(100)
+  productId        String
+  product          Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  presentationId   String?
+  presentation     ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  packagingName    String?              @db.VarChar(100)
+  conversionFactor Decimal?             @db.Decimal(12, 3)
+  packagingLevels  Json?
+  lastUsedAt       DateTime             @default(now())
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
 
   @@unique([businessId, supplierId, supplierCode])
   @@index([businessId, supplierId])
   @@index([productId])
   @@map("pos_supplier_product_codes")
+}
+
+// 390c — Memoria de última presentación/empaque por proveedor y producto
+model SupplierProductPackaging {
+  id               String               @id @default(uuid())
+  businessId       String
+  business         Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  supplierId       String
+  supplier         Supplier             @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  productId        String
+  product          Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  presentationId   String?
+  presentation     ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  packagingName    String?              @db.VarChar(100)
+  conversionFactor Decimal              @default(1) @db.Decimal(12, 3)
+  packagingLevels  Json?
+  lastUnitCost     Decimal?             @db.Decimal(12, 4)
+  lastBaseUnitCost Decimal?             @db.Decimal(12, 4)
+  lastUsedAt       DateTime             @default(now())
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  @@unique([businessId, supplierId, productId], map: "pos_supplier_product_packagings_biz_sup_prod_key")
+  @@index([businessId, supplierId], map: "pos_supplier_product_packagings_biz_sup_idx")
+  @@index([productId], map: "pos_supplier_product_packagings_productId_idx")
+  @@map("pos_supplier_product_packagings")
 }
 
 model AiInvoiceScan {

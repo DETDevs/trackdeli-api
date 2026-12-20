@@ -35,7 +35,9 @@ import {
   matchInvoiceLinesWithCatalog,
   matchSupplierFromCatalog,
   resolveInvoiceCostsAndChecks,
+  SupplierPackagingHistoryEntry,
 } from './invoice-matcher.util';
+import { normalizeStoredPackagingLevels } from './invoice-packaging.util';
 
 @Injectable()
 export class InvoiceScanService {
@@ -78,6 +80,7 @@ export class InvoiceScanService {
         id: true,
         currency: true,
         tracksBatches: true,
+        defaultMarkupPct: true,
         aiInvoiceScanEnabled: true,
         aiInvoiceScanDailyLimit: true,
       },
@@ -369,7 +372,8 @@ export class InvoiceScanService {
       activeProductsRaw,
       learnedCodesRaw,
       duplicateInvoice,
-      supplierPurchasedRows,
+      supplierLastCostRows,
+      supplierPackagingsRaw,
     ] = await Promise.all([
       this.prisma.product.findMany({
         where: {
@@ -383,6 +387,10 @@ export class InvoiceScanService {
           sku: true,
           barcode: true,
           unit: true,
+          baseUnitName: true,
+          cost: true,
+          price: true,
+          markupPct: true,
           tracksBatches: true,
           attributes: true,
           presentations: {
@@ -392,9 +400,15 @@ export class InvoiceScanService {
               productId: true,
               name: true,
               factor: true,
+              price: true,
+              cost: true,
               barcode: true,
               sku: true,
+              isDefaultPurchase: true,
               isActive: true,
+              sellEnabled: true,
+              childPresentationId: true,
+              unitsPerParent: true,
             },
           },
         },
@@ -410,9 +424,12 @@ export class InvoiceScanService {
               supplierCode: true,
               productId: true,
               presentationId: true,
+              packagingName: true,
+              conversionFactor: true,
+              packagingLevels: true,
             },
           })
-        : Promise.resolve([] as LearnedCodeEntry[]),
+        : Promise.resolve([]),
       matchedSupplier && raw.invoiceNumber
         ? this.purchasesService.findDuplicateInvoice(
             this.prisma,
@@ -422,20 +439,44 @@ export class InvoiceScanService {
           )
         : Promise.resolve(null),
       matchedSupplier
-        ? this.prisma.$queryRaw<Array<{ productId: string }>>`
-            SELECT DISTINCT pi."productId"
+        ? this.prisma.$queryRaw<
+            Array<{ productId: string; unitCost: any; conversionFactor: any }>
+          >`
+            SELECT DISTINCT ON (pi."productId")
+              pi."productId",
+              pi."unitCost",
+              pi."conversionFactor"
             FROM "pos_purchase_items" pi
             INNER JOIN "pos_purchases" p ON p."id" = pi."purchaseId"
             WHERE p."businessId" = ${businessId}
               AND p."supplierId" = ${matchedSupplier.id}
               AND p."status" = 'RECEIVED'
+            ORDER BY pi."productId", p."purchaseDate" DESC, pi."createdAt" DESC
           `
-        : Promise.resolve([] as Array<{ productId: string }>),
+        : Promise.resolve(
+            [] as Array<{ productId: string; unitCost: any; conversionFactor: any }>,
+          ),
+      matchedSupplier
+        ? this.prisma.supplierProductPackaging.findMany({
+            where: {
+              businessId,
+              supplierId: matchedSupplier.id,
+            },
+            select: {
+              productId: true,
+              presentationId: true,
+              packagingName: true,
+              conversionFactor: true,
+              packagingLevels: true,
+              lastBaseUnitCost: true,
+            },
+          })
+        : Promise.resolve([]),
     ]);
     const supplierHistoryQueryMs = Date.now() - supplierHistoryStartedAt;
     if (matchedSupplier) {
       this.logger.debug(
-        `[InvoiceScanService] Historial de productos del proveedor cargado en ${supplierHistoryQueryMs}ms (productos=${supplierPurchasedRows.length}).`,
+        `[InvoiceScanService] Historial de productos del proveedor cargado en ${supplierHistoryQueryMs}ms (productos=${supplierLastCostRows.length}, empaques=${supplierPackagingsRaw.length}).`,
       );
     }
 
@@ -460,6 +501,10 @@ export class InvoiceScanService {
         sku: p.sku,
         barcode: p.barcode,
         unit: p.unit,
+        baseUnitName: p.baseUnitName ?? null,
+        cost: p.cost != null ? Number(p.cost) : null,
+        price: p.price != null ? Number(p.price) : null,
+        markupPct: p.markupPct != null ? Number(p.markupPct) : null,
         tracksBatches: p.tracksBatches,
         brand,
         presentations: p.presentations.map((pr) => ({
@@ -467,30 +512,75 @@ export class InvoiceScanService {
           productId: pr.productId,
           name: pr.name,
           factor: Number(pr.factor),
+          price: pr.price != null ? Number(pr.price) : null,
+          cost: pr.cost != null ? Number(pr.cost) : null,
           barcode: pr.barcode,
           sku: pr.sku,
+          isDefaultPurchase: Boolean(pr.isDefaultPurchase),
           isActive: pr.isActive,
+          sellEnabled: pr.sellEnabled !== false,
+          childPresentationId: pr.childPresentationId ?? null,
+          unitsPerParent: pr.unitsPerParent != null ? Number(pr.unitsPerParent) : null,
         })),
       };
     });
 
+    const learnedCodes: LearnedCodeEntry[] = (learnedCodesRaw as any[]).map((lc) => ({
+      supplierCode: lc.supplierCode,
+      productId: lc.productId,
+      presentationId: lc.presentationId ?? null,
+      packagingName: lc.packagingName ?? null,
+      conversionFactor: lc.conversionFactor != null ? Number(lc.conversionFactor) : null,
+      packagingLevels: normalizeStoredPackagingLevels(lc.packagingLevels),
+    }));
+
+    const supplierPackagings: SupplierPackagingHistoryEntry[] = (
+      supplierPackagingsRaw as any[]
+    ).map((sp) => ({
+      productId: sp.productId,
+      presentationId: sp.presentationId ?? null,
+      packagingName: sp.packagingName ?? null,
+      conversionFactor: sp.conversionFactor != null ? Number(sp.conversionFactor) : 1,
+      packagingLevels: normalizeStoredPackagingLevels(sp.packagingLevels),
+      lastBaseUnitCost: sp.lastBaseUnitCost != null ? Number(sp.lastBaseUnitCost) : null,
+    }));
+
+    const supplierPurchasedProductIds = new Set<string>();
+    const sameSupplierLastBaseCostByProduct = new Map<string, number>();
+    for (const row of supplierLastCostRows) {
+      supplierPurchasedProductIds.add(row.productId);
+      const factor =
+        row.conversionFactor != null && Number(row.conversionFactor) > 0
+          ? Number(row.conversionFactor)
+          : 1;
+      const baseCost = Number(
+        new Prisma.Decimal(row.unitCost.toString()).div(factor).toDecimalPlaces(4),
+      );
+      if (Number.isFinite(baseCost) && baseCost > 0) {
+        sameSupplierLastBaseCostByProduct.set(row.productId, baseCost);
+      }
+    }
+
     const costResolution = resolveInvoiceCostsAndChecks(raw);
-    const supplierPurchasedProductIds = new Set(
-      supplierPurchasedRows.map((r) => r.productId),
-    );
+    const businessCurrency = (business.currency || 'NIO').toUpperCase();
+    const currencySymbol = businessCurrency === 'USD' ? 'US$' : 'C$';
     const { lines: matchedLines, warnings: matcherWarnings } =
       matchInvoiceLinesWithCatalog({
         rawLines: raw.lines,
         lineCosts: costResolution.lineCosts,
         activeProducts,
-        learnedCodes: learnedCodesRaw,
+        learnedCodes,
         businessTracksBatches: Boolean(business.tracksBatches),
         supplierName: matchedSupplier?.name ?? null,
         supplierPurchasedProductIds,
+        supplierPackagings,
+        sameSupplierLastBaseCostByProduct,
+        businessDefaultMarkupPct:
+          business.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
+        currencySymbol,
       });
 
     // 382a #6: Si currency viene null, asumir la moneda del negocio y NO marcar currencyMismatch
-    const businessCurrency = (business.currency || 'NIO').toUpperCase();
     const effectiveCurrency = (raw.currency || businessCurrency).toUpperCase();
     const currencyMismatch =
       raw.currency !== null && raw.currency.toUpperCase() !== businessCurrency;

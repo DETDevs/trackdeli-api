@@ -26,14 +26,44 @@ import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
 import { PreviewPriceSuggestionsDto } from './dto/preview-price-suggestions.dto';
+import { PackagingSuggestionDto } from './dto/packaging-suggestion.dto';
+import { PackagingLevelInputDto } from './dto/create-purchase.dto';
 import { normalizePurchaseInvoiceNumber } from './purchase-invoice.util';
 import { normalizeSupplierCode } from './ai/invoice-matcher.util';
+import {
+  computeFactorFromLevels,
+  computePresentationSuggestedPrice,
+  normalizePackagingName,
+  normalizeStoredPackagingLevels,
+  PackagingAlert,
+  PackagingMemoryEntry,
+  PackagingProposal,
+  resolvePackagingProposalAndAlert,
+  StoredPackagingLevel,
+} from './ai/invoice-packaging.util';
+import {
+  MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT,
+  MAX_TOTAL_PRESENTATIONS_PER_PRODUCT,
+} from '../products/product-presentations.service';
+import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { buildBusinessDateRange } from '../../../common/utils/date.util';
 import {
   parseAndValidateDateInRange,
   parseAndValidateExpiryDate,
 } from '../../../common/utils/expiry-date.util';
 import { validateProductQuantity, round3 } from '../products/product-unit.util';
+
+export interface PresentationPriceSuggestionItem {
+  presentationId: string | null;
+  name: string;
+  factor: number;
+  isNew: boolean;
+  sellEnabled: boolean;
+  previousCost: number | null;
+  newCost: number;
+  currentPrice: number | null;
+  suggestedPrice: number | null;
+}
 
 export interface PurchasePriceSuggestionItem {
   productId: string;
@@ -46,6 +76,8 @@ export interface PurchasePriceSuggestionItem {
   suggestedPrice: number;
   previousSupplierName: string | null;
   comparisonLabel: string;
+  /** 390c: Precios sugeridos por presentación (solo presente cuando el producto tiene presentaciones relevantes) */
+  presentations?: PresentationPriceSuggestionItem[];
 }
 
 export interface PurchasePriceSuggestions {
@@ -68,11 +100,13 @@ export interface PriceSuggestionCandidate {
   sku: string | null;
   newCost: number;
   currentPrice: number;
-  effectiveMarkup: number;
+  effectiveMarkup: number | null;
+  presentations?: PresentationPriceSuggestionItem[];
+  hasNewSellablePresentations?: boolean;
 }
 
 /**
- * 386e — Lógica pura compartida por buildPurchasePriceSuggestions (#386b)
+ * 386e / 390c — Lógica pura compartida por buildPurchasePriceSuggestions (#386b)
  * y previewPriceSuggestions (#386e): agrupa, compara contra el mismo proveedor
  * o el costo previo y calcula el precio sugerido y las etiquetas.
  */
@@ -99,15 +133,20 @@ export function computePurchasePriceSuggestions(params: {
   const general: PurchasePriceSuggestionItem[] = [];
 
   for (const cand of candidates) {
-    const suggestedPrice = calculatePriceFromMarkup(
-      cand.newCost,
-      cand.effectiveMarkup,
-    );
+    const hasNewSellable = Boolean(cand.hasNewSellablePresentations);
+    const hasPresentations = Boolean(cand.presentations && cand.presentations.length > 0);
+    const suggestedPrice =
+      cand.effectiveMarkup != null && Number.isFinite(cand.effectiveMarkup)
+        ? calculatePriceFromMarkup(cand.newCost, cand.effectiveMarkup)
+        : cand.currentPrice;
+
+    const presField = hasPresentations ? { presentations: cand.presentations } : {};
 
     if (hasSupplier) {
       if (sameSupplierCostByProduct.has(cand.productId)) {
         const previousCost = sameSupplierCostByProduct.get(cand.productId)!;
-        if (Math.abs(cand.newCost - previousCost) < 0.005) {
+        const costChanged = Math.abs(cand.newCost - previousCost) >= 0.005;
+        if (!costChanged && !hasNewSellable) {
           continue;
         }
         const costChangePercent =
@@ -125,43 +164,55 @@ export function computePurchasePriceSuggestions(params: {
           currentPrice: cand.currentPrice,
           suggestedPrice,
           previousSupplierName: supplierName,
-          comparisonLabel: `Antes con ${supplierName}: ${currencySymbol}${previousCost.toFixed(2)}`,
+          comparisonLabel: costChanged
+            ? `Antes con ${supplierName}: ${currencySymbol}${previousCost.toFixed(2)}`
+            : `Nuevas presentaciones con ${supplierName}`,
+          ...presField,
         });
       } else {
         const previousCost = oldCostByProduct.get(cand.productId) ?? null;
-        if (previousCost == null || Math.abs(cand.newCost - previousCost) < 0.005) {
+        const costChanged =
+          previousCost != null && Math.abs(cand.newCost - previousCost) >= 0.005;
+        if (!costChanged && !hasNewSellable) {
           continue;
         }
+        const effectivePrevCost = previousCost ?? cand.newCost;
         const costChangePercent =
-          previousCost > 0
-            ? Math.round(((cand.newCost - previousCost) / previousCost) * 1000) / 10
+          effectivePrevCost > 0
+            ? Math.round(((cand.newCost - effectivePrevCost) / effectivePrevCost) * 1000) / 10
             : null;
         const prevSupplierName = lastAnySupplierByProduct.get(cand.productId) ?? null;
-        const comparisonLabel = prevSupplierName
-          ? `Costo anterior de otro proveedor: ${prevSupplierName}`
-          : 'Costo anterior del catálogo';
+        const comparisonLabel = !costChanged
+          ? 'Nuevas presentaciones en esta compra'
+          : prevSupplierName
+            ? `Costo anterior de otro proveedor: ${prevSupplierName}`
+            : 'Costo anterior del catálogo';
 
         otherSupplier.push({
           productId: cand.productId,
           name: cand.name,
           sku: cand.sku,
-          previousCost,
+          previousCost: effectivePrevCost,
           newCost: cand.newCost,
           costChangePercent,
           currentPrice: cand.currentPrice,
           suggestedPrice,
           previousSupplierName: prevSupplierName,
           comparisonLabel,
+          ...presField,
         });
       }
     } else {
       const previousCost = oldCostByProduct.get(cand.productId) ?? null;
-      if (previousCost == null || Math.abs(cand.newCost - previousCost) < 0.005) {
+      const costChanged =
+        previousCost != null && Math.abs(cand.newCost - previousCost) >= 0.005;
+      if (!costChanged && !hasNewSellable) {
         continue;
       }
+      const effectivePrevCost = previousCost ?? cand.newCost;
       const costChangePercent =
-        previousCost > 0
-          ? Math.round(((cand.newCost - previousCost) / previousCost) * 1000) / 10
+        effectivePrevCost > 0
+          ? Math.round(((cand.newCost - effectivePrevCost) / effectivePrevCost) * 1000) / 10
           : null;
       const prevSupplierName = lastAnySupplierByProduct.get(cand.productId) ?? null;
 
@@ -169,13 +220,16 @@ export function computePurchasePriceSuggestions(params: {
         productId: cand.productId,
         name: cand.name,
         sku: cand.sku,
-        previousCost,
+        previousCost: effectivePrevCost,
         newCost: cand.newCost,
         costChangePercent,
         currentPrice: cand.currentPrice,
         suggestedPrice,
         previousSupplierName: prevSupplierName,
-        comparisonLabel: `Costo anterior: ${currencySymbol}${previousCost.toFixed(2)}`,
+        comparisonLabel: costChanged
+          ? `Costo anterior: ${currencySymbol}${effectivePrevCost.toFixed(2)}`
+          : 'Nuevas presentaciones en esta compra',
+        ...presField,
       });
     }
   }
@@ -197,6 +251,7 @@ export class PurchasesService {
     private readonly auditService: AuditService,
     private readonly businessProductsService: BusinessProductsService,
     private readonly batchesService: BatchesService,
+    private readonly sharedCatalogService: SharedCatalogService,
   ) {}
 
   async create(dto: CreatePurchaseDto, businessId: string, userId: string) {
@@ -326,7 +381,7 @@ export class PurchasesService {
       }
     }
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const txOutput = await this.prisma.$transaction(async (tx) => {
       let openShift: any = null;
       if (isCredit && deductFromShift && downPaymentDec.gt(0) && downPaymentMethod === PosPaymentMethod.EFECTIVO) {
         openShift = await tx.cashRegister.findFirst({
@@ -361,6 +416,27 @@ export class PurchasesService {
       });
 
       const assignedBatchesByProduct = new Map<string, Set<string>>();
+      const savedPresentations: Array<{
+        productId: string;
+        presentationId: string;
+        name: string;
+        factor: number;
+        sellEnabled: boolean;
+        cost: number;
+        price: number;
+        action: 'CREATED' | 'UPDATED';
+      }> = [];
+      const oldPresentationCostById = new Map<string, number | null>();
+      const resolvedItemMemory: Array<{
+        productId: string;
+        supplierCode: string | null;
+        presentationId: string | null;
+        packagingName: string | null;
+        conversionFactor: Prisma.Decimal;
+        packagingLevels: StoredPackagingLevel[] | null;
+        unitCostDec: Prisma.Decimal;
+        baseUnitCostDec: Prisma.Decimal;
+      }> = [];
 
       for (let itemIdx = 0; itemIdx < dto.items.length; itemIdx++) {
         const item = dto.items[itemIdx];
@@ -429,16 +505,137 @@ export class PurchasesService {
         let presentationId: string | null = null;
         let presentationName: string | null = null;
         let conversionFactor = 1;
+        let storedLevels: StoredPackagingLevel[] | null = null;
         let validQty: number;
+        const unitCostDec = new Prisma.Decimal(item.unitCost);
 
-        if (item.presentationId) {
-          const presentation = await tx.productPresentation.findFirst({
-            where: {
-              id: item.presentationId,
+        // Capturar costos previos de presentaciones existentes antes de mutarlas (para 386b/390c)
+        const existingProductPresentations = await tx.productPresentation.findMany({
+          where: { businessId, productId: product.id },
+          orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        });
+        for (const ep of existingProductPresentations) {
+          if (!oldPresentationCostById.has(ep.id)) {
+            oldPresentationCostById.set(
+              ep.id,
+              ep.cost != null ? Number(ep.cost) : null,
+            );
+          }
+        }
+
+        const saveMode = item.packagingSaveMode || 'PURCHASE_ONLY';
+        const inputLevels = Array.isArray(item.packagingLevels) && item.packagingLevels.length > 0
+          ? item.packagingLevels.slice(0, 2)
+          : null;
+
+        if (saveMode === 'SAVE_TO_PRODUCT') {
+          if (product.isVariantParent || product.parentProductId) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'PRODUCT_HAS_VARIANTS',
+              message:
+                'Un producto con variantes no puede guardar formas de venta en el catálogo. Usá "Solo para esta compra".',
+            });
+          }
+
+          const levelsToSave: PackagingLevelInputDto[] =
+            inputLevels && inputLevels.length > 0
+              ? inputLevels
+              : item.conversionFactor != null && Number(item.conversionFactor) > 1
+                ? [
+                    {
+                      name: (item.presentationName || 'Caja').trim() || 'Caja',
+                      containsNext: round3(Number(item.conversionFactor)),
+                      presentationId: item.presentationId ?? null,
+                      sellEnabled: true,
+                    },
+                  ]
+                : [];
+
+          if (levelsToSave.length > 0) {
+            const upserted = await this.upsertPresentationsFromPurchaseLevels({
+              tx,
               businessId,
-              productId: product.id,
-            },
-          });
+              userId,
+              product,
+              existingPresentations: existingProductPresentations,
+              levelsInput: levelsToSave,
+              outerUnitCostDec: unitCostDec,
+              effectiveMarkupPct:
+                product.markupPct != null
+                  ? Number(product.markupPct)
+                  : business?.defaultMarkupPct != null
+                    ? Number(business.defaultMarkupPct)
+                    : null,
+              invoiceLabel: trimmedInvoice || 'S/N',
+            });
+
+            presentationId = upserted.outerPresentationId;
+            presentationName = upserted.outerPresentationName;
+            conversionFactor = upserted.outerFactor;
+            storedLevels = upserted.storedLevels;
+            savedPresentations.push(...upserted.savedEntries);
+
+            validQty = validateProductQuantity(
+              presentationName,
+              item.quantity,
+              product.name,
+              false,
+              false,
+            );
+          } else if (item.presentationId) {
+            const presentation = existingProductPresentations.find(
+              (p) => p.id === item.presentationId,
+            );
+            if (!presentation) {
+              throw new NotFoundException({
+                statusCode: 404,
+                error: 'Not Found',
+                code: 'PRESENTATION_NOT_FOUND',
+                message: `La presentación seleccionada no existe para "${product.name}".`,
+              });
+            }
+            if (!presentation.isActive) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'PRESENTATION_INACTIVE',
+                message: `La presentación "${presentation.name}" de "${product.name}" está desactivada.`,
+              });
+            }
+            validQty = validateProductQuantity(
+              presentation.name,
+              item.quantity,
+              product.name,
+              false,
+              false,
+            );
+            conversionFactor = Number(presentation.factor);
+            presentationId = presentation.id;
+            presentationName = presentation.name;
+            await tx.productPresentation.update({
+              where: { id: presentation.id },
+              data: { cost: unitCostDec },
+            });
+          } else {
+            const prodUnitCode = (product.unit || 'UND').trim().toUpperCase();
+            const unitRow = await tx.posUnit.findUnique({
+              where: { businessId_code: { businessId, code: prodUnitCode } },
+              select: { allowsDecimals: true },
+            });
+            validQty = validateProductQuantity(
+              prodUnitCode,
+              item.quantity,
+              product.name,
+              false,
+              unitRow?.allowsDecimals,
+            );
+          }
+        } else if (item.presentationId) {
+          const presentation = existingProductPresentations.find(
+            (p) => p.id === item.presentationId,
+          );
           if (!presentation) {
             throw new NotFoundException({
               statusCode: 404,
@@ -466,6 +663,51 @@ export class PurchasesService {
           conversionFactor = Number(presentation.factor);
           presentationId = presentation.id;
           presentationName = presentation.name;
+          storedLevels = inputLevels ? normalizeStoredPackagingLevels(inputLevels) : null;
+          // Mantener actualizado el costo de la presentación usada al comprar
+          await tx.productPresentation.update({
+            where: { id: presentation.id },
+            data: { cost: unitCostDec },
+          });
+        } else if (
+          (inputLevels && inputLevels.length > 0) ||
+          (item.conversionFactor != null && Number(item.conversionFactor) !== 1)
+        ) {
+          // 390c: "Solo para esta compra" (sin crear ni tocar presentaciones del catálogo)
+          storedLevels = inputLevels ? normalizeStoredPackagingLevels(inputLevels) : null;
+          conversionFactor =
+            storedLevels && storedLevels.length > 0
+              ? computeFactorFromLevels(storedLevels)
+              : round3(Number(item.conversionFactor));
+          if (!Number.isFinite(conversionFactor) || conversionFactor <= 0) {
+            throw new BadRequestException('El factor de conversión debe ser mayor que 0.');
+          }
+          presentationName =
+            item.presentationName?.trim() ||
+            storedLevels?.[0]?.name ||
+            (conversionFactor > 1 ? 'Empaque' : null);
+          if (conversionFactor > 1) {
+            validQty = validateProductQuantity(
+              presentationName || 'Empaque',
+              item.quantity,
+              product.name,
+              false,
+              false,
+            );
+          } else {
+            const prodUnitCode = (product.unit || 'UND').trim().toUpperCase();
+            const unitRow = await tx.posUnit.findUnique({
+              where: { businessId_code: { businessId, code: prodUnitCode } },
+              select: { allowsDecimals: true },
+            });
+            validQty = validateProductQuantity(
+              prodUnitCode,
+              item.quantity,
+              product.name,
+              false,
+              unitRow?.allowsDecimals,
+            );
+          }
         } else {
           const prodUnitCode = (product.unit || 'UND').trim().toUpperCase();
           const unitRow = await tx.posUnit.findUnique({
@@ -483,7 +725,6 @@ export class PurchasesService {
 
         const baseQty = round3(validQty * conversionFactor);
         const factorDec = new Prisma.Decimal(conversionFactor);
-        const unitCostDec = new Prisma.Decimal(item.unitCost);
         const baseUnitCostDec =
           conversionFactor !== 1
             ? unitCostDec.dividedBy(factorDec).toDecimalPlaces(4)
@@ -502,7 +743,19 @@ export class PurchasesService {
             presentationId,
             presentationName,
             conversionFactor: factorDec,
+            ...(storedLevels ? { packagingLevels: storedLevels as any } : {}),
           },
+        });
+
+        resolvedItemMemory.push({
+          productId: product.id,
+          supplierCode: normalizeSupplierCode(item.supplierCode),
+          presentationId,
+          packagingName: presentationName,
+          conversionFactor: factorDec,
+          packagingLevels: storedLevels,
+          unitCostDec,
+          baseUnitCostDec,
         });
 
         const stockBefore = Number(product.stock);
@@ -698,47 +951,117 @@ export class PurchasesService {
         await recalculateDependentParentsForComponents(tx, businessId, touchedProductIds);
       }
 
-      // 382a: Aprender códigos de proveedor en la misma transacción (solo si viene supplierId y supplierCode)
-      if (dto.supplierId) {
+      // 382a + 390c: Aprender códigos de proveedor y memoria de presentación proveedor+producto en la misma transacción
+      if (dto.supplierId && resolvedItemMemory.length > 0) {
+        const now = new Date();
         const codesToLearn = new Map<
           string,
-          { productId: string; presentationId: string | null }
+          {
+            productId: string;
+            presentationId: string | null;
+            packagingName: string | null;
+            conversionFactor: Prisma.Decimal;
+            packagingLevels: StoredPackagingLevel[] | null;
+          }
         >();
-        for (const item of dto.items) {
-          const normalizedCode = normalizeSupplierCode(item.supplierCode);
-          if (normalizedCode) {
-            codesToLearn.set(normalizedCode, {
-              productId: item.productId,
-              presentationId: item.presentationId || null,
+        const packagingsToLearn = new Map<
+          string,
+          {
+            presentationId: string | null;
+            packagingName: string | null;
+            conversionFactor: Prisma.Decimal;
+            packagingLevels: StoredPackagingLevel[] | null;
+            lastUnitCost: Prisma.Decimal;
+            lastBaseUnitCost: Prisma.Decimal;
+          }
+        >();
+
+        for (const mem of resolvedItemMemory) {
+          packagingsToLearn.set(mem.productId, {
+            presentationId: mem.presentationId,
+            packagingName: mem.packagingName,
+            conversionFactor: mem.conversionFactor,
+            packagingLevels: mem.packagingLevels,
+            lastUnitCost: mem.unitCostDec,
+            lastBaseUnitCost: mem.baseUnitCostDec,
+          });
+          if (mem.supplierCode) {
+            codesToLearn.set(mem.supplierCode, {
+              productId: mem.productId,
+              presentationId: mem.presentationId,
+              packagingName: mem.packagingName,
+              conversionFactor: mem.conversionFactor,
+              packagingLevels: mem.packagingLevels,
             });
           }
         }
-        if (codesToLearn.size > 0) {
-          const now = new Date();
-          for (const [supplierCode, mapping] of codesToLearn.entries()) {
-            await tx.supplierProductCode.upsert({
-              where: {
-                businessId_supplierId_supplierCode: {
-                  businessId,
-                  supplierId: dto.supplierId,
-                  supplierCode,
-                },
+
+        for (const [productId, pkg] of packagingsToLearn.entries()) {
+          await tx.supplierProductPackaging.upsert({
+            where: {
+              businessId_supplierId_productId: {
+                businessId,
+                supplierId: dto.supplierId,
+                productId,
               },
-              create: {
+            },
+            create: {
+              businessId,
+              supplierId: dto.supplierId,
+              productId,
+              presentationId: pkg.presentationId,
+              packagingName: pkg.packagingName,
+              conversionFactor: pkg.conversionFactor,
+              packagingLevels: pkg.packagingLevels ? (pkg.packagingLevels as any) : Prisma.JsonNull,
+              lastUnitCost: pkg.lastUnitCost,
+              lastBaseUnitCost: pkg.lastBaseUnitCost,
+              lastUsedAt: now,
+            },
+            update: {
+              presentationId: pkg.presentationId,
+              packagingName: pkg.packagingName,
+              conversionFactor: pkg.conversionFactor,
+              packagingLevels: pkg.packagingLevels ? (pkg.packagingLevels as any) : Prisma.JsonNull,
+              lastUnitCost: pkg.lastUnitCost,
+              lastBaseUnitCost: pkg.lastBaseUnitCost,
+              lastUsedAt: now,
+            },
+          });
+        }
+
+        for (const [supplierCode, mapping] of codesToLearn.entries()) {
+          await tx.supplierProductCode.upsert({
+            where: {
+              businessId_supplierId_supplierCode: {
                 businessId,
                 supplierId: dto.supplierId,
                 supplierCode,
-                productId: mapping.productId,
-                presentationId: mapping.presentationId,
-                lastUsedAt: now,
               },
-              update: {
-                productId: mapping.productId,
-                presentationId: mapping.presentationId,
-                lastUsedAt: now,
-              },
-            });
-          }
+            },
+            create: {
+              businessId,
+              supplierId: dto.supplierId,
+              supplierCode,
+              productId: mapping.productId,
+              presentationId: mapping.presentationId,
+              packagingName: mapping.packagingName,
+              conversionFactor: mapping.conversionFactor,
+              packagingLevels: mapping.packagingLevels
+                ? (mapping.packagingLevels as any)
+                : Prisma.JsonNull,
+              lastUsedAt: now,
+            },
+            update: {
+              productId: mapping.productId,
+              presentationId: mapping.presentationId,
+              packagingName: mapping.packagingName,
+              conversionFactor: mapping.conversionFactor,
+              packagingLevels: mapping.packagingLevels
+                ? (mapping.packagingLevels as any)
+                : Prisma.JsonNull,
+              lastUsedAt: now,
+            },
+          });
         }
       }
 
@@ -815,7 +1138,7 @@ export class PurchasesService {
         tx as any,
       );
 
-      return tx.purchase.findUniqueOrThrow({
+      const savedPurchase = await tx.purchase.findUniqueOrThrow({
         where: { id: purchase.id },
         include: {
           supplier: true,
@@ -833,17 +1156,50 @@ export class PurchasesService {
           },
         },
       });
+
+      return { savedPurchase, savedPresentations, oldPresentationCostById };
     });
+
+    const result = txOutput.savedPurchase;
+    const savedPresentations = txOutput.savedPresentations;
+    const oldPresentationCostById = txOutput.oldPresentationCostById;
+
+    // 390c: Replicar presentaciones creadas/actualizadas al catálogo compartido tras el commit
+    const sharedCatalogWarnings: any[] = [];
+    if (savedPresentations.length > 0) {
+      for (const sp of savedPresentations) {
+        try {
+          const rep = await this.sharedCatalogService.replicatePresentationUpsert(
+            businessId,
+            sp.productId,
+            sp.presentationId,
+          );
+          if (rep.warnings.length > 0) {
+            sharedCatalogWarnings.push(...rep.warnings);
+          }
+        } catch (repErr: any) {
+          this.logger.warn(
+            `[create] No se pudo replicar presentación ${sp.presentationId} al catálogo compartido: ${repErr?.message || repErr}`,
+          );
+        }
+      }
+    }
 
     this.logger.log(`[create] Compra registrada: id=${result.id} factura=${trimmedInvoice} total=${calculatedTotalDec.toFixed(2)}`);
 
-    // 386b: Calcular precios sugeridos por cambio de costo DESPUÉS del commit (aditivo, nunca rompe el 201)
+    // 386b + 390c: Calcular precios sugeridos por cambio de costo y presentaciones nuevas DESPUÉS del commit
     let priceSuggestions: PurchasePriceSuggestions | undefined;
     try {
       priceSuggestions = await this.buildPurchasePriceSuggestions({
         purchase: result,
         dto,
         businessId,
+        oldPresentationCostById,
+        createdPresentationIds: new Set(
+          savedPresentations
+            .filter((sp) => sp.action === 'CREATED')
+            .map((sp) => sp.presentationId),
+        ),
       });
     } catch (err: any) {
       this.logger.warn(
@@ -856,11 +1212,640 @@ export class PurchasesService {
       ...formatted,
       ...(duplicateInvoiceWarning ? { duplicateInvoiceWarning } : {}),
       ...(priceSuggestions ? { priceSuggestions } : {}),
+      ...(savedPresentations.length > 0 ? { savedPresentations } : {}),
+      ...(sharedCatalogWarnings.length > 0 ? { sharedCatalogWarnings } : {}),
     };
   }
 
   /**
-   * 386b — Calcula sugerencias de precio por cambio de costo DESPUÉS del commit de la compra,
+   * 390c — Upsert atómico de presentaciones multinivel (de abajo hacia arriba) desde una compra.
+   * Respeta decisiones 1, 3, 4 y 8 (sellEnabled, caja de otro tamaño con/sin ventas, límites 5/8 y auditoría).
+   */
+  private async upsertPresentationsFromPurchaseLevels(params: {
+    tx: Prisma.TransactionClient;
+    businessId: string;
+    userId: string;
+    product: any;
+    existingPresentations: any[];
+    levelsInput: PackagingLevelInputDto[];
+    outerUnitCostDec: Prisma.Decimal;
+    effectiveMarkupPct: number | null;
+    invoiceLabel: string;
+  }): Promise<{
+    outerPresentationId: string;
+    outerPresentationName: string;
+    outerFactor: number;
+    storedLevels: StoredPackagingLevel[];
+    savedEntries: Array<{
+      productId: string;
+      presentationId: string;
+      name: string;
+      factor: number;
+      sellEnabled: boolean;
+      cost: number;
+      price: number;
+      action: 'CREATED' | 'UPDATED';
+    }>;
+  }> {
+    const {
+      tx,
+      businessId,
+      userId,
+      product,
+      levelsInput,
+      outerUnitCostDec,
+      effectiveMarkupPct,
+      invoiceLabel,
+    } = params;
+
+    const currentList = [...params.existingPresentations];
+    const factorsToBase: number[] = new Array(levelsInput.length).fill(1);
+    let accFactor = 1;
+    for (let i = levelsInput.length - 1; i >= 0; i--) {
+      const c = round3(Number(levelsInput[i].containsNext));
+      if (!Number.isFinite(c) || c <= 0) {
+        throw new BadRequestException('La cantidad contenida en cada nivel debe ser mayor que 0.');
+      }
+      accFactor = round3(accFactor * c);
+      factorsToBase[i] = accFactor;
+    }
+
+    const outerFactor = factorsToBase[0];
+    const outerFactorDec = new Prisma.Decimal(outerFactor);
+    const savedEntries: Array<{
+      productId: string;
+      presentationId: string;
+      name: string;
+      factor: number;
+      sellEnabled: boolean;
+      cost: number;
+      price: number;
+      action: 'CREATED' | 'UPDATED';
+    }> = [];
+    const storedLevels: StoredPackagingLevel[] = new Array(levelsInput.length);
+
+    let childPresId: string | null = null;
+
+    for (let i = levelsInput.length - 1; i >= 0; i--) {
+      const lvl = levelsInput[i];
+      const levelName = (lvl.name || '').trim().slice(0, 100);
+      if (!levelName) {
+        throw new BadRequestException('El nombre de cada nivel de presentación es obligatorio.');
+      }
+      const levelFactor = factorsToBase[i];
+      const containsNext = round3(Number(lvl.containsNext));
+      const levelSellEnabled = lvl.sellEnabled !== undefined ? Boolean(lvl.sellEnabled) : true;
+      const levelCostDec = outerUnitCostDec
+        .times(new Prisma.Decimal(levelFactor))
+        .dividedBy(outerFactorDec)
+        .toDecimalPlaces(4);
+      const levelCostNum = Number(levelCostDec);
+      const levelBarcode = lvl.barcode?.trim() || null;
+
+      // Buscar presentación existente por ID o nombre normalizado
+      let existing =
+        (lvl.presentationId
+          ? currentList.find((p) => p.id === lvl.presentationId)
+          : null) ||
+        currentList.find(
+          (p) => normalizePackagingName(p.name) === normalizePackagingName(levelName),
+        ) ||
+        null;
+
+      let mustCreateDistinguished = false;
+      let createName = levelName;
+
+      if (existing) {
+        const oldFactor = round3(Number(existing.factor));
+        const factorChanged = Math.abs(oldFactor - levelFactor) >= 0.001;
+
+        if (factorChanged) {
+          const usedInSales = await tx.saleItem.count({
+            where: { presentationId: existing.id },
+          });
+          if (usedInSales > 0) {
+            // Decisión 3: ya tiene ventas -> crear nueva presentación con nombre distinguible ("Caja ×40")
+            mustCreateDistinguished = true;
+            const factorLabel = Number.isInteger(levelFactor)
+              ? String(levelFactor)
+              : String(levelFactor);
+            const candidateBase = `${levelName} ×${factorLabel}`.slice(0, 100);
+            const alreadyDistinguished = currentList.find(
+              (p) => normalizePackagingName(p.name) === normalizePackagingName(candidateBase),
+            );
+            if (
+              alreadyDistinguished &&
+              Math.abs(round3(Number(alreadyDistinguished.factor)) - levelFactor) < 0.001
+            ) {
+              existing = alreadyDistinguished;
+              mustCreateDistinguished = false;
+            } else {
+              let uniqueName = candidateBase;
+              let suffix = 2;
+              while (
+                currentList.some(
+                  (p) => normalizePackagingName(p.name) === normalizePackagingName(uniqueName),
+                )
+              ) {
+                uniqueName = `${candidateBase} (${suffix})`.slice(0, 100);
+                suffix++;
+              }
+              createName = uniqueName;
+            }
+          } else if (!lvl.confirmFactorChange) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'PRESENTATION_FACTOR_CHANGE_REQUIRES_CONFIRMATION',
+              message: `La presentación "${existing.name}" de "${product.name}" contiene ${oldFactor} unidades y estás enviando ${levelFactor}. Enviá confirmFactorChange: true para actualizarla o usá "Solo para esta compra".`,
+              presentationId: existing.id,
+              currentFactor: oldFactor,
+              requestedFactor: levelFactor,
+            });
+          }
+        }
+      }
+
+      if (existing && !mustCreateDistinguished) {
+        const oldFactor = round3(Number(existing.factor));
+        const factorChanged = Math.abs(oldFactor - levelFactor) >= 0.001;
+        const nextPrice =
+          lvl.price != null && Number(lvl.price) >= 0
+            ? Number(lvl.price)
+            : Number(existing.price ?? 0);
+
+        const becomingActive = !existing.isActive;
+        const becomingActiveSellable =
+          levelSellEnabled && (!existing.isActive || existing.sellEnabled === false);
+
+        if (becomingActive) {
+          const activeTotal = currentList.filter((p) => p.isActive).length;
+          if (activeTotal >= MAX_TOTAL_PRESENTATIONS_PER_PRODUCT) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'PRESENTATION_LIMIT_EXCEEDED',
+              message: `Solo podés tener hasta ${MAX_TOTAL_PRESENTATIONS_PER_PRODUCT} presentaciones activas en total por producto.`,
+            });
+          }
+        }
+        if (becomingActiveSellable) {
+          const activeSellable = currentList.filter(
+            (p) => p.isActive && p.sellEnabled !== false,
+          ).length;
+          if (activeSellable >= MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'PRESENTATION_SELLABLE_LIMIT_EXCEEDED',
+              message: `Solo podés tener hasta ${MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT} formas de venta activas por producto.`,
+            });
+          }
+        }
+
+        if (levelBarcode && levelBarcode !== existing.barcode) {
+          await this.assertPresentationBarcodeAvailable(tx, businessId, levelBarcode, existing.id);
+        }
+
+        const updatedPres = await tx.productPresentation.update({
+          where: { id: existing.id },
+          data: {
+            factor: new Prisma.Decimal(levelFactor),
+            cost: levelCostDec,
+            price: new Prisma.Decimal(nextPrice),
+            sellEnabled: levelSellEnabled,
+            isActive: true,
+            ...(childPresId ? { childPresentationId: childPresId } : {}),
+            unitsPerParent: new Prisma.Decimal(containsNext),
+            ...(levelBarcode ? { barcode: levelBarcode } : {}),
+          },
+        });
+
+        // Actualizar copia en memoria
+        const idxInList = currentList.findIndex((p) => p.id === existing!.id);
+        if (idxInList >= 0) currentList[idxInList] = updatedPres;
+
+        if (factorChanged || existing.sellEnabled !== levelSellEnabled || nextPrice !== Number(existing.price)) {
+          await this.auditService.record(
+            {
+              businessId,
+              userId,
+              userRole: UserRole.ENCARGADO,
+              action: 'PRESENTATION_UPDATED_FROM_PURCHASE',
+              entityType: 'ProductPresentation',
+              entityId: updatedPres.id,
+              before: {
+                name: existing.name,
+                factor: oldFactor,
+                cost: existing.cost != null ? Number(existing.cost) : null,
+                price: Number(existing.price ?? 0),
+                sellEnabled: existing.sellEnabled !== false,
+              },
+              after: {
+                name: updatedPres.name,
+                factor: levelFactor,
+                cost: levelCostNum,
+                price: nextPrice,
+                sellEnabled: levelSellEnabled,
+              },
+              reason: `Actualización desde compra factura ${invoiceLabel}`,
+            },
+            tx as any,
+          );
+        }
+
+        savedEntries.push({
+          productId: product.id,
+          presentationId: updatedPres.id,
+          name: updatedPres.name,
+          factor: levelFactor,
+          sellEnabled: levelSellEnabled,
+          cost: levelCostNum,
+          price: nextPrice,
+          action: 'UPDATED',
+        });
+        storedLevels[i] = {
+          name: updatedPres.name,
+          containsNext,
+          factorToBase: levelFactor,
+          presentationId: updatedPres.id,
+        };
+        childPresId = updatedPres.id;
+      } else {
+        // Crear nueva presentación validando límites 5 vendibles / 8 totales
+        const activeTotal = currentList.filter((p) => p.isActive).length;
+        if (activeTotal >= MAX_TOTAL_PRESENTATIONS_PER_PRODUCT) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'PRESENTATION_LIMIT_EXCEEDED',
+            message: `Solo podés tener hasta ${MAX_TOTAL_PRESENTATIONS_PER_PRODUCT} presentaciones activas en total por producto.`,
+          });
+        }
+        if (levelSellEnabled) {
+          const activeSellable = currentList.filter(
+            (p) => p.isActive && p.sellEnabled !== false,
+          ).length;
+          if (activeSellable >= MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'PRESENTATION_SELLABLE_LIMIT_EXCEEDED',
+              message: `Solo podés tener hasta ${MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT} formas de venta activas por producto.`,
+            });
+          }
+        }
+
+        if (levelBarcode) {
+          await this.assertPresentationBarcodeAvailable(tx, businessId, levelBarcode);
+        }
+
+        const suggestedPrice = levelSellEnabled
+          ? computePresentationSuggestedPrice({
+              newCost: levelCostNum,
+              previousCost: null,
+              currentPrice: null,
+              productEffectiveMarkupPct: effectiveMarkupPct,
+            })
+          : 0;
+        const initialPrice =
+          lvl.price != null && Number(lvl.price) >= 0
+            ? Number(lvl.price)
+            : suggestedPrice ?? 0;
+
+        const maxSort = currentList.reduce(
+          (acc, p) => Math.max(acc, Number(p.sortOrder ?? 0)),
+          -1,
+        );
+
+        const createdPres = await tx.productPresentation.create({
+          data: {
+            businessId,
+            productId: product.id,
+            name: createName,
+            factor: new Prisma.Decimal(levelFactor),
+            cost: levelCostDec,
+            price: new Prisma.Decimal(initialPrice),
+            barcode: levelBarcode,
+            sellEnabled: levelSellEnabled,
+            childPresentationId: childPresId,
+            unitsPerParent: new Prisma.Decimal(containsNext),
+            isDefaultPurchase: i === 0,
+            sortOrder: maxSort + 1,
+            isActive: true,
+          },
+        });
+
+        currentList.push(createdPres);
+
+        await this.auditService.record(
+          {
+            businessId,
+            userId,
+            userRole: UserRole.ENCARGADO,
+            action: 'PRESENTATION_CREATED_FROM_PURCHASE',
+            entityType: 'ProductPresentation',
+            entityId: createdPres.id,
+            after: {
+              name: createdPres.name,
+              factor: levelFactor,
+              cost: levelCostNum,
+              price: initialPrice,
+              sellEnabled: levelSellEnabled,
+              childPresentationId: childPresId,
+              unitsPerParent: containsNext,
+            },
+            reason: `Creación desde compra factura ${invoiceLabel}`,
+          },
+          tx as any,
+        );
+
+        savedEntries.push({
+          productId: product.id,
+          presentationId: createdPres.id,
+          name: createdPres.name,
+          factor: levelFactor,
+          sellEnabled: levelSellEnabled,
+          cost: levelCostNum,
+          price: initialPrice,
+          action: 'CREATED',
+        });
+        storedLevels[i] = {
+          name: createdPres.name,
+          containsNext,
+          factorToBase: levelFactor,
+          presentationId: createdPres.id,
+        };
+        childPresId = createdPres.id;
+      }
+    }
+
+    const outerLevel = storedLevels[0];
+    return {
+      outerPresentationId: outerLevel.presentationId!,
+      outerPresentationName: outerLevel.name,
+      outerFactor,
+      storedLevels,
+      savedEntries,
+    };
+  }
+
+  private async assertPresentationBarcodeAvailable(
+    tx: Prisma.TransactionClient,
+    businessId: string,
+    barcode: string,
+    excludePresentationId?: string,
+  ): Promise<void> {
+    const existingProduct = await tx.product.findFirst({
+      where: { businessId, barcode },
+      select: { id: true },
+    });
+    if (existingProduct) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'BARCODE_TAKEN',
+        message: `El código de barras "${barcode}" ya está en uso en este negocio.`,
+      });
+    }
+    const existingPres = await tx.productPresentation.findFirst({
+      where: {
+        businessId,
+        barcode,
+        ...(excludePresentationId ? { NOT: { id: excludePresentationId } } : {}),
+      },
+      select: { id: true },
+    });
+    if (existingPres) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'BARCODE_TAKEN',
+        message: `El código de barras "${barcode}" ya está en uso en este negocio.`,
+      });
+    }
+  }
+
+  /**
+   * 390c (#7) — Propuesta de presentación multinivel y semáforo en lote para compras manuales
+   * o al cambiar el producto de una línea en la revisión de factura.
+   */
+  async suggestPackaging(
+    dto: PackagingSuggestionDto,
+    businessId: string,
+  ): Promise<{
+    items: Array<{
+      index: number;
+      productId: string;
+      packagingProposal: PackagingProposal;
+      packagingAlert: PackagingAlert;
+    }>;
+  }> {
+    const rawItems = Array.isArray(dto?.items) ? dto.items : [];
+    if (rawItems.length === 0) {
+      return { items: [] };
+    }
+
+    const uniqueProductIds = Array.from(
+      new Set(
+        rawItems
+          .map((it) => (typeof it.productId === 'string' ? it.productId.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    const rawSupplierId =
+      typeof dto.supplierId === 'string' && dto.supplierId.trim().length > 0
+        ? dto.supplierId.trim()
+        : null;
+    const normalizedCodes = Array.from(
+      new Set(
+        rawItems
+          .map((it) => normalizeSupplierCode(it.supplierCode))
+          .filter((c): c is string => Boolean(c)),
+      ),
+    );
+
+    const [business, supplier, products] = await Promise.all([
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { currency: true, defaultMarkupPct: true },
+      }),
+      rawSupplierId
+        ? this.prisma.supplier.findFirst({
+            where: { id: rawSupplierId, businessId },
+            select: { id: true, name: true },
+          })
+        : Promise.resolve(null),
+      uniqueProductIds.length > 0
+        ? this.prisma.product.findMany({
+            where: { businessId, id: { in: uniqueProductIds } },
+            select: {
+              id: true,
+              name: true,
+              unit: true,
+              baseUnitName: true,
+              cost: true,
+              price: true,
+              markupPct: true,
+              presentations: {
+                where: { isActive: true },
+                orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+                select: {
+                  id: true,
+                  name: true,
+                  factor: true,
+                  price: true,
+                  cost: true,
+                  isDefaultPurchase: true,
+                  isActive: true,
+                  sellEnabled: true,
+                  childPresentationId: true,
+                  unitsPerParent: true,
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const validSupplierId = supplier?.id ?? null;
+
+    const [supplierPackagingsRaw, learnedCodesRaw, supplierMaps] = await Promise.all([
+      validSupplierId && uniqueProductIds.length > 0
+        ? this.prisma.supplierProductPackaging.findMany({
+            where: {
+              businessId,
+              supplierId: validSupplierId,
+              productId: { in: uniqueProductIds },
+            },
+            select: {
+              productId: true,
+              presentationId: true,
+              packagingName: true,
+              conversionFactor: true,
+              packagingLevels: true,
+              lastBaseUnitCost: true,
+            },
+          })
+        : Promise.resolve([]),
+      validSupplierId && normalizedCodes.length > 0
+        ? this.prisma.supplierProductCode.findMany({
+            where: {
+              businessId,
+              supplierId: validSupplierId,
+              supplierCode: { in: normalizedCodes },
+            },
+            select: {
+              supplierCode: true,
+              productId: true,
+              presentationId: true,
+              packagingName: true,
+              conversionFactor: true,
+              packagingLevels: true,
+            },
+          })
+        : Promise.resolve([]),
+      uniqueProductIds.length > 0
+        ? this.fetchSupplierComparisonMaps({
+            businessId,
+            candidateProductIds: uniqueProductIds,
+            supplierId: validSupplierId,
+            excludePurchaseId: null,
+          })
+        : Promise.resolve({
+            sameSupplierCostByProduct: new Map<string, number>(),
+            lastAnySupplierByProduct: new Map<string, string | null>(),
+          }),
+    ]);
+
+    const productById = new Map(
+      products.map((p) => [
+        p.id,
+        {
+          id: p.id,
+          name: p.name,
+          unit: p.unit,
+          baseUnitName: p.baseUnitName ?? null,
+          cost: p.cost != null ? Number(p.cost) : null,
+          price: p.price != null ? Number(p.price) : null,
+          markupPct: p.markupPct != null ? Number(p.markupPct) : null,
+          presentations: p.presentations.map((pr) => ({
+            id: pr.id,
+            name: pr.name,
+            factor: Number(pr.factor),
+            price: pr.price != null ? Number(pr.price) : null,
+            cost: pr.cost != null ? Number(pr.cost) : null,
+            isDefaultPurchase: Boolean(pr.isDefaultPurchase),
+            isActive: pr.isActive,
+            sellEnabled: pr.sellEnabled !== false,
+            childPresentationId: pr.childPresentationId ?? null,
+            unitsPerParent: pr.unitsPerParent != null ? Number(pr.unitsPerParent) : null,
+          })),
+        },
+      ]),
+    );
+
+    const supplierPkgByProduct = new Map<string, PackagingMemoryEntry>();
+    for (const sp of supplierPackagingsRaw) {
+      supplierPkgByProduct.set(sp.productId, {
+        presentationId: sp.presentationId ?? null,
+        packagingName: sp.packagingName ?? null,
+        conversionFactor: sp.conversionFactor != null ? Number(sp.conversionFactor) : 1,
+        packagingLevels: normalizeStoredPackagingLevels(sp.packagingLevels),
+        lastBaseUnitCost: sp.lastBaseUnitCost != null ? Number(sp.lastBaseUnitCost) : null,
+      });
+    }
+
+    const learnedCodeMap = new Map<string, PackagingMemoryEntry>();
+    for (const lc of learnedCodesRaw) {
+      const key = `${normalizeSupplierCode(lc.supplierCode)}::${lc.productId}`;
+      learnedCodeMap.set(key, {
+        presentationId: lc.presentationId ?? null,
+        packagingName: lc.packagingName ?? null,
+        conversionFactor: lc.conversionFactor != null ? Number(lc.conversionFactor) : null,
+        packagingLevels: normalizeStoredPackagingLevels(lc.packagingLevels),
+      });
+    }
+
+    const currencySymbol =
+      (business?.currency || 'NIO').toUpperCase() === 'USD' ? 'US$' : 'C$';
+    const businessDefaultMarkupPct =
+      business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null;
+
+    const results = rawItems.map((it, index) => {
+      const pid = typeof it.productId === 'string' ? it.productId.trim() : '';
+      const prod = productById.get(pid) ?? null;
+      const normCode = normalizeSupplierCode(it.supplierCode);
+      const learnedEntry = normCode ? learnedCodeMap.get(`${normCode}::${pid}`) ?? null : null;
+      const supPkg = supplierPkgByProduct.get(pid) ?? null;
+      const sameSupLastCost = supplierMaps.sameSupplierCostByProduct.get(pid) ?? null;
+
+      const { packagingProposal, packagingAlert } = resolvePackagingProposalAndAlert({
+        quantity: Number(it.quantity),
+        unitCost: Number(it.unitCost),
+        unitText: it.unitText ?? null,
+        description: it.description ?? prod?.name ?? null,
+        product: prod,
+        businessDefaultMarkupPct,
+        currencySymbol,
+        learnedCodePackaging: learnedEntry,
+        supplierProductPackaging: supPkg,
+        sameSupplierLastBaseCost: sameSupLastCost,
+      });
+
+      return {
+        index,
+        productId: pid,
+        packagingProposal,
+        packagingAlert,
+      };
+    });
+
+    return { items: results };
+  }
+
+  /**
+   * 386b / 390c — Calcula sugerencias de precio por cambio de costo y presentaciones nuevas DESPUÉS del commit,
    * comparando contra el mismo proveedor cuando existe historial de compras RECEIVED para ese proveedor.
    * Todas las consultas van en lote (sin N+1).
    */
@@ -868,6 +1853,8 @@ export class PurchasesService {
     purchase: any;
     dto: CreatePurchaseDto;
     businessId: string;
+    oldPresentationCostById?: Map<string, number | null>;
+    createdPresentationIds?: Set<string>;
   }): Promise<PurchasePriceSuggestions> {
     const empty: PurchasePriceSuggestions = {
       sameSupplier: [],
@@ -875,7 +1862,13 @@ export class PurchasesService {
       general: [],
     };
 
-    const { purchase, dto, businessId } = params;
+    const {
+      purchase,
+      dto,
+      businessId,
+      oldPresentationCostById,
+      createdPresentationIds,
+    } = params;
     const purchaseItems: any[] = Array.isArray(purchase?.items) ? purchase.items : [];
     if (purchaseItems.length === 0) {
       return empty;
@@ -890,8 +1883,9 @@ export class PurchasesService {
       },
     });
 
+    const hasAnyCreatedPres = Boolean(createdPresentationIds && createdPresentationIds.size > 0);
     // Si autoUpdatePriceOnPurchase está activo, los productos con margen ya actualizaron su precio en create()
-    if (business?.autoUpdatePriceOnPurchase) {
+    if (business?.autoUpdatePriceOnPurchase && !hasAnyCreatedPres) {
       return empty;
     }
 
@@ -908,8 +1902,8 @@ export class PurchasesService {
       }
     }
 
-    // Consolidar la última línea por producto con margen configurado (y no actualizado en esta compra)
-    const candidateByProduct = new Map<
+    // Consolidar la última línea por producto
+    const rawCandidateByProduct = new Map<
       string,
       {
         productId: string;
@@ -917,18 +1911,17 @@ export class PurchasesService {
         sku: string | null;
         newCost: number;
         currentPrice: number;
-        effectiveMarkup: number;
+        effectiveMarkup: number | null;
       }
     >();
 
     for (const item of purchaseItems) {
       const prod = item.product;
       if (!prod || !item.productId) continue;
-      if (explicitlyUpdatedProductIds.has(item.productId)) continue;
+      if (explicitlyUpdatedProductIds.has(item.productId) && !hasAnyCreatedPres) continue;
 
       const effectiveMarkup =
         prod.markupPct != null ? Number(prod.markupPct) : defaultMarkupPct;
-      if (effectiveMarkup == null || !Number.isFinite(effectiveMarkup)) continue;
 
       const factor =
         item.conversionFactor != null && Number(item.conversionFactor) > 0
@@ -938,18 +1931,21 @@ export class PurchasesService {
         new Prisma.Decimal(item.unitCost.toString()).div(factor).toDecimalPlaces(4),
       );
 
-      candidateByProduct.set(item.productId, {
+      rawCandidateByProduct.set(item.productId, {
         productId: item.productId,
         name: prod.name,
         sku: prod.sku ?? null,
         newCost,
         currentPrice: Number(prod.price ?? 0),
-        effectiveMarkup,
+        effectiveMarkup:
+          effectiveMarkup != null && Number.isFinite(effectiveMarkup)
+            ? effectiveMarkup
+            : null,
       });
     }
 
-    const candidateProductIds = Array.from(candidateByProduct.keys());
-    if (candidateProductIds.length === 0) {
+    const allProductIds = Array.from(rawCandidateByProduct.keys());
+    if (allProductIds.length === 0) {
       return empty;
     }
 
@@ -957,13 +1953,13 @@ export class PurchasesService {
     const supplierName: string | null = purchase.supplier?.name?.trim() || null;
     const hasSupplier = Boolean(supplierId && supplierName);
 
-    // Consultas en lote (máximo 3 consultas sin importar cuántas líneas tenga la compra)
-    const [costHistories, supplierMaps] = await Promise.all([
+    // Consultas en lote (sin N+1)
+    const [costHistories, supplierMaps, activeSellablePresentations] = await Promise.all([
       this.prisma.productCostHistory.findMany({
         where: {
           businessId,
           purchaseId: purchase.id,
-          productId: { in: candidateProductIds },
+          productId: { in: allProductIds },
         },
         orderBy: { date: 'asc' },
         select: {
@@ -974,9 +1970,27 @@ export class PurchasesService {
       }),
       this.fetchSupplierComparisonMaps({
         businessId,
-        candidateProductIds,
+        candidateProductIds: allProductIds,
         supplierId: hasSupplier ? supplierId : null,
         excludePurchaseId: purchase.id,
+      }),
+      this.prisma.productPresentation.findMany({
+        where: {
+          businessId,
+          productId: { in: allProductIds },
+          isActive: true,
+          sellEnabled: true,
+        },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        select: {
+          id: true,
+          productId: true,
+          name: true,
+          factor: true,
+          price: true,
+          cost: true,
+          sellEnabled: true,
+        },
       }),
     ]);
 
@@ -991,8 +2005,91 @@ export class PurchasesService {
       }
     }
 
+    const presByProduct = new Map<string, typeof activeSellablePresentations>();
+    for (const pr of activeSellablePresentations) {
+      const list = presByProduct.get(pr.productId) || [];
+      list.push(pr);
+      presByProduct.set(pr.productId, list);
+    }
+
+    const finalCandidates: PriceSuggestionCandidate[] = [];
+    for (const cand of rawCandidateByProduct.values()) {
+      const prevBaseCost =
+        supplierMaps.sameSupplierCostByProduct.get(cand.productId) ??
+        oldCostByProduct.get(cand.productId) ??
+        null;
+      const prodPresentations = presByProduct.get(cand.productId) || [];
+      const presSuggestions: PresentationPriceSuggestionItem[] = [];
+      let hasNewSellablePresentations = false;
+
+      for (const pr of prodPresentations) {
+        const factor = Number(pr.factor);
+        if (!Number.isFinite(factor) || factor <= 0) continue;
+        const isNew = Boolean(createdPresentationIds?.has(pr.id));
+        if (isNew && pr.sellEnabled !== false) {
+          hasNewSellablePresentations = true;
+        }
+        const newPresCost = Number(
+          new Prisma.Decimal(cand.newCost).times(factor).toDecimalPlaces(4),
+        );
+        const capturedOldCost =
+          !isNew && oldPresentationCostById?.has(pr.id)
+            ? oldPresentationCostById.get(pr.id)!
+            : null;
+        const previousPresCost = isNew
+          ? null
+          : capturedOldCost != null && capturedOldCost > 0
+            ? capturedOldCost
+            : prevBaseCost != null && prevBaseCost > 0
+              ? Number(new Prisma.Decimal(prevBaseCost).times(factor).toDecimalPlaces(4))
+              : null;
+        const currentPresPrice = isNew
+          ? null
+          : pr.price != null
+            ? Number(pr.price)
+            : null;
+        const suggestedPresPrice = computePresentationSuggestedPrice({
+          newCost: newPresCost,
+          previousCost: previousPresCost,
+          currentPrice: currentPresPrice,
+          productEffectiveMarkupPct: cand.effectiveMarkup,
+        });
+
+        presSuggestions.push({
+          presentationId: pr.id,
+          name: pr.name,
+          factor,
+          isNew,
+          sellEnabled: pr.sellEnabled !== false,
+          previousCost: previousPresCost,
+          newCost: newPresCost,
+          currentPrice: currentPresPrice,
+          suggestedPrice: suggestedPresPrice,
+        });
+      }
+
+      if (explicitlyUpdatedProductIds.has(cand.productId) && !hasNewSellablePresentations) {
+        continue;
+      }
+
+      const hasAnySuggestedPresPrice = presSuggestions.some((p) => p.suggestedPrice != null);
+      if (cand.effectiveMarkup == null && !hasAnySuggestedPresPrice && !hasNewSellablePresentations) {
+        continue;
+      }
+
+      finalCandidates.push({
+        ...cand,
+        ...(presSuggestions.length > 0 ? { presentations: presSuggestions } : {}),
+        hasNewSellablePresentations,
+      });
+    }
+
+    if (finalCandidates.length === 0) {
+      return empty;
+    }
+
     return computePurchasePriceSuggestions({
-      candidates: candidateByProduct.values(),
+      candidates: finalCandidates,
       oldCostByProduct,
       sameSupplierCostByProduct: supplierMaps.sameSupplierCostByProduct,
       lastAnySupplierByProduct: supplierMaps.lastAnySupplierByProduct,
@@ -1071,8 +2168,8 @@ export class PurchasesService {
         ? dto.supplierId.trim()
         : null;
 
-    // Lote 1: negocio, productos del negocio, proveedor (si viene) y presentaciones (si aplica)
-    const [business, products, supplier, presentations] = await Promise.all([
+    // Lote 1: negocio, productos del negocio, proveedor (si viene) y TODAS las presentaciones activas de esos productos
+    const [business, products, supplier, allProductPresentations] = await Promise.all([
       this.prisma.business.findUnique({
         where: { id: businessId },
         select: {
@@ -1101,20 +2198,24 @@ export class PurchasesService {
             select: { id: true, name: true },
           })
         : Promise.resolve(null),
-      presentationIds.length > 0
-        ? this.prisma.productPresentation.findMany({
-            where: {
-              businessId,
-              id: { in: presentationIds },
-            },
-            select: {
-              id: true,
-              productId: true,
-              factor: true,
-              isActive: true,
-            },
-          })
-        : Promise.resolve([]),
+      this.prisma.productPresentation.findMany({
+        where: {
+          businessId,
+          productId: { in: uniqueProductIds },
+          isActive: true,
+        },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        select: {
+          id: true,
+          productId: true,
+          name: true,
+          factor: true,
+          price: true,
+          cost: true,
+          isActive: true,
+          sellEnabled: true,
+        },
+      }),
     ]);
 
     if (rawSupplierId && !supplier) {
@@ -1123,8 +2224,15 @@ export class PurchasesService {
       );
     }
 
+    const hasAnyIncomingNewLevels = rawItems.some(
+      (it) =>
+        it.packagingSaveMode === 'SAVE_TO_PRODUCT' &&
+        Array.isArray(it.packagingLevels) &&
+        it.packagingLevels.length > 0,
+    );
+
     // Si autoUpdatePriceOnPurchase está activo, al guardar el precio se actualiza solo
-    if (business?.autoUpdatePriceOnPurchase) {
+    if (business?.autoUpdatePriceOnPurchase && !hasAnyIncomingNewLevels) {
       return empty;
     }
 
@@ -1134,7 +2242,13 @@ export class PurchasesService {
       (business?.currency || 'NIO').toUpperCase() === 'USD' ? 'US$' : 'C$';
 
     const productById = new Map(products.map((p) => [p.id, p]));
-    const presentationById = new Map(presentations.map((pr) => [pr.id, pr]));
+    const presentationById = new Map(allProductPresentations.map((pr) => [pr.id, pr]));
+    const presentationsByProduct = new Map<string, typeof allProductPresentations>();
+    for (const pr of allProductPresentations) {
+      const list = presentationsByProduct.get(pr.productId) || [];
+      list.push(pr);
+      presentationsByProduct.set(pr.productId, list);
+    }
 
     const explicitlyUpdatedProductIds = new Set<string>();
     for (const reqItem of rawItems) {
@@ -1143,22 +2257,40 @@ export class PurchasesService {
       }
     }
 
-    const candidateByProduct = new Map<string, PriceSuggestionCandidate>();
+    const rawCandidateByProduct = new Map<
+      string,
+      {
+        productId: string;
+        name: string;
+        sku: string | null;
+        newCost: number;
+        currentPrice: number;
+        effectiveMarkup: number | null;
+        incomingLevels: PackagingLevelInputDto[] | null;
+        saveToProduct: boolean;
+      }
+    >();
     const oldCostByProduct = new Map<string, number | null>();
 
     for (const item of rawItems) {
       const pid = typeof item.productId === 'string' ? item.productId.trim() : '';
-      if (!pid || explicitlyUpdatedProductIds.has(pid)) continue;
+      if (!pid) continue;
 
       const prod = productById.get(pid);
       if (!prod) continue; // Ignorar productos que no pertenecen al negocio
 
       const effectiveMarkup =
         prod.markupPct != null ? Number(prod.markupPct) : defaultMarkupPct;
-      if (effectiveMarkup == null || !Number.isFinite(effectiveMarkup)) continue;
+
+      const itemLevels =
+        Array.isArray(item.packagingLevels) && item.packagingLevels.length > 0
+          ? item.packagingLevels.slice(0, 2)
+          : null;
 
       let factor = 1;
-      if (item.conversionFactor != null && Number(item.conversionFactor) > 0) {
+      if (itemLevels && itemLevels.length > 0) {
+        factor = computeFactorFromLevels(itemLevels);
+      } else if (item.conversionFactor != null && Number(item.conversionFactor) > 0) {
         factor = Number(item.conversionFactor);
       } else if (item.presentationId) {
         const pres = presentationById.get(item.presentationId.trim());
@@ -1171,13 +2303,18 @@ export class PurchasesService {
         new Prisma.Decimal(item.unitCost).div(factor).toDecimalPlaces(4),
       );
 
-      candidateByProduct.set(prod.id, {
+      rawCandidateByProduct.set(prod.id, {
         productId: prod.id,
         name: prod.name,
         sku: prod.sku ?? null,
         newCost,
         currentPrice: Number(prod.price ?? 0),
-        effectiveMarkup,
+        effectiveMarkup:
+          effectiveMarkup != null && Number.isFinite(effectiveMarkup)
+            ? effectiveMarkup
+            : null,
+        incomingLevels: itemLevels,
+        saveToProduct: item.packagingSaveMode === 'SAVE_TO_PRODUCT',
       });
 
       if (!oldCostByProduct.has(prod.id)) {
@@ -1188,8 +2325,8 @@ export class PurchasesService {
       }
     }
 
-    const candidateProductIds = Array.from(candidateByProduct.keys());
-    if (candidateProductIds.length === 0) {
+    const allProductIds = Array.from(rawCandidateByProduct.keys());
+    if (allProductIds.length === 0) {
       return empty;
     }
 
@@ -1200,13 +2337,145 @@ export class PurchasesService {
     // Lote 2: historial por proveedor en consultas en bloque (máximo 2 queries)
     const supplierMaps = await this.fetchSupplierComparisonMaps({
       businessId,
-      candidateProductIds,
+      candidateProductIds: allProductIds,
       supplierId: hasSupplier ? supplierId : null,
       excludePurchaseId: null,
     });
 
+    const finalCandidates: PriceSuggestionCandidate[] = [];
+    for (const cand of rawCandidateByProduct.values()) {
+      const prevBaseCost =
+        supplierMaps.sameSupplierCostByProduct.get(cand.productId) ??
+        oldCostByProduct.get(cand.productId) ??
+        null;
+      const existingPresList = presentationsByProduct.get(cand.productId) || [];
+      const presSuggestions: PresentationPriceSuggestionItem[] = [];
+      const coveredExistingIds = new Set<string>();
+      let hasNewSellablePresentations = false;
+
+      // 1) Si viene SAVE_TO_PRODUCT con packagingLevels, incluir niveles nuevos o editados
+      if (cand.saveToProduct && cand.incomingLevels && cand.incomingLevels.length > 0) {
+        const factors: number[] = new Array(cand.incomingLevels.length).fill(1);
+        let acc = 1;
+        for (let i = cand.incomingLevels.length - 1; i >= 0; i--) {
+          acc = round3(acc * Number(cand.incomingLevels[i].containsNext));
+          factors[i] = acc;
+        }
+        for (let i = 0; i < cand.incomingLevels.length; i++) {
+          const lvl = cand.incomingLevels[i];
+          const lvlFactor = factors[i];
+          const lvlSellEnabled = lvl.sellEnabled !== undefined ? Boolean(lvl.sellEnabled) : true;
+          if (!lvlSellEnabled) continue;
+
+          const matched =
+            (lvl.presentationId
+              ? existingPresList.find((p) => p.id === lvl.presentationId)
+              : null) ||
+            existingPresList.find(
+              (p) =>
+                normalizePackagingName(p.name) === normalizePackagingName(lvl.name) &&
+                Math.abs(Number(p.factor) - lvlFactor) < 0.001,
+            ) ||
+            null;
+
+          const isNew = !matched;
+          if (isNew) hasNewSellablePresentations = true;
+          if (matched) coveredExistingIds.add(matched.id);
+
+          const newPresCost = Number(
+            new Prisma.Decimal(cand.newCost).times(lvlFactor).toDecimalPlaces(4),
+          );
+          const previousPresCost = matched
+            ? matched.cost != null && Number(matched.cost) > 0
+              ? Number(matched.cost)
+              : prevBaseCost != null && prevBaseCost > 0
+                ? Number(new Prisma.Decimal(prevBaseCost).times(lvlFactor).toDecimalPlaces(4))
+                : null
+            : null;
+          const currentPresPrice = matched && matched.price != null ? Number(matched.price) : null;
+          const suggestedPresPrice = computePresentationSuggestedPrice({
+            newCost: newPresCost,
+            previousCost: previousPresCost,
+            currentPrice: currentPresPrice,
+            productEffectiveMarkupPct: cand.effectiveMarkup,
+          });
+
+          presSuggestions.push({
+            presentationId: matched?.id ?? null,
+            name: matched?.name ?? lvl.name.trim(),
+            factor: lvlFactor,
+            isNew,
+            sellEnabled: true,
+            previousCost: previousPresCost,
+            newCost: newPresCost,
+            currentPrice: currentPresPrice,
+            suggestedPrice: suggestedPresPrice,
+          });
+        }
+      }
+
+      // 2) Presentaciones vendibles existentes del producto no cubiertas aún
+      for (const pr of existingPresList) {
+        if (pr.sellEnabled === false || coveredExistingIds.has(pr.id)) continue;
+        const factor = Number(pr.factor);
+        if (!Number.isFinite(factor) || factor <= 0) continue;
+        const newPresCost = Number(
+          new Prisma.Decimal(cand.newCost).times(factor).toDecimalPlaces(4),
+        );
+        const previousPresCost =
+          pr.cost != null && Number(pr.cost) > 0
+            ? Number(pr.cost)
+            : prevBaseCost != null && prevBaseCost > 0
+              ? Number(new Prisma.Decimal(prevBaseCost).times(factor).toDecimalPlaces(4))
+              : null;
+        const currentPresPrice = pr.price != null ? Number(pr.price) : null;
+        const suggestedPresPrice = computePresentationSuggestedPrice({
+          newCost: newPresCost,
+          previousCost: previousPresCost,
+          currentPrice: currentPresPrice,
+          productEffectiveMarkupPct: cand.effectiveMarkup,
+        });
+
+        presSuggestions.push({
+          presentationId: pr.id,
+          name: pr.name,
+          factor,
+          isNew: false,
+          sellEnabled: true,
+          previousCost: previousPresCost,
+          newCost: newPresCost,
+          currentPrice: currentPresPrice,
+          suggestedPrice: suggestedPresPrice,
+        });
+      }
+
+      if (explicitlyUpdatedProductIds.has(cand.productId) && !hasNewSellablePresentations) {
+        continue;
+      }
+
+      const hasAnySuggestedPresPrice = presSuggestions.some((p) => p.suggestedPrice != null);
+      if (cand.effectiveMarkup == null && !hasAnySuggestedPresPrice && !hasNewSellablePresentations) {
+        continue;
+      }
+
+      finalCandidates.push({
+        productId: cand.productId,
+        name: cand.name,
+        sku: cand.sku,
+        newCost: cand.newCost,
+        currentPrice: cand.currentPrice,
+        effectiveMarkup: cand.effectiveMarkup,
+        ...(presSuggestions.length > 0 ? { presentations: presSuggestions } : {}),
+        hasNewSellablePresentations,
+      });
+    }
+
+    if (finalCandidates.length === 0) {
+      return empty;
+    }
+
     return computePurchasePriceSuggestions({
-      candidates: candidateByProduct.values(),
+      candidates: finalCandidates,
       oldCostByProduct,
       sameSupplierCostByProduct: supplierMaps.sameSupplierCostByProduct,
       lastAnySupplierByProduct: supplierMaps.lastAnySupplierByProduct,
@@ -1611,6 +2880,7 @@ export class PurchasesService {
           presentationId: string | null;
           presentationName: string | null;
           conversionFactor: number;
+          packagingLevels: StoredPackagingLevel[] | null;
           quantity: number;
           baseQty: number;
           unitCostDec: Prisma.Decimal;
@@ -1622,6 +2892,7 @@ export class PurchasesService {
           newPrice?: number;
         };
 
+        const oldItemById = new Map(purchase.items.map((o) => [o.id, o]));
         const incomingLines: NormalizedIncomingLine[] = [];
         let newTotalDec = new Prisma.Decimal(0);
 
@@ -1661,7 +2932,13 @@ export class PurchasesService {
           let presentationId: string | null = null;
           let presentationName: string | null = null;
           let conversionFactor = 1;
+          let packagingLevels: StoredPackagingLevel[] | null = null;
           let validQty: number;
+
+          const inputLevels =
+            Array.isArray(item.packagingLevels) && item.packagingLevels.length > 0
+              ? normalizeStoredPackagingLevels(item.packagingLevels)
+              : null;
 
           if (item.presentationId) {
             const presentation = await tx.productPresentation.findFirst({
@@ -1693,19 +2970,86 @@ export class PurchasesService {
             conversionFactor = Number(presentation.factor);
             presentationId = presentation.id;
             presentationName = presentation.name;
+            packagingLevels = inputLevels;
           } else {
-            const prodUnitCode = (product.unit || 'UND').trim().toUpperCase();
-            const unitRow = await tx.posUnit.findUnique({
-              where: { businessId_code: { businessId, code: prodUnitCode } },
-              select: { allowsDecimals: true },
-            });
-            validQty = validateProductQuantity(
-              prodUnitCode,
-              item.quantity,
-              product.name,
-              false,
-              unitRow?.allowsDecimals,
-            );
+            // 390c (#9): En una corrección, si la línea no trae presentationId, respetar packagingLevels/conversionFactor
+            // enviados, o conservar el factor/empaque previo de esa línea si no se enviaron cambios (nunca resetear a 1).
+            const explicitFactorProvided =
+              item.conversionFactor !== undefined && item.conversionFactor !== null;
+            const explicitLevelsProvided =
+              item.packagingLevels !== undefined && item.packagingLevels !== null;
+            const matchedOldForPreserve =
+              item.id && oldItemById.has(item.id.trim())
+                ? oldItemById.get(item.id.trim())!
+                : (() => {
+                    const sameProdOld = purchase.items.filter(
+                      (o) => o.productId === product.id && !o.presentationId,
+                    );
+                    return sameProdOld.length === 1 ? sameProdOld[0] : null;
+                  })();
+
+            if (inputLevels && inputLevels.length > 0) {
+              packagingLevels = inputLevels;
+              conversionFactor = computeFactorFromLevels(inputLevels);
+              presentationName =
+                item.presentationName !== undefined
+                  ? item.presentationName?.trim() || inputLevels[0].name
+                  : inputLevels[0].name;
+            } else if (explicitFactorProvided) {
+              conversionFactor = round3(Number(item.conversionFactor));
+              if (!Number.isFinite(conversionFactor) || conversionFactor <= 0) {
+                throw new BadRequestException('El factor de conversión debe ser mayor que 0.');
+              }
+              presentationName =
+                item.presentationName !== undefined
+                  ? item.presentationName?.trim() || null
+                  : matchedOldForPreserve?.presentationName ?? (conversionFactor > 1 ? 'Empaque' : null);
+              packagingLevels =
+                item.packagingLevels === null
+                  ? null
+                  : normalizeStoredPackagingLevels(matchedOldForPreserve?.packagingLevels);
+            } else if (
+              !explicitLevelsProvided &&
+              item.presentationId === undefined &&
+              matchedOldForPreserve &&
+              !matchedOldForPreserve.presentationId
+            ) {
+              conversionFactor = round3(Number(matchedOldForPreserve.conversionFactor ?? 1));
+              presentationName =
+                item.presentationName !== undefined
+                  ? item.presentationName?.trim() || null
+                  : matchedOldForPreserve.presentationName || null;
+              packagingLevels = normalizeStoredPackagingLevels(
+                matchedOldForPreserve.packagingLevels,
+              );
+            } else {
+              conversionFactor = 1;
+              presentationName = item.presentationName?.trim() || null;
+              packagingLevels = null;
+            }
+
+            if (conversionFactor > 1) {
+              validQty = validateProductQuantity(
+                presentationName || 'Empaque',
+                item.quantity,
+                product.name,
+                false,
+                false,
+              );
+            } else {
+              const prodUnitCode = (product.unit || 'UND').trim().toUpperCase();
+              const unitRow = await tx.posUnit.findUnique({
+                where: { businessId_code: { businessId, code: prodUnitCode } },
+                select: { allowsDecimals: true },
+              });
+              validQty = validateProductQuantity(
+                prodUnitCode,
+                item.quantity,
+                product.name,
+                false,
+                unitRow?.allowsDecimals,
+              );
+            }
           }
 
           const baseQty = round3(validQty * conversionFactor);
@@ -1726,6 +3070,7 @@ export class PurchasesService {
             presentationId,
             presentationName,
             conversionFactor,
+            packagingLevels,
             quantity: validQty,
             baseQty,
             unitCostDec,
@@ -1846,6 +3191,9 @@ export class PurchasesService {
           const oldQty = Number(oldItem.quantity);
           const oldUnitCost = Number(oldItem.unitCost);
           const oldPresId = oldItem.presentationId || null;
+          const oldPresName = oldItem.presentationName || null;
+          const oldFactor = Number(oldItem.conversionFactor ?? 1);
+          const oldLevels = oldItem.packagingLevels ?? null;
           const oldLot = oldItem.lotNumber || null;
           const oldExp = toYmd(oldItem.expiryDate);
           const newExp = toYmd(newLine.expiryDate);
@@ -1855,6 +3203,9 @@ export class PurchasesService {
             Math.abs(newLine.quantity - oldQty) > 0.0005 ||
             Math.abs(Number(newLine.unitCostDec) - oldUnitCost) > 0.00005 ||
             oldPresId !== newLine.presentationId ||
+            oldPresName !== newLine.presentationName ||
+            Math.abs(newLine.conversionFactor - oldFactor) > 0.0005 ||
+            JSON.stringify(oldLevels) !== JSON.stringify(newLine.packagingLevels ?? null) ||
             oldLot !== effectiveNewLot ||
             oldExp !== newExp ||
             newLine.updatePrice;
@@ -1868,7 +3219,9 @@ export class PurchasesService {
                 unitCost: round3(oldUnitCost),
                 subtotal: Number(new Prisma.Decimal(oldItem.subtotal.toString()).toDecimalPlaces(2)),
                 presentationId: oldPresId,
-                presentationName: oldItem.presentationName || null,
+                presentationName: oldPresName,
+                conversionFactor: oldFactor,
+                packagingLevels: oldLevels,
                 lotNumber: oldLot,
                 expiryDate: oldExp,
               },
@@ -1878,6 +3231,8 @@ export class PurchasesService {
                 subtotal: Number(newLine.subtotalDec),
                 presentationId: newLine.presentationId,
                 presentationName: newLine.presentationName,
+                conversionFactor: newLine.conversionFactor,
+                packagingLevels: newLine.packagingLevels ?? null,
                 lotNumber: effectiveNewLot,
                 expiryDate: newExp,
               },
@@ -2084,6 +3439,7 @@ export class PurchasesService {
             presentationId: i.presentationId || null,
             presentationName: i.presentationName || null,
             conversionFactor: Number(i.conversionFactor ?? 1),
+            packagingLevels: i.packagingLevels ?? null,
           })),
         };
 
@@ -2097,6 +3453,8 @@ export class PurchasesService {
             subtotal: Number(l.subtotalDec),
             presentationId: l.presentationId,
             presentationName: l.presentationName,
+            conversionFactor: l.conversionFactor,
+            packagingLevels: l.packagingLevels ?? null,
             lotNumber: l.lotNumber,
             expiryDate: toYmd(l.expiryDate),
           })),
@@ -2108,6 +3466,8 @@ export class PurchasesService {
             subtotal: Number(new Prisma.Decimal(i.subtotal.toString()).toDecimalPlaces(2)),
             presentationId: i.presentationId || null,
             presentationName: i.presentationName || null,
+            conversionFactor: Number(i.conversionFactor ?? 1),
+            packagingLevels: i.packagingLevels ?? null,
             lotNumber: i.lotNumber || null,
             expiryDate: toYmd(i.expiryDate),
           })),
@@ -2251,6 +3611,9 @@ export class PurchasesService {
               presentationId: newLine.presentationId,
               presentationName: newLine.presentationName,
               conversionFactor: new Prisma.Decimal(newLine.conversionFactor),
+              packagingLevels: newLine.packagingLevels
+                ? (newLine.packagingLevels as any)
+                : Prisma.JsonNull,
             },
           });
         }
@@ -2288,6 +3651,7 @@ export class PurchasesService {
               presentationId: line.presentationId,
               presentationName: line.presentationName,
               conversionFactor: new Prisma.Decimal(line.conversionFactor),
+              ...(line.packagingLevels ? { packagingLevels: line.packagingLevels as any } : {}),
             },
           });
 
@@ -3068,16 +4432,22 @@ export class PurchasesService {
       correctedByName: purchase.correctedBy?.name ?? purchase.correctedBy?.email ?? null,
       lastCorrectionReason: purchase.lastCorrectionReason ?? null,
       total: Number(new Prisma.Decimal(purchase.total != null ? purchase.total.toString() : 0).toDecimalPlaces(2)),
-      items: (purchase.items || []).map((i: any) => ({
-        ...i,
-        quantity: Number(i.quantity),
-        unitCost: Number(new Prisma.Decimal(i.unitCost != null ? i.unitCost.toString() : 0).toDecimalPlaces(2)),
-        subtotal: Number(new Prisma.Decimal(i.subtotal != null ? i.subtotal.toString() : 0).toDecimalPlaces(2)),
-        batchNumber: i.lotNumber ?? null,
-        presentationId: i.presentationId ?? null,
-        presentationName: i.presentationName ?? null,
-        conversionFactor: i.conversionFactor != null ? Number(i.conversionFactor) : 1,
-      })),
+      items: (purchase.items || []).map((i: any) => {
+        const qty = Number(i.quantity);
+        const factor = i.conversionFactor != null ? Number(i.conversionFactor) : 1;
+        return {
+          ...i,
+          quantity: qty,
+          unitCost: Number(new Prisma.Decimal(i.unitCost != null ? i.unitCost.toString() : 0).toDecimalPlaces(2)),
+          subtotal: Number(new Prisma.Decimal(i.subtotal != null ? i.subtotal.toString() : 0).toDecimalPlaces(2)),
+          batchNumber: i.lotNumber ?? null,
+          presentationId: i.presentationId ?? null,
+          presentationName: i.presentationName ?? null,
+          conversionFactor: factor,
+          baseQty: round3(qty * factor),
+          packagingLevels: i.packagingLevels ?? null,
+        };
+      }),
       payableAccount: purchase.payableAccount
         ? {
             ...purchase.payableAccount,
@@ -3121,25 +4491,46 @@ export class PurchasesService {
     });
 
     const results: Array<{ productId: string; productName: string; oldPrice: number; newPrice: number; markupPct: number | null }> = [];
+    const updatedPresentations: Array<{
+      productId: string;
+      presentationId: string;
+      name: string;
+      oldPrice: number;
+      newPrice: number;
+      oldSellEnabled: boolean;
+      sellEnabled: boolean;
+    }> = [];
 
     await this.prisma.$transaction(async (tx) => {
+      const processedProductIds = new Set<string>();
       for (const item of purchase.items) {
         if (!item.product) continue;
         const requested = dto.items?.find((i) => i.productId === item.productId);
         if (dto.items && dto.items.length > 0 && !requested) {
           continue;
         }
+        if (processedProductIds.has(item.productId)) {
+          continue;
+        }
+        processedProductIds.add(item.productId);
 
         const product = item.product;
+        const hasPresentationUpdatesOnly =
+          Boolean(requested?.presentationUpdates && requested.presentationUpdates.length > 0) &&
+          requested?.newPrice === undefined &&
+          requested?.markupPct === undefined;
+
         const effectiveMarkup = requested?.markupPct ?? product.markupPct ?? business?.defaultMarkupPct ?? null;
         let newPrice: number | null = null;
 
-        if (requested?.newPrice != null && requested.newPrice >= 0) {
-          newPrice = Number(requested.newPrice);
-        } else if (effectiveMarkup != null) {
-          const factor = (item as any).conversionFactor != null ? Number((item as any).conversionFactor) : 1;
-          const cost = Number(item.unitCost) / (factor || 1);
-          newPrice = Math.round(cost * (1 + effectiveMarkup / 100) * 100) / 100;
+        if (!hasPresentationUpdatesOnly) {
+          if (requested?.newPrice != null && requested.newPrice >= 0) {
+            newPrice = Number(requested.newPrice);
+          } else if (effectiveMarkup != null) {
+            const factor = (item as any).conversionFactor != null ? Number((item as any).conversionFactor) : 1;
+            const cost = Number(item.unitCost) / (factor || 1);
+            newPrice = Math.round(cost * (1 + effectiveMarkup / 100) * 100) / 100;
+          }
         }
 
         if (newPrice != null && newPrice !== product.price) {
@@ -3177,6 +4568,100 @@ export class PurchasesService {
             markupPct: effectiveMarkup,
           });
         }
+
+        // 390c (#10): Actualizar precio y/o sellEnabled de presentaciones en la misma transacción
+        if (requested?.presentationUpdates && requested.presentationUpdates.length > 0) {
+          for (const pu of requested.presentationUpdates) {
+            const pres = await tx.productPresentation.findFirst({
+              where: {
+                id: pu.presentationId,
+                businessId,
+                productId: product.id,
+              },
+            });
+            if (!pres) {
+              throw new NotFoundException(
+                `Presentación "${pu.presentationId}" no encontrada para "${product.name}".`,
+              );
+            }
+
+            const oldPresPrice = Number(pres.price ?? 0);
+            const nextPresPrice =
+              pu.newPrice != null && Number(pu.newPrice) >= 0
+                ? Number(pu.newPrice)
+                : oldPresPrice;
+            const oldSellEnabled = pres.sellEnabled !== false;
+            const nextSellEnabled =
+              pu.sellEnabled !== undefined ? Boolean(pu.sellEnabled) : oldSellEnabled;
+
+            if (
+              (pu.sellEnabled === true || (nextSellEnabled && pu.newPrice !== undefined)) &&
+              nextPresPrice <= 0
+            ) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'PRESENTATION_SELL_PRICE_REQUIRED',
+                message:
+                  'Poné un precio de venta antes de habilitar la venta de esta presentación.',
+              });
+            }
+
+            if (pres.isActive && !oldSellEnabled && nextSellEnabled) {
+              const activeSellableCount = await tx.productPresentation.count({
+                where: {
+                  businessId,
+                  productId: product.id,
+                  isActive: true,
+                  sellEnabled: true,
+                },
+              });
+              if (activeSellableCount >= MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT) {
+                throw new BadRequestException({
+                  statusCode: 400,
+                  error: 'Bad Request',
+                  code: 'PRESENTATION_SELLABLE_LIMIT_EXCEEDED',
+                  message: `Solo podés tener hasta ${MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT} formas de venta activas por producto.`,
+                });
+              }
+            }
+
+            if (nextPresPrice !== oldPresPrice || nextSellEnabled !== oldSellEnabled) {
+              await tx.productPresentation.update({
+                where: { id: pres.id },
+                data: {
+                  price: new Prisma.Decimal(nextPresPrice),
+                  sellEnabled: nextSellEnabled,
+                },
+              });
+
+              await this.auditService.record(
+                {
+                  businessId,
+                  userId,
+                  userRole,
+                  action: 'PRESENTATION_PRICE_UPDATED',
+                  entityType: 'ProductPresentation',
+                  entityId: pres.id,
+                  before: { price: oldPresPrice, sellEnabled: oldSellEnabled },
+                  after: { price: nextPresPrice, sellEnabled: nextSellEnabled },
+                  reason: `Actualización de precio de presentación posterior a compra factura ${purchase.invoiceNumber || purchase.id}`,
+                },
+                tx,
+              );
+
+              updatedPresentations.push({
+                productId: product.id,
+                presentationId: pres.id,
+                name: pres.name,
+                oldPrice: oldPresPrice,
+                newPrice: nextPresPrice,
+                oldSellEnabled,
+                sellEnabled: nextSellEnabled,
+              });
+            }
+          }
+        }
       }
 
       if (results.length > 0) {
@@ -3188,9 +4673,26 @@ export class PurchasesService {
       }
     });
 
+    if (updatedPresentations.length > 0) {
+      for (const up of updatedPresentations) {
+        try {
+          await this.sharedCatalogService.replicatePresentationUpsert(
+            businessId,
+            up.productId,
+            up.presentationId,
+          );
+        } catch (err: any) {
+          this.logger.warn(
+            `[applyPriceUpdates] No se pudo replicar presentación ${up.presentationId}: ${err?.message || err}`,
+          );
+        }
+      }
+    }
+
     return {
       updatedCount: results.length,
       updatedProducts: results,
+      updatedPresentations,
     };
   }
 }

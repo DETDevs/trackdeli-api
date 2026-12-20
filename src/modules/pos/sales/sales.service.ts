@@ -397,6 +397,14 @@ export class SalesService {
               message: `La presentación "${presentation.name}" de "${product.name}" está desactivada.`,
             });
           }
+          if (presentation.sellEnabled === false) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'PRESENTATION_NOT_SELLABLE',
+              message: `La presentación "${presentation.name}" de "${product.name}" es solo para compras y no está habilitada para venta.`,
+            });
+          }
 
           // Las presentaciones siempre se venden en cantidades enteras (salvo split sale)
           requestedQty = validateProductQuantity(

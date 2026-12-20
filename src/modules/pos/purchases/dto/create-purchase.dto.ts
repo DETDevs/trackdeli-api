@@ -7,8 +7,12 @@ import {
   Min,
   IsBoolean,
   ArrayMinSize,
+  ArrayMaxSize,
+  IsIn,
   IsInt,
+  IsNotEmpty,
   MaxLength,
+  ValidateIf,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PosPaymentMethod } from '@prisma/client';
@@ -18,6 +22,45 @@ import {
   ValidatePurchaseItemsExpiry,
 } from '../../../../common/utils/expiry-date.util';
 
+export class PackagingLevelInputDto {
+  @SanitizeText()
+  @IsString({ message: 'El nombre del nivel debe ser texto.' })
+  @IsNotEmpty({ message: 'El nombre del nivel de presentación es obligatorio.' })
+  @MaxLength(100, { message: 'El nombre del nivel no puede superar los 100 caracteres.' })
+  name: string;
+
+  @Type(() => Number)
+  @IsNumber({}, { message: 'La cantidad contenida debe ser un número.' })
+  @Min(0.001, { message: 'La cantidad contenida debe ser mayor que 0.' })
+  containsNext: number;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsString()
+  presentationId?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  sellEnabled?: boolean;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El precio del nivel debe ser un número.' })
+  @Min(0, { message: 'El precio del nivel no puede ser negativo.' })
+  price?: number | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsString()
+  @MaxLength(50, { message: 'El código de barras no puede superar los 50 caracteres.' })
+  barcode?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  confirmFactorChange?: boolean;
+}
+
 export class PurchaseItemDto {
   @IsString()
   productId: string;
@@ -25,6 +68,33 @@ export class PurchaseItemDto {
   @IsOptional()
   @IsString()
   presentationId?: string;
+
+  @IsOptional()
+  @SanitizeText()
+  @IsString()
+  @MaxLength(100)
+  presentationName?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El factor de conversión debe ser un número.' })
+  @Min(0.001, { message: 'El factor de conversión debe ser mayor que 0.' })
+  conversionFactor?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(2, {
+    message: 'Se admiten como máximo 3 niveles de presentación (2 envases sobre la unidad base).',
+  })
+  @ValidateNested({ each: true })
+  @Type(() => PackagingLevelInputDto)
+  packagingLevels?: PackagingLevelInputDto[];
+
+  @IsOptional()
+  @IsIn(['PURCHASE_ONLY', 'SAVE_TO_PRODUCT'], {
+    message: 'El modo de guardado debe ser PURCHASE_ONLY o SAVE_TO_PRODUCT.',
+  })
+  packagingSaveMode?: 'PURCHASE_ONLY' | 'SAVE_TO_PRODUCT';
 
   @IsNumber()
   @Min(0.001)

@@ -2,6 +2,7 @@ import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
+  IsIn,
   IsNumber,
   IsOptional,
   IsString,
@@ -9,6 +10,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { PackagingLevelInputDto } from './create-purchase.dto';
 
 export const PREVIEW_PRICE_SUGGESTIONS_MAX_ITEMS = 500;
 
@@ -32,6 +34,17 @@ export class PreviewPriceSuggestionItemDto {
   @IsOptional()
   @IsBoolean()
   updatePrice?: boolean;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(2)
+  @ValidateNested({ each: true })
+  @Type(() => PackagingLevelInputDto)
+  packagingLevels?: PackagingLevelInputDto[];
+
+  @IsOptional()
+  @IsIn(['PURCHASE_ONLY', 'SAVE_TO_PRODUCT'])
+  packagingSaveMode?: 'PURCHASE_ONLY' | 'SAVE_TO_PRODUCT';
 }
 
 export class PreviewPriceSuggestionsDto {

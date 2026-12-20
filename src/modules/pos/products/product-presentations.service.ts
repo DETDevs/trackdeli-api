@@ -12,6 +12,8 @@ import { UpdatePresentationDto } from './dto/update-presentation.dto';
 import { round3 } from './product-unit.util';
 
 export const MAX_ACTIVE_PRESENTATIONS_PER_PRODUCT = 5;
+export const MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT = 5;
+export const MAX_TOTAL_PRESENTATIONS_PER_PRODUCT = 8;
 
 export function canSeePresentationCost(userRole?: string): boolean {
   return !userRole || userRole === UserRole.ENCARGADO || userRole === UserRole.SUPERADMIN;
@@ -35,6 +37,9 @@ export function formatPresentation(p: any, userRole?: string, productStock?: num
     isDefaultPurchase: Boolean(p.isDefaultPurchase),
     sortOrder: p.sortOrder != null ? Number(p.sortOrder) : 0,
     isActive: Boolean(p.isActive),
+    sellEnabled: p.sellEnabled !== false,
+    childPresentationId: p.childPresentationId ?? null,
+    unitsPerParent: p.unitsPerParent != null ? Number(p.unitsPerParent) : null,
     sharedPresentationId: p.sharedPresentationId ?? null,
     priceOverridden: Boolean(p.priceOverridden),
     isShared: Boolean(p.sharedPresentationId),
@@ -151,6 +156,7 @@ export class ProductPresentationsService {
     productId: string,
     includeInactive = false,
     userRole?: string,
+    includePurchaseOnly = false,
   ) {
     const product = await this.prisma.product.findFirst({
       where: { id: productId, businessId },
@@ -160,15 +166,17 @@ export class ProductPresentationsService {
       throw new NotFoundException('Producto no encontrado.');
     }
 
-    const canSeeInactive =
-      includeInactive &&
-      (!userRole || userRole === UserRole.ENCARGADO || userRole === UserRole.SUPERADMIN);
+    const isPrivilegedRole =
+      !userRole || userRole === UserRole.ENCARGADO || userRole === UserRole.SUPERADMIN;
+    const canSeeInactive = includeInactive && isPrivilegedRole;
+    const canSeePurchaseOnly = (includePurchaseOnly || includeInactive) && isPrivilegedRole;
 
     const rows = await this.prisma.productPresentation.findMany({
       where: {
         businessId,
         productId,
         ...(canSeeInactive ? {} : { isActive: true }),
+        ...(canSeePurchaseOnly ? {} : { sellEnabled: true }),
       },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
@@ -211,22 +219,62 @@ export class ProductPresentationsService {
       throw new BadRequestException('El precio de la presentación debe ser mayor o igual a 0.');
     }
 
+    const sellEnabled = dto.sellEnabled !== undefined ? Boolean(dto.sellEnabled) : true;
+    if (sellEnabled && price <= 0) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'PRESENTATION_SELL_PRICE_REQUIRED',
+        message: 'Poné un precio de venta antes de habilitar la venta de esta presentación.',
+      });
+    }
+
     this.validateWholesalePair(price, dto.wholesalePrice, dto.wholesaleMinQty);
 
     const barcode = dto.barcode?.trim() || null;
     const sku = dto.sku?.trim() || null;
+    const childPresentationId = dto.childPresentationId?.trim() || null;
+    const unitsPerParent =
+      dto.unitsPerParent != null && Number.isFinite(Number(dto.unitsPerParent))
+        ? round3(Number(dto.unitsPerParent))
+        : null;
 
     const created = await this.prisma.$transaction(async (tx) => {
-      const activeCount = await tx.productPresentation.count({
-        where: { businessId, productId, isActive: true },
-      });
-      if (activeCount >= MAX_ACTIVE_PRESENTATIONS_PER_PRODUCT) {
+      const [activeTotalCount, activeSellableCount] = await Promise.all([
+        tx.productPresentation.count({
+          where: { businessId, productId, isActive: true },
+        }),
+        tx.productPresentation.count({
+          where: { businessId, productId, isActive: true, sellEnabled: true },
+        }),
+      ]);
+      if (activeTotalCount >= MAX_TOTAL_PRESENTATIONS_PER_PRODUCT) {
         throw new BadRequestException({
           statusCode: 400,
           error: 'Bad Request',
           code: 'PRESENTATION_LIMIT_EXCEEDED',
-          message: `Solo podés tener hasta ${MAX_ACTIVE_PRESENTATIONS_PER_PRODUCT} presentaciones activas por producto.`,
+          message: `Solo podés tener hasta ${MAX_TOTAL_PRESENTATIONS_PER_PRODUCT} presentaciones activas en total por producto.`,
         });
+      }
+      if (sellEnabled && activeSellableCount >= MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'PRESENTATION_SELLABLE_LIMIT_EXCEEDED',
+          message: `Solo podés tener hasta ${MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT} formas de venta activas por producto.`,
+        });
+      }
+
+      if (childPresentationId) {
+        const childPres = await tx.productPresentation.findFirst({
+          where: { id: childPresentationId, businessId, productId },
+          select: { id: true },
+        });
+        if (!childPres) {
+          throw new BadRequestException(
+            'La presentación contenida seleccionada no pertenece a este producto.',
+          );
+        }
       }
 
       const duplicateName = await tx.productPresentation.findFirst({
@@ -280,6 +328,9 @@ export class ProductPresentationsService {
           sortOrder: dto.sortOrder !== undefined ? Number(dto.sortOrder) : 0,
           priceOverridden,
           isActive: true,
+          sellEnabled,
+          childPresentationId,
+          unitsPerParent: unitsPerParent != null ? new Prisma.Decimal(unitsPerParent) : null,
         },
       });
     });
@@ -335,6 +386,22 @@ export class ProductPresentationsService {
       throw new BadRequestException('El precio de la presentación debe ser mayor o igual a 0.');
     }
 
+    const effectiveSellEnabled =
+      dto.sellEnabled !== undefined
+        ? Boolean(dto.sellEnabled)
+        : existing.sellEnabled !== false;
+    if (
+      (dto.sellEnabled === true || (effectiveSellEnabled && dto.price !== undefined)) &&
+      effectivePrice <= 0
+    ) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'PRESENTATION_SELL_PRICE_REQUIRED',
+        message: 'Poné un precio de venta antes de habilitar la venta de esta presentación.',
+      });
+    }
+
     const effectiveWholesalePrice =
       dto.wholesalePrice !== undefined
         ? dto.wholesalePrice
@@ -381,17 +448,61 @@ export class ProductPresentationsService {
         }
       }
 
-      if (!existing.isActive && dto.isActive === true) {
-        const activeCount = await tx.productPresentation.count({
+      const nextIsActive =
+        dto.isActive !== undefined ? Boolean(dto.isActive) : Boolean(existing.isActive);
+      const nextSellEnabled =
+        dto.sellEnabled !== undefined
+          ? Boolean(dto.sellEnabled)
+          : existing.sellEnabled !== false;
+
+      const becomingActive = !existing.isActive && nextIsActive;
+      const becomingActiveSellable =
+        nextIsActive && nextSellEnabled && (!existing.isActive || existing.sellEnabled === false);
+
+      if (becomingActive) {
+        const activeTotalCount = await tx.productPresentation.count({
           where: { businessId, productId, isActive: true },
         });
-        if (activeCount >= MAX_ACTIVE_PRESENTATIONS_PER_PRODUCT) {
+        if (activeTotalCount >= MAX_TOTAL_PRESENTATIONS_PER_PRODUCT) {
           throw new BadRequestException({
             statusCode: 400,
             error: 'Bad Request',
             code: 'PRESENTATION_LIMIT_EXCEEDED',
-            message: `Solo podés tener hasta ${MAX_ACTIVE_PRESENTATIONS_PER_PRODUCT} presentaciones activas por producto.`,
+            message: `Solo podés tener hasta ${MAX_TOTAL_PRESENTATIONS_PER_PRODUCT} presentaciones activas en total por producto.`,
           });
+        }
+      }
+
+      if (becomingActiveSellable) {
+        const activeSellableCount = await tx.productPresentation.count({
+          where: { businessId, productId, isActive: true, sellEnabled: true },
+        });
+        if (activeSellableCount >= MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'PRESENTATION_SELLABLE_LIMIT_EXCEEDED',
+            message: `Solo podés tener hasta ${MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT} formas de venta activas por producto.`,
+          });
+        }
+      }
+
+      const nextChildPresId =
+        dto.childPresentationId !== undefined
+          ? dto.childPresentationId?.trim() || null
+          : undefined;
+      if (nextChildPresId) {
+        if (nextChildPresId === presentationId) {
+          throw new BadRequestException('Una presentación no puede contenerse a sí misma.');
+        }
+        const childPres = await tx.productPresentation.findFirst({
+          where: { id: nextChildPresId, businessId, productId },
+          select: { id: true },
+        });
+        if (!childPres) {
+          throw new BadRequestException(
+            'La presentación contenida seleccionada no pertenece a este producto.',
+          );
         }
       }
 
@@ -433,6 +544,12 @@ export class ProductPresentationsService {
           }),
           ...(dto.sortOrder !== undefined && { sortOrder: Number(dto.sortOrder) }),
           ...(dto.isActive !== undefined && { isActive: Boolean(dto.isActive) }),
+          ...(dto.sellEnabled !== undefined && { sellEnabled: Boolean(dto.sellEnabled) }),
+          ...(nextChildPresId !== undefined && { childPresentationId: nextChildPresId }),
+          ...(dto.unitsPerParent !== undefined && {
+            unitsPerParent:
+              dto.unitsPerParent != null ? new Prisma.Decimal(round3(Number(dto.unitsPerParent))) : null,
+          }),
           ...((dto.priceOverridden !== undefined || dto.price_overridden !== undefined) && {
             priceOverridden: Boolean(
               dto.priceOverridden !== undefined ? dto.priceOverridden : dto.price_overridden,

@@ -1416,7 +1416,7 @@ export class OfflineService {
         include: {
           category: true,
           presentations: {
-            where: { isActive: true },
+            where: { isActive: true, sellEnabled: true },
             orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
           },
           recipeComponents: {
