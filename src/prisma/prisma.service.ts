@@ -2502,6 +2502,7 @@ WHERE a."customerId" = c."id"
       await this.ensureBusinessActivitySchema();
       await this.ensureCobrosUnitsSchema();
       await this.ensurePurchasePackagingLevelsSchema();
+      await this.ensureSupplierInvoiceTaxMemorySchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10459,6 +10460,36 @@ WHERE a."customerId" = c."id"
     } catch (err: any) {
       this.logger.warn(
         `[PrismaService] ⚠ 390c - Advertencia sincronizando presentaciones multinivel: ${err?.message || err}`,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * 391a — Detección de IVA incluido en precios de factura y memoria por proveedor:
+   * Transacción idempotente con advisory lock 340034:
+   * - pos_suppliers."invoicePricesIncludeTax" BOOLEAN (nullable)
+   */
+  private async ensureSupplierInvoiceTaxMemorySchema(): Promise<void> {
+    try {
+      await this.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(340034);`);
+
+          await tx.$executeRawUnsafe(`
+            ALTER TABLE "pos_suppliers"
+            ADD COLUMN IF NOT EXISTS "invoicePricesIncludeTax" BOOLEAN;
+          `);
+
+          this.logger.log(
+            '[PrismaService] ✓ 391a - Columna pos_suppliers.invoicePricesIncludeTax sincronizada',
+          );
+        },
+        { maxWait: 10000, timeout: 60000 },
+      );
+    } catch (err: any) {
+      this.logger.warn(
+        `[PrismaService] ⚠ 391a - Advertencia sincronizando memoria de IVA por proveedor: ${err?.message || err}`,
       );
       throw err;
     }

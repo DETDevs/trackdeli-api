@@ -38,6 +38,10 @@ import {
   SupplierPackagingHistoryEntry,
 } from './invoice-matcher.util';
 import { normalizeStoredPackagingLevels } from './invoice-packaging.util';
+import {
+  computeUnitCostWithoutTax,
+  detectInvoiceTaxInclusion,
+} from './invoice-tax.util';
 
 @Injectable()
 export class InvoiceScanService {
@@ -345,7 +349,7 @@ export class InvoiceScanService {
 
     const suppliers = await this.prisma.supplier.findMany({
       where: { businessId, isActive: true },
-      select: { id: true, name: true, taxId: true },
+      select: { id: true, name: true, taxId: true, invoicePricesIncludeTax: true },
     });
 
     // 386a: Si viene supplierId explícito, validar que pertenezca al negocio activo.
@@ -580,6 +584,64 @@ export class InvoiceScanService {
         currencySymbol,
       });
 
+    // 391a: Detección de precios con IVA incluido y respaldo por memoria de proveedor
+    const matchedSupplierRecord = matchedSupplier
+      ? suppliers.find((s) => s.id === matchedSupplier.id) ?? null
+      : null;
+    const taxDetection = detectInvoiceTaxInclusion({
+      lines: matchedLines.map((l) => ({
+        quantity: l.quantity,
+        unitCost: l.unitCost,
+      })),
+      subtotal: raw.subtotal,
+      tax: raw.tax,
+      total: raw.total,
+      headerTaxRate: costResolution.effectiveTaxRate,
+      supplierInvoicePricesIncludeTax:
+        matchedSupplierRecord?.invoicePricesIncludeTax ?? null,
+    });
+
+    // 391a: Coherencia de effectiveLinesIncludeTax y taxRate con taxDetection
+    const effectiveLinesIncludeTax =
+      taxDetection.linePrices === 'INCLUDED'
+        ? true
+        : taxDetection.linePrices === 'EXCLUDED'
+          ? false
+          : costResolution.effectiveLinesIncludeTax;
+    const effectiveHeaderTaxRate =
+      taxDetection.taxRate ?? costResolution.effectiveTaxRate;
+
+    // 391a:
+    // - Con INCLUDED: unitCost se conserva leído tal cual, unitCostWithTax = unitCost (nunca doble IVA),
+    //   y unitCostWithoutTax = unitCost / (1 + taxRate) a 4 decimales.
+    // - Con EXCLUDED: unitCostWithTax = unitCost × (1 + taxRate) (sin unitCostWithoutTax).
+    const linesWithTaxInfo = matchedLines.map((l) => {
+      if (taxDetection.linePrices === 'INCLUDED') {
+        const withoutTax =
+          effectiveHeaderTaxRate != null && effectiveHeaderTaxRate > 0
+            ? computeUnitCostWithoutTax(l.unitCost, effectiveHeaderTaxRate)
+            : null;
+        return {
+          ...l,
+          unitCostWithTax: l.unitCost != null ? l.unitCost : null,
+          ...(withoutTax != null ? { unitCostWithoutTax: withoutTax } : {}),
+        };
+      }
+      if (taxDetection.linePrices === 'EXCLUDED') {
+        const withTax =
+          l.unitCost != null &&
+          effectiveHeaderTaxRate != null &&
+          effectiveHeaderTaxRate > 0
+            ? Math.round(l.unitCost * (1 + effectiveHeaderTaxRate) * 10000) / 10000
+            : null;
+        return {
+          ...l,
+          unitCostWithTax: withTax,
+        };
+      }
+      return l;
+    });
+
     // 382a #6: Si currency viene null, asumir la moneda del negocio y NO marcar currencyMismatch
     const effectiveCurrency = (raw.currency || businessCurrency).toUpperCase();
     const currencyMismatch =
@@ -605,12 +667,13 @@ export class InvoiceScanService {
         currency: effectiveCurrency,
         subtotal: raw.subtotal,
         tax: raw.tax,
-        taxRate: costResolution.effectiveTaxRate,
-        linesIncludeTax: costResolution.effectiveLinesIncludeTax,
+        taxRate: effectiveHeaderTaxRate,
+        linesIncludeTax: effectiveLinesIncludeTax,
         total: raw.total,
       },
       matchedSupplier,
-      lines: matchedLines,
+      lines: linesWithTaxInfo,
+      taxDetection,
       checks: {
         sumMatchesTotal: costResolution.sumMatchesTotal,
         difference: costResolution.difference,

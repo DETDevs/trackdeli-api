@@ -1178,9 +1178,11 @@ model Supplier {
   email      String?    @db.VarChar(150)
   address    String?    @db.VarChar(300)
   taxId      String?    @db.VarChar(50)
-  notes      String?
-  isActive   Boolean    @default(true)
-  products   Product[]
+  notes                   String?
+  isActive                Boolean    @default(true)
+  // 391a - Memoria por proveedor: si los precios de línea de sus facturas ya incluyen IVA
+  invoicePricesIncludeTax Boolean?
+  products                Product[]
   purchases  Purchase[]
   payableAccounts      PayableAccount[]
   warrantyDamagedUnits PosWarrantyDamagedUnit[]

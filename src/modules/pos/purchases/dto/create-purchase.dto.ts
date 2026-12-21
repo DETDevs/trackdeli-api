@@ -178,6 +178,17 @@ export class CreatePurchaseDto {
   @IsBoolean()
   deductFromCurrentShift?: boolean;
 
+  /** 391a: Memoria por proveedor cuando la compra viene de factura escaneada (opcional) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsBoolean()
+  invoicePricesIncludeTax?: boolean | null;
+
+  /** 391a: Alternativa para enviar directamente taxDetection.linePrices ('INCLUDED' | 'EXCLUDED') */
+  @IsOptional()
+  @IsIn(['INCLUDED', 'EXCLUDED', 'MISMATCH', 'UNKNOWN'])
+  taxLinePrices?: 'INCLUDED' | 'EXCLUDED' | 'MISMATCH' | 'UNKNOWN';
+
   @IsArray()
   @ArrayMinSize(1)
   @ValidateNested({ each: true })

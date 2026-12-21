@@ -102,6 +102,8 @@ export interface MatchedInvoiceLine {
   discountPct: number | null;
   unitCost: number | null;
   unitCostWithTax: number | null;
+  /** 391a: Solo presente cuando taxDetection.linePrices === 'INCLUDED' y taxRate > 0 */
+  unitCostWithoutTax?: number;
   lineTotal: number | null;
   lotNumber: string | null;
   expiryDate: string | null;
@@ -477,6 +479,7 @@ export function resolveInvoiceCostsAndChecks(
     );
 
     let unitCost: number | null = null;
+    let lineDerivedWithoutTax = false;
 
     if (discountPct != null && rawUnitCost != null) {
       // Rama 1: descuento explícito en la línea
@@ -490,6 +493,7 @@ export function resolveInvoiceCostsAndChecks(
       let derived = lineTotal / qty;
       if (effectiveLinesIncludeTax && effectiveTaxRate != null && effectiveTaxRate > 0) {
         derived = derived / (1 + effectiveTaxRate);
+        lineDerivedWithoutTax = true;
       }
       unitCost = round4(derived);
       usedLineTotalDerivation = true;
@@ -500,7 +504,9 @@ export function resolveInvoiceCostsAndChecks(
 
     const unitCostWithTax =
       unitCost != null && effectiveTaxRate != null && effectiveTaxRate > 0
-        ? round4(unitCost * (1 + effectiveTaxRate))
+        ? effectiveLinesIncludeTax && !lineDerivedWithoutTax
+          ? round4(unitCost)
+          : round4(unitCost * (1 + effectiveTaxRate))
         : null;
 
     return {

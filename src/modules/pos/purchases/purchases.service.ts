@@ -951,6 +951,25 @@ export class PurchasesService {
         await recalculateDependentParentsForComponents(tx, businessId, touchedProductIds);
       }
 
+      // 391a: Guardar memoria de IVA incluido por proveedor cuando la compra viene de factura
+      // y la detección fue INCLUDED o EXCLUDED (o se envió invoicePricesIncludeTax explícito).
+      if (dto.supplierId) {
+        const resolvedSupplierTaxMemory =
+          typeof dto.invoicePricesIncludeTax === 'boolean'
+            ? dto.invoicePricesIncludeTax
+            : dto.taxLinePrices === 'INCLUDED'
+              ? true
+              : dto.taxLinePrices === 'EXCLUDED'
+                ? false
+                : null;
+        if (resolvedSupplierTaxMemory !== null) {
+          await tx.supplier.update({
+            where: { id: dto.supplierId },
+            data: { invoicePricesIncludeTax: resolvedSupplierTaxMemory },
+          });
+        }
+      }
+
       // 382a + 390c: Aprender códigos de proveedor y memoria de presentación proveedor+producto en la misma transacción
       if (dto.supplierId && resolvedItemMemory.length > 0) {
         const now = new Date();
