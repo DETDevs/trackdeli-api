@@ -750,6 +750,8 @@ export class SharedCatalogService {
                 isDefaultPurchase: pr.isDefaultPurchase,
                 sortOrder: pr.sortOrder,
                 isActive: true,
+                sellEnabled: pr.sellEnabled !== false,
+                unitsPerParent: pr.unitsPerParent ?? null,
                 sharedPresentationId: spId,
                 priceOverridden: false,
               },
@@ -1316,6 +1318,8 @@ export class SharedCatalogService {
                 isDefaultPurchase: pr.isDefaultPurchase,
                 sortOrder: pr.sortOrder,
                 isActive: true,
+                sellEnabled: pr.sellEnabled !== false,
+                unitsPerParent: pr.unitsPerParent ?? null,
                 sharedPresentationId: pr.sharedPresentationId!,
                 priceOverridden: false,
               },
@@ -1641,6 +1645,8 @@ export class SharedCatalogService {
               sku: cleanCode(sourcePres!.sku),
               isDefaultPurchase: sourcePres!.isDefaultPurchase,
               sortOrder: sourcePres!.sortOrder,
+              sellEnabled: sourcePres!.sellEnabled !== false,
+              unitsPerParent: sourcePres!.unitsPerParent ?? null,
             };
             if (canPropagatePrice && !existingPeerPres.priceOverridden) {
               updateData.price = sourcePres!.price;
@@ -1668,6 +1674,8 @@ export class SharedCatalogService {
                 cost: sourcePres!.cost, // valor inicial al crear la réplica
                 isDefaultPurchase: sourcePres!.isDefaultPurchase,
                 sortOrder: sourcePres!.sortOrder,
+                sellEnabled: sourcePres!.sellEnabled !== false,
+                unitsPerParent: sourcePres!.unitsPerParent ?? null,
                 isActive: true,
                 sharedPresentationId: sourcePres!.sharedPresentationId!,
                 priceOverridden: false,

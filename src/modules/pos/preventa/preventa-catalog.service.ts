@@ -173,7 +173,7 @@ export class PreventaCatalogService {
           wholesalePrice: true,
           updatedAt: true,
           presentations: {
-            where: { isActive: true },
+            where: { isActive: true, sellEnabled: true },
             select: {
               id: true,
               name: true,
@@ -240,7 +240,7 @@ export class PreventaCatalogService {
         wholesalePrice: true,
         updatedAt: true,
         presentations: {
-          where: { isActive: true },
+          where: { isActive: true, sellEnabled: true },
           select: {
             id: true,
             name: true,

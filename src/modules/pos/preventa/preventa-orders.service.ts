@@ -208,7 +208,7 @@ export class PreventaOrdersService {
       },
       include: {
         presentations: {
-          where: { isActive: true },
+          where: { isActive: true, sellEnabled: true },
         },
       },
     });

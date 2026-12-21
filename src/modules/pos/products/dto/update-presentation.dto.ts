@@ -85,4 +85,18 @@ export class UpdatePresentationDto {
   @IsOptional()
   @IsBoolean()
   price_overridden?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  sellEnabled?: boolean;
+
+  @IsOptional()
+  @IsString()
+  childPresentationId?: string | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({}, { message: 'Las unidades por envase deben ser un número.' })
+  @Min(0.001, { message: 'Las unidades por envase deben ser mayores que 0.' })
+  unitsPerParent?: number | null;
 }

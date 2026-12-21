@@ -1,4 +1,5 @@
 import {
+  ArrayMaxSize,
   ArrayMinSize,
   IsArray,
   IsBoolean,
@@ -17,6 +18,7 @@ import {
   IsValidDateInRange,
   ValidatePurchaseItemsExpiry,
 } from '../../../../common/utils/expiry-date.util';
+import { PackagingLevelInputDto } from './create-purchase.dto';
 
 export class CorrectPurchaseItemDto {
   @IsOptional()
@@ -30,6 +32,30 @@ export class CorrectPurchaseItemDto {
   @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsString()
   presentationId?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @SanitizeText()
+  @IsString()
+  @MaxLength(100)
+  presentationName?: string | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El factor de conversión debe ser un número.' })
+  @Min(0.001, { message: 'El factor de conversión debe ser mayor que 0.' })
+  conversionFactor?: number | null;
+
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsArray()
+  @ArrayMaxSize(2, {
+    message: 'Se admiten como máximo 3 niveles de presentación (2 envases sobre la unidad base).',
+  })
+  @ValidateNested({ each: true })
+  @Type(() => PackagingLevelInputDto)
+  packagingLevels?: PackagingLevelInputDto[] | null;
 
   @Type(() => Number)
   @IsNumber({}, { message: 'La cantidad debe ser un número válido.' })

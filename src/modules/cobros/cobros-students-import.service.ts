@@ -32,6 +32,7 @@ import {
 import { buildUtf8BomCsv } from './cobros-csv.util';
 import { CobrosChargesService } from './cobros-charges.service';
 import {
+  COBROS_GENERIC_DEFAULT_GROUP_LEVEL,
   COBROS_GENERIC_DEFAULT_GROUP_NAME,
   CobrosUnitsService,
 } from './cobros-units.service';
@@ -79,6 +80,7 @@ const IMPORT_HEADER_SPECS: Record<string, HeaderColumnSpec> = {
     required: true,
   },
   [normalizeCobrosText('Grado')]: { field: 'groupName', label: 'Grado', required: true },
+  [normalizeCobrosText('Grupo')]: { field: 'groupName', label: 'Grupo', required: false },
   [normalizeCobrosText('Sección')]: { field: 'section', label: 'Sección', required: false },
   [normalizeCobrosText('Nombre del tutor')]: {
     field: 'tutorName',
@@ -111,6 +113,7 @@ const IMPORT_HEADER_SPECS: Record<string, HeaderColumnSpec> = {
 const COBROS_CLIENTS_TEMPLATE_HEADERS = [
   'Código',
   'Nombre completo',
+  'Grupo',
   'Teléfono',
   'Fecha de ingreso',
   'Notas',
@@ -343,14 +346,10 @@ export class CobrosStudentsImportService {
     const isGenericUnit = Boolean(targetUnit && targetUnit.verticalType !== 'COLEGIO');
 
     // 1. Precarga en memoria (3 consultas planas, cero N+1)
-    const [activeGroups, existingFamilies, existingStudents] = await Promise.all([
+    const [allBusinessGroups, existingFamilies, existingStudents] = await Promise.all([
       this.prisma.cobrosGroup.findMany({
-        where: {
-          businessId,
-          isActive: true,
-          ...(targetUnitId ? { unitId: targetUnitId } : {}),
-        },
-        select: { id: true, name: true },
+        where: { businessId },
+        select: { id: true, name: true, unitId: true, isActive: true },
       }),
       this.prisma.cobrosFamily.findMany({
         where: {
@@ -366,6 +365,26 @@ export class CobrosStudentsImportService {
       }),
     ]);
 
+    const activeGroups = allBusinessGroups.filter(
+      (g) => g.isActive && (!targetUnitId || g.unitId === targetUnitId),
+    );
+    const unitInactiveGroupsByNorm = new Map<string, { id: string; name: string }>();
+    const otherUnitGroupsByNorm = new Map<string, { id: string; name: string }>();
+    if (isGenericUnit && targetUnitId) {
+      for (const g of allBusinessGroups) {
+        const key = normalizeCobrosText(g.name);
+        if (g.unitId === targetUnitId && !g.isActive) {
+          if (!unitInactiveGroupsByNorm.has(key)) {
+            unitInactiveGroupsByNorm.set(key, { id: g.id, name: g.name });
+          }
+        } else if (g.unitId !== targetUnitId) {
+          if (!otherUnitGroupsByNorm.has(key)) {
+            otherUnitGroupsByNorm.set(key, { id: g.id, name: g.name });
+          }
+        }
+      }
+    }
+
     const existingGenericClientByName = new Map<string, string>();
     if (isGenericUnit && targetUnitId) {
       for (const st of existingStudents) {
@@ -377,13 +396,8 @@ export class CobrosStudentsImportService {
         }
       }
     }
-    const existingGenericDefaultGroup = isGenericUnit
-      ? activeGroups.find(
-          (g) =>
-            normalizeCobrosText(g.name) ===
-            normalizeCobrosText(COBROS_GENERIC_DEFAULT_GROUP_NAME),
-        ) ?? activeGroups[0] ?? null
-      : null;
+    const newGenericGroupsByNorm = new Map<string, string>();
+    const usedNewGenericGroupKeys = new Set<string>();
 
     // Índice de grados activos normalizados (detecta ambigüedad si 2 grados coinciden al normalizar)
     const groupsByNormName = new Map<string, Array<{ id: string; name: string }>>();
@@ -481,20 +495,45 @@ export class CobrosStudentsImportService {
         errors.push('El nombre completo no puede superar 160 caracteres.');
       }
 
-      // Grado (en unidades no escolares no se exige: usa grupo automático "Capillas")
+      // Grado / Grupo
       let matchedGroup: { id: string; name: string } | null = null;
+      let groupAction: 'EXISTING' | 'NEW' = 'EXISTING';
+      let pendingNewGroupNormKey: string | null = null;
       if (isGenericUnit) {
-        if (groupName) {
-          const matches = groupsByNormName.get(normalizeCobrosText(groupName)) || [];
-          matchedGroup = matches[0] ?? existingGenericDefaultGroup ?? {
-            id: '__AUTO_GENERIC_GROUP__',
-            name: COBROS_GENERIC_DEFAULT_GROUP_NAME,
-          };
+        const desiredGroupName = groupName || COBROS_GENERIC_DEFAULT_GROUP_NAME;
+        if (desiredGroupName.length > 100) {
+          errors.push('El nombre del grupo no puede superar 100 caracteres.');
         } else {
-          matchedGroup = existingGenericDefaultGroup ?? {
-            id: '__AUTO_GENERIC_GROUP__',
-            name: COBROS_GENERIC_DEFAULT_GROUP_NAME,
-          };
+          const normGroupKey = normalizeCobrosText(desiredGroupName);
+          const matches = groupsByNormName.get(normGroupKey) || [];
+          if (matches.length === 1) {
+            matchedGroup = matches[0];
+            groupAction = 'EXISTING';
+          } else if (matches.length > 1) {
+            errors.push(
+              `El grupo "${desiredGroupName}" es ambiguo porque coincide con varios grupos activos (${matches.map((m) => m.name).join(', ')}).`,
+            );
+          } else if (unitInactiveGroupsByNorm.has(normGroupKey)) {
+            errors.push(
+              `El grupo "${desiredGroupName}" está inactivo en esta unidad. Reactivalo antes de importar.`,
+            );
+          } else if (otherUnitGroupsByNorm.has(normGroupKey)) {
+            errors.push(
+              `El grupo "${desiredGroupName}" ya existe en otra unidad de cobro. Usá otro nombre.`,
+            );
+          } else {
+            // Grupo nuevo: se listará en groupsToCreate y se creará en la misma transacción al aplicar
+            if (!newGenericGroupsByNorm.has(normGroupKey)) {
+              newGenericGroupsByNorm.set(normGroupKey, desiredGroupName);
+            }
+            const canonicalName = newGenericGroupsByNorm.get(normGroupKey)!;
+            matchedGroup = {
+              id: `__NEW_GROUP__::${normGroupKey}`,
+              name: canonicalName,
+            };
+            groupAction = 'NEW';
+            pendingNewGroupNormKey = normGroupKey;
+          }
         }
       } else if (!groupName) {
         errors.push('El grado es obligatorio.');
@@ -678,6 +717,9 @@ export class CobrosStudentsImportService {
         } else {
           usedNewFamilyIds.add(resolvedFamilyId);
         }
+        if (pendingNewGroupNormKey) {
+          usedNewGenericGroupKeys.add(pendingNewGroupNormKey);
+        }
 
         preparedValidRows.push({
           rowNumber,
@@ -698,6 +740,7 @@ export class CobrosStudentsImportService {
           code: code || null,
           fullName,
           groupName: matchedGroup!.name,
+          ...(isGenericUnit ? { groupAction } : {}),
           familyAction,
           warnings,
         });
@@ -709,6 +752,9 @@ export class CobrosStudentsImportService {
     const errorRows = totalRows - validRows;
     const newFamilies = usedNewFamilyIds.size;
     const existingFamiliesCount = usedExistingFamilyIds.size;
+    const groupsToCreate = isGenericUnit
+      ? Array.from(usedNewGenericGroupKeys).map((k) => newGenericGroupsByNorm.get(k)!)
+      : [];
 
     const previewResponse = {
       dryRun: Boolean(dto.dryRun),
@@ -717,6 +763,7 @@ export class CobrosStudentsImportService {
       errorRows,
       newFamilies,
       existingFamilies: existingFamiliesCount,
+      ...(isGenericUnit ? { groupsToCreate } : {}),
       rows: rowResults,
     };
 
@@ -829,19 +876,30 @@ export class CobrosStudentsImportService {
             }
           }
 
-          // 3b. Crear familias nuevas en bloque (createMany)
-          let autoGenericGroupId: string | null = null;
-          if (
-            isGenericUnit &&
-            targetUnitId &&
-            preparedValidRows.some((r) => r.groupId === '__AUTO_GENERIC_GROUP__')
-          ) {
-            const autoGroup = await this.unitsService.ensureGenericUnitGroup(
-              tx,
-              businessId,
-              targetUnitId,
-            );
-            autoGenericGroupId = autoGroup.id;
+          // 3b. Crear grupos nuevos (solo unidades no escolares) y familias nuevas en la misma transacción
+          const createdGroupIdByPlaceholder = new Map<string, string>();
+          if (isGenericUnit && targetUnitId && usedNewGenericGroupKeys.size > 0) {
+            const maxSortAgg = await tx.cobrosGroup.aggregate({
+              where: { businessId },
+              _max: { sortOrder: true },
+            });
+            let nextSortOrder = (maxSortAgg._max.sortOrder ?? -1) + 1;
+
+            for (const normKey of usedNewGenericGroupKeys) {
+              const displayName = newGenericGroupsByNorm.get(normKey)!;
+              const createdGroup = await tx.cobrosGroup.create({
+                data: {
+                  businessId,
+                  unitId: targetUnitId,
+                  name: displayName,
+                  level: COBROS_GENERIC_DEFAULT_GROUP_LEVEL,
+                  sortOrder: nextSortOrder++,
+                  isActive: true,
+                },
+                select: { id: true },
+              });
+              createdGroupIdByPlaceholder.set(`__NEW_GROUP__::${normKey}`, createdGroup.id);
+            }
           }
 
           const familiesToCreate = Array.from(newFamiliesByPhone.values())
@@ -868,10 +926,7 @@ export class CobrosStudentsImportService {
             unitId: targetUnitId,
             code: assignedCodes[idx],
             fullName: row.fullName,
-            groupId:
-              row.groupId === '__AUTO_GENERIC_GROUP__' && autoGenericGroupId
-                ? autoGenericGroupId
-                : row.groupId,
+            groupId: createdGroupIdByPlaceholder.get(row.groupId) ?? row.groupId,
             section: row.section,
             familyId: row.familyId,
             status: 'ACTIVE',
@@ -932,6 +987,12 @@ export class CobrosStudentsImportService {
             newFamilies: familiesToCreate.length,
             existingFamilies: existingFamiliesCount,
             chargesCreated,
+            ...(isGenericUnit
+              ? {
+                  createdGroups: createdGroupIdByPlaceholder.size,
+                  groupsToCreate,
+                }
+              : {}),
           };
         },
         { maxWait: 10000, timeout: 60000 },
@@ -1262,19 +1323,29 @@ export class CobrosStudentsImportService {
     workbook.created = new Date();
 
     if (isGenericUnit) {
+      const existingGenericGroups = unit
+        ? await this.prisma.cobrosGroup.findMany({
+            where: { businessId, unitId: unit.id, isActive: true },
+            select: { name: true },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+            take: 1,
+          })
+        : [];
       const wsClientes = workbook.addWorksheet('Clientes');
       wsClientes.columns = [
         { header: COBROS_CLIENTS_TEMPLATE_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },
         { header: COBROS_CLIENTS_TEMPLATE_HEADERS[1], key: 'fullName', width: 32 },
-        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[2], key: 'phone', width: 20, style: { numFmt: '@' } },
-        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[3], key: 'enrolledAt', width: 18, style: { numFmt: 'dd/mm/yyyy' } },
-        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[4], key: 'notes', width: 36 },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[2], key: 'groupName', width: 24 },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[3], key: 'phone', width: 20, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[4], key: 'enrolledAt', width: 18, style: { numFmt: 'dd/mm/yyyy' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[5], key: 'notes', width: 36 },
       ];
       wsClientes.getRow(1).font = { bold: true };
 
       const sampleRow = wsClientes.addRow({
         code: '',
         fullName: 'Capilla San Pedro',
+        groupName: existingGenericGroups[0]?.name ?? COBROS_GENERIC_DEFAULT_GROUP_NAME,
         phone: '8822-3301',
         enrolledAt: ymdToExcelUtcDate(todayYmd),
         notes: 'Fila de ejemplo (podés reemplazarla o borrarla)',
@@ -1443,9 +1514,10 @@ export class CobrosStudentsImportService {
         { header: 'Fila', key: 'rowNumber', width: 10 },
         { header: COBROS_CLIENTS_TEMPLATE_HEADERS[0], key: 'code', width: 14, style: { numFmt: '@' } },
         { header: COBROS_CLIENTS_TEMPLATE_HEADERS[1], key: 'fullName', width: 32 },
-        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[2], key: 'phone', width: 20, style: { numFmt: '@' } },
-        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[3], key: 'enrolledAt', width: 18, style: { numFmt: '@' } },
-        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[4], key: 'notes', width: 32 },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[2], key: 'groupName', width: 24 },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[3], key: 'phone', width: 20, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[4], key: 'enrolledAt', width: 18, style: { numFmt: '@' } },
+        { header: COBROS_CLIENTS_TEMPLATE_HEADERS[5], key: 'notes', width: 32 },
         { header: 'Error', key: 'error', width: 55 },
       ];
       ws.getRow(1).font = { bold: true };
@@ -1456,6 +1528,7 @@ export class CobrosStudentsImportService {
           rowNumber: errRow.rowNumber,
           code: neutralizeExcelFormula(raw?.code ?? ''),
           fullName: neutralizeExcelFormula(raw?.fullName ?? ''),
+          groupName: neutralizeExcelFormula(raw?.groupName ?? ''),
           phone: neutralizeExcelFormula(raw?.tutorPhone ?? ''),
           enrolledAt: neutralizeExcelFormula(raw?.enrolledAt ?? ''),
           notes: neutralizeExcelFormula(raw?.notes ?? ''),

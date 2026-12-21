@@ -1,5 +1,28 @@
-import { IsArray, IsNumber, IsOptional, IsString, Min, ValidateNested } from 'class-validator';
+import {
+  IsArray,
+  IsBoolean,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Min,
+  ValidateNested,
+} from 'class-validator';
 import { Type } from 'class-transformer';
+
+export class PresentationPriceUpdateDto {
+  @IsString()
+  presentationId: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  newPrice?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  sellEnabled?: boolean;
+}
 
 export class PurchaseItemPriceUpdateDto {
   @IsString()
@@ -16,6 +39,12 @@ export class PurchaseItemPriceUpdateDto {
   @IsNumber()
   @Min(0)
   markupPct?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => PresentationPriceUpdateDto)
+  presentationUpdates?: PresentationPriceUpdateDto[];
 }
 
 export class ApplyPurchasePriceUpdatesDto {

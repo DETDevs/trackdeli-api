@@ -1,4 +1,16 @@
-import { RawAiInvoiceLine, RawAiInvoiceResult } from './invoice-reader.interface';
+import {
+  RawAiInvoiceLine,
+  RawAiInvoiceResult,
+  RawDetectedPackaging,
+} from './invoice-reader.interface';
+import {
+  normalizeStoredPackagingLevels,
+  PackagingAlert,
+  PackagingMemoryEntry,
+  PackagingProposal,
+  resolvePackagingProposalAndAlert,
+  StoredPackagingLevel,
+} from './invoice-packaging.util';
 
 export const INVOICE_MATCH_MAX_PRODUCTS = 10_000;
 
@@ -10,6 +22,12 @@ export interface CatalogPresentationItem {
   barcode: string | null;
   sku: string | null;
   isActive: boolean;
+  price?: number | null;
+  cost?: number | null;
+  isDefaultPurchase?: boolean;
+  sellEnabled?: boolean;
+  childPresentationId?: string | null;
+  unitsPerParent?: number | null;
 }
 
 export interface CatalogProductItem {
@@ -18,6 +36,10 @@ export interface CatalogProductItem {
   sku: string | null;
   barcode: string | null;
   unit: string;
+  baseUnitName?: string | null;
+  cost?: number | null;
+  price?: number | null;
+  markupPct?: number | null;
   tracksBatches: boolean;
   brand?: string | null;
   presentations: CatalogPresentationItem[];
@@ -33,6 +55,18 @@ export interface LearnedCodeEntry {
   supplierCode: string;
   productId: string;
   presentationId: string | null;
+  packagingName?: string | null;
+  conversionFactor?: number | null;
+  packagingLevels?: StoredPackagingLevel[] | null;
+}
+
+export interface SupplierPackagingHistoryEntry {
+  productId: string;
+  presentationId: string | null;
+  packagingName: string | null;
+  conversionFactor: number;
+  packagingLevels: StoredPackagingLevel[] | null;
+  lastBaseUnitCost: number | null;
 }
 
 export type InvoiceLineMatchStatus = 'MATCHED' | 'SUGGESTED' | 'UNMATCHED';
@@ -68,6 +102,8 @@ export interface MatchedInvoiceLine {
   discountPct: number | null;
   unitCost: number | null;
   unitCostWithTax: number | null;
+  /** 391a: Solo presente cuando taxDetection.linePrices === 'INCLUDED' y taxRate > 0 */
+  unitCostWithoutTax?: number;
   lineTotal: number | null;
   lotNumber: string | null;
   expiryDate: string | null;
@@ -81,6 +117,12 @@ export interface MatchedInvoiceLine {
   conversionFactor: number;
   candidates: InvoiceLineCandidate[];
   sharedCandidateWith: number[];
+  /** 390c: Empaque detectado por IA (opcional, informativo) */
+  detectedPackaging?: RawDetectedPackaging | null;
+  /** 390c: Propuesta de presentación multinivel calculada por el API */
+  packagingProposal: PackagingProposal;
+  /** 390c: Semáforo calculado solo en el API (NONE / YELLOW / RED) */
+  packagingAlert: PackagingAlert;
 }
 
 export interface MatchInvoiceLinesResult {
@@ -260,6 +302,8 @@ const GENERIC_BASE_UNITS = new Set([
   'cu',
   'und',
   'un',
+  'uni',
+  'uni.',
   'unid',
   'unidad',
   'unidades',
@@ -277,7 +321,7 @@ const UNIT_ALIASES: Record<string, string[]> = {
   galon: ['galon', 'galones', 'gal', 'gl', 'gln'],
   paquete: ['paquete', 'paquetes', 'paq', 'pqt', 'pkt', 'pack'],
   bolsa: ['bolsa', 'bolsas', 'bol', 'bls'],
-  blister: ['blister', 'blisters', 'bli'],
+  blister: ['blister', 'blisters', 'bli', 'blis', 'blt'],
   frasco: ['frasco', 'frascos', 'fra', 'fco'],
   barril: ['barril', 'barriles', 'bar', 'brl'],
   ciento: ['ciento', 'cientos', 'cien', 'cto'],
@@ -435,6 +479,7 @@ export function resolveInvoiceCostsAndChecks(
     );
 
     let unitCost: number | null = null;
+    let lineDerivedWithoutTax = false;
 
     if (discountPct != null && rawUnitCost != null) {
       // Rama 1: descuento explícito en la línea
@@ -448,6 +493,7 @@ export function resolveInvoiceCostsAndChecks(
       let derived = lineTotal / qty;
       if (effectiveLinesIncludeTax && effectiveTaxRate != null && effectiveTaxRate > 0) {
         derived = derived / (1 + effectiveTaxRate);
+        lineDerivedWithoutTax = true;
       }
       unitCost = round4(derived);
       usedLineTotalDerivation = true;
@@ -458,7 +504,9 @@ export function resolveInvoiceCostsAndChecks(
 
     const unitCostWithTax =
       unitCost != null && effectiveTaxRate != null && effectiveTaxRate > 0
-        ? round4(unitCost * (1 + effectiveTaxRate))
+        ? effectiveLinesIncludeTax && !lineDerivedWithoutTax
+          ? round4(unitCost)
+          : round4(unitCost * (1 + effectiveTaxRate))
         : null;
 
     return {
@@ -1555,6 +1603,13 @@ export function matchInvoiceLinesWithCatalog(params: {
   supplierName?: string | null;
   /** 386a: IDs de productos ya comprados antes a este proveedor (compras RECEIVED) */
   supplierPurchasedProductIds?: Set<string> | string[];
+  /** 390c: memoria proveedor+producto desde pos_supplier_product_packagings */
+  supplierPackagings?: SupplierPackagingHistoryEntry[];
+  /** 390c: último costo base por producto con este proveedor (compras RECEIVED) */
+  sameSupplierLastBaseCostByProduct?: Map<string, number>;
+  /** 390c: margen por defecto del negocio y símbolo de moneda */
+  businessDefaultMarkupPct?: number | null;
+  currencySymbol?: string;
 }): MatchInvoiceLinesResult {
   const {
     rawLines,
@@ -1564,7 +1619,23 @@ export function matchInvoiceLinesWithCatalog(params: {
     businessTracksBatches,
     supplierName,
     supplierPurchasedProductIds,
+    supplierPackagings,
+    sameSupplierLastBaseCostByProduct,
+    businessDefaultMarkupPct,
+    currencySymbol,
   } = params;
+
+  const supplierPackagingByProduct = new Map<string, PackagingMemoryEntry>();
+  for (const sp of supplierPackagings || []) {
+    if (!sp?.productId) continue;
+    supplierPackagingByProduct.set(sp.productId, {
+      presentationId: sp.presentationId ?? null,
+      packagingName: sp.packagingName ?? null,
+      conversionFactor: sp.conversionFactor,
+      packagingLevels: normalizeStoredPackagingLevels(sp.packagingLevels),
+      lastBaseUnitCost: sp.lastBaseUnitCost ?? null,
+    });
+  }
 
   const effectiveSupplierName = supplierName?.trim() || null;
   const supplierPurchasedSet: Set<string> =
@@ -1657,6 +1728,7 @@ export function matchInvoiceLinesWithCatalog(params: {
     let matchSource: InvoiceLineMatchSource = null;
     let matchedProduct: CatalogProductItem | null = null;
     let matchedPres: CatalogPresentationItem | null = null;
+    let matchedLearnedEntry: LearnedCodeEntry | null = null;
     let candidates: InvoiceLineCandidate[] = [];
 
     // 1. Código aprendido del proveedor
@@ -1666,6 +1738,7 @@ export function matchInvoiceLinesWithCatalog(params: {
         const prod = productById.get(learned.productId) || null;
         if (prod) {
           matchedProduct = prod;
+          matchedLearnedEntry = learned;
           matchStatus = 'MATCHED';
           matchSource = 'LEARNED_CODE';
           if (learned.presentationId) {
@@ -1900,6 +1973,62 @@ export function matchInvoiceLinesWithCatalog(params: {
       businessTracksBatches && matchedProduct?.tracksBatches,
     );
 
+    const learnedCodePackaging: PackagingMemoryEntry | null = matchedLearnedEntry
+      ? {
+          presentationId: matchedLearnedEntry.presentationId ?? null,
+          packagingName: matchedLearnedEntry.packagingName ?? null,
+          conversionFactor: matchedLearnedEntry.conversionFactor ?? null,
+          packagingLevels: normalizeStoredPackagingLevels(
+            matchedLearnedEntry.packagingLevels,
+          ),
+        }
+      : matchedPres && (matchSource === 'BARCODE' || matchSource === 'SKU')
+        ? {
+            presentationId: matchedPres.id,
+            packagingName: matchedPres.name,
+            conversionFactor: matchedPres.factor,
+            packagingLevels: null,
+          }
+        : null;
+
+    const supplierProductPackaging = matchedProduct
+      ? supplierPackagingByProduct.get(matchedProduct.id) ?? null
+      : null;
+
+    const sameSupplierLastBaseCost = matchedProduct
+      ? sameSupplierLastBaseCostByProduct?.get(matchedProduct.id) ?? null
+      : null;
+
+    const { packagingProposal, packagingAlert } = resolvePackagingProposalAndAlert({
+      quantity: line.quantity,
+      unitCost: cost.unitCost,
+      lineTotal: cost.lineTotal,
+      unitText: line.unit,
+      description: line.description,
+      aiDetectedPackaging: line.detectedPackaging ?? null,
+      product: matchedProduct,
+      businessDefaultMarkupPct: businessDefaultMarkupPct ?? null,
+      currencySymbol: currencySymbol ?? 'C$',
+      learnedCodePackaging,
+      supplierProductPackaging,
+      sameSupplierLastBaseCost,
+    });
+
+    // 390c: En el nivel raíz de scan-invoice solo exponer una ProductPresentation real
+    // (matchedPres o packagingProposal.presentationId != null) para compatibilidad con web/desktop actuales.
+    // Toda propuesta inferida sin presentación guardada queda únicamente dentro de packagingProposal.
+    const realPres =
+      matchedPres ??
+      (matchedProduct && packagingProposal.presentationId
+        ? matchedProduct.presentations.find(
+            (p) => p.id === packagingProposal.presentationId && p.isActive,
+          ) || null
+        : null);
+
+    const effectivePresId = realPres ? realPres.id : null;
+    const effectivePresName = realPres ? realPres.name : null;
+    const effectiveConversionFactor = realPres ? realPres.factor : 1;
+
     return {
       lineNumber: index + 1,
       supplierCode: line.supplierCode,
@@ -1919,11 +2048,14 @@ export function matchInvoiceLinesWithCatalog(params: {
       matchSource,
       productId: matchedProduct ? matchedProduct.id : null,
       productName: matchedProduct ? matchedProduct.name : null,
-      presentationId: matchedPres ? matchedPres.id : null,
-      presentationName: matchedPres ? matchedPres.name : null,
-      conversionFactor: matchedPres ? matchedPres.factor : 1,
+      presentationId: effectivePresId,
+      presentationName: effectivePresName,
+      conversionFactor: effectiveConversionFactor,
       candidates,
       sharedCandidateWith: [],
+      detectedPackaging: line.detectedPackaging ?? null,
+      packagingProposal,
+      packagingAlert,
     };
   });
 

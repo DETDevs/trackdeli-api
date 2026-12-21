@@ -9,6 +9,18 @@ export interface InvoiceFileInput {
   detectedPages?: number;
 }
 
+export interface RawDetectedPackagingLevel {
+  label: string;
+  qty: number;
+}
+
+export interface RawDetectedPackaging {
+  outerUnit: string | null;
+  levels: RawDetectedPackagingLevel[];
+  totalBaseUnits: number | null;
+  pricingBasis: 'PACK' | 'BASE_UNIT' | 'UNKNOWN';
+}
+
 export interface RawAiInvoiceLine {
   supplierCode: string | null;
   barcode: string | null;
@@ -21,6 +33,7 @@ export interface RawAiInvoiceLine {
   lotNumber: string | null;
   expiryDate: string | null;
   confidence: 'high' | 'medium' | 'low';
+  detectedPackaging?: RawDetectedPackaging | null;
 }
 
 export interface RawAiInvoiceResult {

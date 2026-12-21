@@ -39,14 +39,18 @@ export class ProductPresentationsController {
     @Param('id') productId: string,
     @CurrentUser() user: JwtPayload,
     @Query('includeInactive') includeInactive?: string,
+    @Query('includePurchaseOnly') includePurchaseOnly?: string,
     @Query('businessId') qBid?: string,
   ) {
     const wantInactive = includeInactive === 'true' || includeInactive === '1';
+    const wantPurchaseOnly =
+      includePurchaseOnly === 'true' || includePurchaseOnly === '1';
     return this.service.findByProduct(
       resolveBusinessId(user, qBid),
       productId,
       wantInactive,
       user.role,
+      wantPurchaseOnly,
     );
   }
 

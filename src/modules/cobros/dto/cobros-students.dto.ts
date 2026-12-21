@@ -37,8 +37,9 @@ export class CreateCobrosStudentDto {
   unitId?: string;
 
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== '')
   @IsUUID('4', { message: 'El identificador de grado no es válido.' })
-  groupId?: string;
+  groupId?: string | null;
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null)
@@ -136,8 +137,9 @@ export class UpdateCobrosStudentDto {
   fullName?: string;
 
   @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== '')
   @IsUUID('4', { message: 'El identificador de grado no es válido.' })
-  groupId?: string;
+  groupId?: string | null;
 
   @IsOptional()
   @ValidateIf((_, v) => v !== null)

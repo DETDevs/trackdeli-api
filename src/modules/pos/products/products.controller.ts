@@ -126,6 +126,7 @@ export class ProductsController {
     @Query("sort") sort?: string,
     @Query("groupVariants") groupVariants?: string,
     @Query("pharmacyItemType") pharmacyItemType?: string,
+    @Query("includePurchaseOnly") includePurchaseOnly?: string,
   ) {
     return this.service.findAll(
       resolveBusinessId(user, qBid),
@@ -142,6 +143,7 @@ export class ProductsController {
         sort,
         groupVariants: groupVariants === "true" || groupVariants === "1",
         pharmacyItemType,
+        includePurchaseOnly: includePurchaseOnly === "true" || includePurchaseOnly === "1",
       },
       user.role,
     );
@@ -163,8 +165,14 @@ export class ProductsController {
     @Param("id") id: string,
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
+    @Query("includePurchaseOnly") includePurchaseOnly?: string,
   ) {
-    return this.service.findOne(id, resolveBusinessId(user, qBid), user.role);
+    return this.service.findOne(
+      id,
+      resolveBusinessId(user, qBid),
+      user.role,
+      includePurchaseOnly === "true" || includePurchaseOnly === "1",
+    );
   }
 
   @Post()

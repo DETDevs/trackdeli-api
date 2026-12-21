@@ -12,6 +12,8 @@ import {
   InvoiceReaderOutput,
   RawAiInvoiceLine,
   RawAiInvoiceResult,
+  RawDetectedPackaging,
+  RawDetectedPackagingLevel,
   resolveGeminiBaseUrl,
   sanitizeProviderErrorMessage,
 } from './invoice-reader.interface';
@@ -45,6 +47,7 @@ const INVOICE_EXTRACTION_PROMPT = [
   '   - taxRate: la tasa de impuesto en formato decimal si aparece o es evidente (ejemplo: 0.15 para IVA 15%); null si está exento o no figura.',
   '   - linesIncludeTax: true si la columna lineTotal de cada línea YA incluye el IVA (por ejemplo, la suma de lineTotal coincide con total y el IVA está incluido dentro de cada línea); false si lineTotal es antes de IVA y el IVA se suma al subtotal al pie de la factura.',
   '9. Unidades y cantidades: respetá exactamente la cantidad numérica impresa y la unidad impresa (por ejemplo "Cien", "C/u", "Caja", "Doc", "Gal"). NO multipliqués la cantidad por 100 cuando la unidad sea "Cien".',
+  '9b. Empaque detectado (detectedPackaging, opcional): si la descripción o la unidad indican un empaque con niveles o contenido (por ejemplo "TAB X100", "4X10", "4 BLIS X 10", "20 SOBRES X 4", "CJA", "50 LB"), informalo en detectedPackaging (máximo 2 niveles: envase externo y, si existe, envase intermedio; totalBaseUnits = unidades base por envase; pricingBasis = "PACK" si el precio impreso parece ser por empaque, "BASE_UNIT" si es por unidad base, o "UNKNOWN"). NUNCA cambiés quantity ni unitCost impresos por esto. Si no hay señal de empaque, devolvé null.',
   '10. Código de proveedor y código de barras: poné el código del artículo en supplierCode. Si además ese código es un código de barras estándar (8 a 14 dígitos numéricos), ponelo también en barcode.',
   '11. Fechas (invoiceDate, expiryDate): formato "YYYY-MM-DD" o null.',
   '12. Lote y vencimiento (lotNumber, expiryDate): devolvelos solo si están impresos para esa línea; si no, null.',
@@ -87,6 +90,29 @@ const GEMINI_RESPONSE_SCHEMA = {
           lotNumber: { type: 'STRING', nullable: true },
           expiryDate: { type: 'STRING', nullable: true },
           confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] },
+          detectedPackaging: {
+            type: 'OBJECT',
+            nullable: true,
+            properties: {
+              outerUnit: { type: 'STRING', nullable: true },
+              levels: {
+                type: 'ARRAY',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    label: { type: 'STRING' },
+                    qty: { type: 'NUMBER' },
+                  },
+                  required: ['label', 'qty'],
+                },
+              },
+              totalBaseUnits: { type: 'NUMBER', nullable: true },
+              pricingBasis: {
+                type: 'STRING',
+                enum: ['PACK', 'BASE_UNIT', 'UNKNOWN'],
+              },
+            },
+          },
         },
         required: ['description', 'quantity', 'confidence'],
       },
@@ -756,6 +782,38 @@ export class GeminiInvoiceReader implements InvoiceReader {
     const currency: 'NIO' | 'USD' | null =
       rawCurrency === 'NIO' || rawCurrency === 'USD' ? rawCurrency : null;
 
+    const cleanDetectedPackaging = (v: any): RawDetectedPackaging | null => {
+      if (!v || typeof v !== 'object') return null;
+      const outerUnit = cleanStr(v.outerUnit);
+      const rawLevels = Array.isArray(v.levels) ? v.levels.slice(0, 2) : [];
+      const levels: RawDetectedPackagingLevel[] = [];
+      for (const lvl of rawLevels) {
+        const label = cleanStr(lvl?.label);
+        const qty = cleanNum(lvl?.qty);
+        if (label && qty != null && qty > 0 && qty <= 10_000) {
+          levels.push({ label: label.slice(0, 60), qty });
+        }
+      }
+      const totalBaseUnitsRaw = cleanNum(v.totalBaseUnits);
+      const totalBaseUnits =
+        totalBaseUnitsRaw != null && totalBaseUnitsRaw > 0 && totalBaseUnitsRaw <= 100_000
+          ? totalBaseUnitsRaw
+          : null;
+      const basisRaw = cleanStr(v.pricingBasis)?.toUpperCase();
+      const pricingBasis: 'PACK' | 'BASE_UNIT' | 'UNKNOWN' =
+        basisRaw === 'PACK' || basisRaw === 'BASE_UNIT' ? basisRaw : 'UNKNOWN';
+
+      if (!outerUnit && levels.length === 0 && totalBaseUnits == null) {
+        return null;
+      }
+      return {
+        outerUnit: outerUnit ? outerUnit.slice(0, 60) : null,
+        levels,
+        totalBaseUnits,
+        pricingBasis,
+      };
+    };
+
     const rawLines = Array.isArray(raw?.lines) ? raw.lines : [];
     const lines: RawAiInvoiceLine[] = rawLines.map((item: any) => {
       const conf = cleanStr(item?.confidence)?.toLowerCase();
@@ -774,6 +832,7 @@ export class GeminiInvoiceReader implements InvoiceReader {
         lotNumber: cleanStr(item?.lotNumber),
         expiryDate: cleanDate(item?.expiryDate),
         confidence,
+        detectedPackaging: cleanDetectedPackaging(item?.detectedPackaging),
       };
     });
 
