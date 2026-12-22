@@ -28,6 +28,7 @@ import {
   recalculateDependentParentsForComponents,
   toCents,
 } from '../../../common/utils/service-combo.util';
+import { roundUpSuggestedPrice } from '../../../common/utils/suggested-price.util';
 
 export interface ImportTarget {
   id: string;
@@ -799,7 +800,9 @@ export class ProductsImportService {
       }
       if (payload.core.price === undefined) {
         if (payload.core.cost !== undefined && payload.core.markupPct !== undefined) {
-          payload.core.price = Math.round((Number(payload.core.cost) * (1 + Number(payload.core.markupPct) / 100)) * 100) / 100;
+          payload.core.price = roundUpSuggestedPrice(
+            Number(payload.core.cost) * (1 + Number(payload.core.markupPct) / 100),
+          );
         } else {
           result.errors.push({ row: rowNum, column: 'price', message: 'El precio es obligatorio si no se especifica costo y margen.' });
           continue;

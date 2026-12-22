@@ -29,6 +29,7 @@ import { PreviewPriceSuggestionsDto } from './dto/preview-price-suggestions.dto'
 import { PackagingSuggestionDto } from './dto/packaging-suggestion.dto';
 import { PackagingLevelInputDto } from './dto/create-purchase.dto';
 import { normalizePurchaseInvoiceNumber } from './purchase-invoice.util';
+import { roundUpSuggestedPrice } from '../../../common/utils/suggested-price.util';
 import { normalizeSupplierCode } from './ai/invoice-matcher.util';
 import {
   computeFactorFromLevels,
@@ -87,11 +88,11 @@ export interface PurchasePriceSuggestions {
 }
 
 /**
- * 386b — Fórmula estándar del API para precio sugerido por margen configurado
- * (idéntica a la usada en create() y applyPriceUpdates()).
+ * 386b / 393b — Fórmula estándar del API para precio sugerido por margen configurado
+ * (redondeado hacia arriba: a media córdoba si < 5, o a córdoba entero si >= 5).
  */
 export function calculatePriceFromMarkup(cost: number, markupPct: number): number {
-  return Math.round(cost * (1 + markupPct / 100) * 100) / 100;
+  return roundUpSuggestedPrice(cost * (1 + markupPct / 100));
 }
 
 export interface PriceSuggestionCandidate {
@@ -804,7 +805,7 @@ export class PurchasesService {
               if (item.newPrice != null && Number(item.newPrice) >= 0) {
                 newCalculatedPrice = Number(item.newPrice);
               } else if (effectiveMarkup != null) {
-                newCalculatedPrice = Math.round(newCostNum * (1 + effectiveMarkup / 100) * 100) / 100;
+                newCalculatedPrice = calculatePriceFromMarkup(newCostNum, effectiveMarkup);
               }
             }
 
@@ -842,7 +843,7 @@ export class PurchasesService {
               if (item.newPrice != null && Number(item.newPrice) >= 0) {
                 newCalculatedPrice = Number(item.newPrice);
               } else if (effectiveMarkup != null) {
-                newCalculatedPrice = Math.round(newCostNum * (1 + effectiveMarkup / 100) * 100) / 100;
+                newCalculatedPrice = calculatePriceFromMarkup(newCostNum, effectiveMarkup);
               }
             }
 
@@ -899,7 +900,7 @@ export class PurchasesService {
             if (item.newPrice != null && Number(item.newPrice) >= 0) {
               newCalculatedPrice = Number(item.newPrice);
             } else if (effectiveMarkup != null) {
-              newCalculatedPrice = Math.round(newCostNum * (1 + effectiveMarkup / 100) * 100) / 100;
+              newCalculatedPrice = calculatePriceFromMarkup(newCostNum, effectiveMarkup);
             }
           }
 
@@ -3823,8 +3824,10 @@ export class PurchasesService {
               if (priceReq.newPrice != null && Number(priceReq.newPrice) >= 0) {
                 newCalculatedPrice = Number(priceReq.newPrice);
               } else if (effectiveMarkup != null) {
-                newCalculatedPrice =
-                  Math.round(newBaseCostNum * (1 + effectiveMarkup / 100) * 100) / 100;
+                newCalculatedPrice = calculatePriceFromMarkup(
+                  newBaseCostNum,
+                  effectiveMarkup,
+                );
               }
             }
 
@@ -4548,7 +4551,7 @@ export class PurchasesService {
           } else if (effectiveMarkup != null) {
             const factor = (item as any).conversionFactor != null ? Number((item as any).conversionFactor) : 1;
             const cost = Number(item.unitCost) / (factor || 1);
-            newPrice = Math.round(cost * (1 + effectiveMarkup / 100) * 100) / 100;
+            newPrice = calculatePriceFromMarkup(cost, effectiveMarkup);
           }
         }
 
