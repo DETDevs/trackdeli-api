@@ -239,6 +239,7 @@ export class PreventaService {
       updateData.phone = dto.phone ? dto.phone.trim() : null;
     }
 
+    let passwordChanged = false;
     if (dto.password !== undefined) {
       const cleanPassword = dto.password.trim();
       if (cleanPassword.length < 6) {
@@ -250,6 +251,9 @@ export class PreventaService {
         });
       }
       updateData.passwordHash = await bcrypt.hash(cleanPassword, 10);
+      updateData.tokenVersion = { increment: 1 };
+      updateData.passwordChangedAt = new Date();
+      passwordChanged = true;
     }
 
     if (dto.isActive !== undefined) {
@@ -260,19 +264,37 @@ export class PreventaService {
       updateData.isActive = dto.isActive;
     }
 
-    const seller = await this.prisma.user.update({
-      where: { id: existing.id },
-      data: updateData,
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        role: true,
-        isActive: true,
-        createdAt: true,
-      },
-    });
+    const sellerSelect = {
+      id: true,
+      name: true,
+      email: true,
+      phone: true,
+      role: true,
+      isActive: true,
+      createdAt: true,
+    };
+
+    const seller = passwordChanged
+      ? (
+          await this.prisma.$transaction([
+            this.prisma.user.update({
+              where: { id: existing.id },
+              data: updateData,
+              select: sellerSelect,
+            }),
+            this.prisma.passwordChangeLog.create({
+              data: {
+                targetUserId: existing.id,
+                changedByUserId: actor.sub,
+              },
+            }),
+          ])
+        )[0]
+      : await this.prisma.user.update({
+          where: { id: existing.id },
+          data: updateData,
+          select: sellerSelect,
+        });
 
     if (dto.isActive === false && existing.isActive) {
       try {

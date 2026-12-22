@@ -8,6 +8,7 @@ import { DevicePinLoginDto } from './dto/device-pin-login.dto';
 import { TokenResponseDto } from './dto/token-response.dto';
 import { RegisterRiderDto } from './dto/register-rider.dto';
 import { SocialLoginDto } from './dto/social-login.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { User, AuthProvider, BusinessProductStatus, BusinessProductType, PosDeviceStatus, UserRole } from '@prisma/client';
 import { FirebaseService } from '../notifications/firebase.service';
@@ -588,6 +589,7 @@ export class AuthService {
       profilePhotoUrl: user.profilePhotoUrl,
       isAvailable: user.isAvailable,
       profileComplete: user.profileComplete,
+      tv: user.tokenVersion ?? 1,
     };
 
     const tokens = this.generateTokens(payload, maxExpiresAt);
@@ -946,6 +948,7 @@ export class AuthService {
       profilePhotoUrl: user.profilePhotoUrl,
       isAvailable: user.isAvailable,
       profileComplete: user.profileComplete,
+      tv: user.tokenVersion ?? 1,
     };
 
     const tokens = this.generateTokens(payload, maxExpiresAt);
@@ -1114,6 +1117,7 @@ export class AuthService {
       profilePhotoUrl: user.profilePhotoUrl,
       isAvailable: user.isAvailable,
       profileComplete: user.profileComplete,
+      tv: user.tokenVersion ?? 1,
     };
 
     const tokens = this.generateTokens(payload, maxExpiresAt);
@@ -1204,6 +1208,7 @@ export class AuthService {
         profilePhotoUrl: user.profilePhotoUrl,
         isAvailable: user.isAvailable,
         profileComplete: user.profileComplete,
+        tv: user.tokenVersion ?? 1,
       };
 
       const tokens = this.generateTokens(payload);
@@ -1315,6 +1320,7 @@ export class AuthService {
         profilePhotoUrl: user.profilePhotoUrl,
         isAvailable: user.isAvailable,
         profileComplete: user.profileComplete,
+        tv: user.tokenVersion ?? 1,
       };
 
       const tokens = this.generateTokens(payload);
@@ -1365,6 +1371,20 @@ export class AuthService {
 
       if (!user || !user.isActive) {
         throw new UnauthorizedException('Usuario no válido o inactivo');
+      }
+
+      // 398a: Validar versión de sesión (tokens previos al deploy sin tv equivalen a 1)
+      const refreshTv = decoded.tv ?? 1;
+      if (refreshTv !== user.tokenVersion) {
+        this.logger.warn(
+          `[refresh] Sesión revocada por cambio de contraseña: userId=${user.id}, payloadTv=${refreshTv}, dbTv=${user.tokenVersion}`,
+        );
+        throw new UnauthorizedException({
+          statusCode: 401,
+          error: 'Unauthorized',
+          code: 'SESSION_REVOKED',
+          message: 'Tu sesión se cerró porque se cambió la contraseña. Iniciá sesión nuevamente.',
+        });
       }
 
       const activeBusinessId = decoded.businessId || user.businessId;
@@ -1469,6 +1489,7 @@ export class AuthService {
         profilePhotoUrl: user.profilePhotoUrl,
         isAvailable: user.isAvailable,
         profileComplete: user.profileComplete,
+        tv: user.tokenVersion ?? 1,
       };
 
       const tokens = this.generateTokens(payload, maxExpiresAt);
@@ -1527,6 +1548,203 @@ export class AuthService {
       this.logger.warn(`[refresh] WARN — token inválido: ${error.message}`);
       throw new UnauthorizedException('Refresh token inválido o expirado');
     }
+  }
+
+  /**
+   * 398a — Cambiar mi propia contraseña y cerrar las demás sesiones.
+   * - Contraseña actual incorrecta devuelve 400 CURRENT_PASSWORD_INVALID (nunca 401).
+   * - Sube tokenVersion, guarda passwordChangedAt, audita en password_change_logs
+   *   y emite tokens nuevos con el nuevo tv para mantener viva la sesión actual.
+   */
+  async changePassword(
+    actor: JwtPayload,
+    dto: ChangePasswordDto,
+  ): Promise<TokenResponseDto & { message: string }> {
+    if (actor.role === UserRole.WAITER) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'PASSWORD_NOT_APPLICABLE',
+        message: 'Tu cuenta inicia sesión con PIN y no tiene contraseña para cambiar.',
+      });
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: actor.sub },
+    });
+
+    if (!user || !user.isActive) {
+      throw new UnauthorizedException('Usuario no válido o inactivo');
+    }
+
+    if (!user.passwordHash) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'CURRENT_PASSWORD_INVALID',
+        message: 'Tu cuenta no tiene una contraseña configurada.',
+      });
+    }
+
+    const isCurrentValid = await bcrypt.compare(dto.currentPassword, user.passwordHash);
+    if (!isCurrentValid) {
+      this.logger.warn(`[changePassword] Contraseña actual incorrecta para userId=${user.id}`);
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'CURRENT_PASSWORD_INVALID',
+        message: 'La contraseña actual es incorrecta.',
+      });
+    }
+
+    if (dto.newPassword === dto.currentPassword) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'SAME_PASSWORD',
+        message: 'La nueva contraseña debe ser distinta a la actual.',
+      });
+    }
+
+    const newPasswordHash = await bcrypt.hash(dto.newPassword, 10);
+    const now = new Date();
+
+    const [updatedUser] = await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash: newPasswordHash,
+          tokenVersion: { increment: 1 },
+          passwordChangedAt: now,
+        },
+      }),
+      this.prisma.passwordChangeLog.create({
+        data: {
+          targetUserId: user.id,
+          changedByUserId: user.id,
+        },
+      }),
+    ]);
+
+    const activeBusinessId = actor.businessId || updatedUser.businessId || null;
+    let access: ResolvedBranchAccess = {
+      allowed: true,
+      effectiveRole: updatedUser.role,
+      isOrgOwner: false,
+      organizationId: null,
+    };
+
+    if (activeBusinessId) {
+      const resolved = await this.resolveBranchAccess(updatedUser, activeBusinessId);
+      if (resolved.allowed) {
+        access = resolved;
+      }
+    }
+
+    let trialData: { endsAt: string | null; serverNow: string; remainingSeconds: number | null } | null = null;
+    let maxExpiresAt: Date | null = null;
+
+    if (activeBusinessId && updatedUser.role !== UserRole.SUPERADMIN && updatedUser.role !== UserRole.PREVENTISTA) {
+      const posSub = await this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId: activeBusinessId,
+            productType: BusinessProductType.POS,
+          },
+        },
+        include: {
+          business: { select: { accountType: true } },
+        },
+      });
+
+      const isNonBilling = isNonBillingAccountType(posSub?.business?.accountType);
+      if (!isNonBilling && posSub && posSub.trialHours !== null && posSub.trialHours >= 1) {
+        if (posSub.trialEndsAt) {
+          maxExpiresAt = posSub.trialEndsAt;
+        }
+        const serverNow = new Date();
+        const remainingSeconds = posSub.trialEndsAt
+          ? Math.max(0, Math.floor((posSub.trialEndsAt.getTime() - serverNow.getTime()) / 1000))
+          : posSub.trialHours * 3600;
+        trialData = {
+          endsAt: posSub.trialEndsAt ? posSub.trialEndsAt.toISOString() : null,
+          serverNow: serverNow.toISOString(),
+          remainingSeconds,
+        };
+      }
+    }
+
+    const payload: JwtPayload = {
+      sub: updatedUser.id,
+      email: updatedUser.email,
+      name: updatedUser.name,
+      role: access.effectiveRole,
+      businessId: activeBusinessId || undefined,
+      isOrgOwner: access.isOrgOwner,
+      organizationId: access.organizationId,
+      phone: updatedUser.phone,
+      vehicleType: updatedUser.vehicleType,
+      vehiclePlate: updatedUser.vehiclePlate,
+      vehicleColor: updatedUser.vehicleColor,
+      vehiclePhotoUrl: updatedUser.vehiclePhotoUrl,
+      profilePhotoUrl: updatedUser.profilePhotoUrl,
+      isAvailable: updatedUser.isAvailable,
+      profileComplete: updatedUser.profileComplete,
+      tv: updatedUser.tokenVersion,
+    };
+
+    const tokens = this.generateTokens(payload, maxExpiresAt);
+
+    let businessData: any = null;
+    let salonProfile = 'RESTAURANTE';
+    let salonLabels = getSalonLabels('RESTAURANTE');
+    if (activeBusinessId) {
+      const bRes = await this.buildBusinessData(activeBusinessId, access.effectiveRole);
+      if (bRes) {
+        if (access.effectiveRole === UserRole.PREVENTISTA) {
+          const { defaultMarkupPct, useListPrice, autoUpdatePriceOnPurchase, ...safeBizData } = bRes.businessData;
+          businessData = safeBizData;
+        } else {
+          businessData = bRes.businessData;
+        }
+        salonProfile = bRes.salonProfile;
+        salonLabels = bRes.salonLabels;
+      }
+    }
+
+    const branches = await this.getUserBranches(updatedUser);
+
+    this.logger.log(
+      `[changePassword] OK userId=${updatedUser.id} tokenVersion=${updatedUser.tokenVersion}`,
+    );
+
+    return {
+      message: 'Contraseña actualizada correctamente.',
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      user: {
+        id: updatedUser.id,
+        name: updatedUser.name,
+        email: updatedUser.email,
+        role: access.effectiveRole,
+        businessId: activeBusinessId || updatedUser.businessId,
+        isOrgOwner: access.isOrgOwner,
+        organizationId: access.organizationId,
+        phone: updatedUser.phone,
+        vehicleType: updatedUser.vehicleType,
+        vehiclePlate: updatedUser.vehiclePlate,
+        vehicleColor: updatedUser.vehicleColor,
+        vehiclePhotoUrl: updatedUser.vehiclePhotoUrl,
+        profilePhotoUrl: updatedUser.profilePhotoUrl,
+        isAvailable: updatedUser.isAvailable,
+        profileComplete: updatedUser.profileComplete,
+        business: businessData,
+        salonProfile,
+        salonLabels,
+      },
+      branches,
+      trial: trialData,
+    };
   }
 
   async logout(userId: string) {

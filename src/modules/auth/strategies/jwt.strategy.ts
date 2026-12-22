@@ -71,6 +71,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         profilePhotoUrl: true,
         isAvailable: true,
         profileComplete: true,
+        tokenVersion: true,
       },
     });
 
@@ -82,6 +83,20 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!user.isActive) {
       this.logger.warn(`[validate] Intento de acceso de usuario inactivo: id=${user.id}`);
       throw new UnauthorizedException('Usuario inactivo');
+    }
+
+    // 398a: Validar versión de sesión (tokens previos al deploy sin tv equivalen a 1)
+    const tokenVersion = payload.tv ?? 1;
+    if (tokenVersion !== user.tokenVersion) {
+      this.logger.warn(
+        `[validate] Sesión revocada por cambio de contraseña: userId=${user.id}, payloadTv=${tokenVersion}, dbTv=${user.tokenVersion}`,
+      );
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'Unauthorized',
+        code: 'SESSION_REVOKED',
+        message: 'Tu sesión se cerró porque se cambió la contraseña. Iniciá sesión nuevamente.',
+      });
     }
 
     const targetBusinessId = payload.businessId || user.businessId || null;
@@ -125,6 +140,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       profilePhotoUrl: user.profilePhotoUrl,
       isAvailable: user.isAvailable,
       profileComplete: user.profileComplete,
+      tv: user.tokenVersion,
     };
   }
 }

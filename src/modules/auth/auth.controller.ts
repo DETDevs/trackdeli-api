@@ -8,6 +8,7 @@ import { RegisterRiderDto } from './dto/register-rider.dto';
 import { SocialLoginDto } from './dto/social-login.dto';
 import { TokenResponseDto } from './dto/token-response.dto';
 import { SwitchBranchDto } from './dto/switch-branch.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
 import { Public } from '../../common/decorators/public.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -60,6 +61,25 @@ export class AuthController {
   @Public()
   async refresh(@Body() body: { refreshToken: string }): Promise<TokenResponseDto> {
     return this.authService.refresh(body.refreshToken);
+  }
+
+  @Post('change-password')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @Roles(
+    UserRole.SUPERADMIN,
+    UserRole.ENCARGADO,
+    UserRole.CAJERO,
+    UserRole.REPARTIDOR,
+    UserRole.WAITER,
+    UserRole.VENDEDOR,
+    UserRole.PREVENTISTA,
+  )
+  async changePassword(
+    @Body() dto: ChangePasswordDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.authService.changePassword(user, dto);
   }
 
   @Post('logout')
