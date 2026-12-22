@@ -4,6 +4,11 @@
  * o no tienen totales suficientes (UNKNOWN, con respaldo en memoria del proveedor).
  */
 
+import {
+  InvoiceSuspectHint,
+  InvoiceSuspectLine,
+} from './invoice-line-check.util';
+
 export type InvoiceTaxLinePrices = 'INCLUDED' | 'EXCLUDED' | 'MISMATCH' | 'UNKNOWN';
 export type InvoiceTaxDetectionSource = 'TOTALS' | 'SUPPLIER_HISTORY';
 
@@ -17,6 +22,10 @@ export interface InvoiceTaxDetection {
   difference: number | null;
   source: InvoiceTaxDetectionSource;
   message: string | null;
+  /** 392a: Solo presente cuando linePrices === 'MISMATCH' */
+  suspectLines?: InvoiceSuspectLine[];
+  /** 392a: Presente cuando linePrices === 'MISMATCH' y no hay líneas anómalas */
+  suspectHint?: InvoiceSuspectHint;
 }
 
 export interface DetectInvoiceTaxInput {

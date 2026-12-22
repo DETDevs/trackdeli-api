@@ -11,6 +11,7 @@ import {
   resolvePackagingProposalAndAlert,
   StoredPackagingLevel,
 } from './invoice-packaging.util';
+import { InvoiceLineCheck } from './invoice-line-check.util';
 
 export const INVOICE_MATCH_MAX_PRODUCTS = 10_000;
 
@@ -123,6 +124,8 @@ export interface MatchedInvoiceLine {
   packagingProposal: PackagingProposal;
   /** 390c: Semáforo calculado solo en el API (NONE / YELLOW / RED) */
   packagingAlert: PackagingAlert;
+  /** 392a: Revisión por línea (importe impreso vs calculado y outlier contra último costo base) */
+  lineCheck?: InvoiceLineCheck;
 }
 
 export interface MatchInvoiceLinesResult {
@@ -481,15 +484,30 @@ export function resolveInvoiceCostsAndChecks(
     let unitCost: number | null = null;
     let lineDerivedWithoutTax = false;
 
+    // 392a: Solo derivar desde lineTotal en Rama 2 cuando falta rawUnitCost O cuando lineTotal
+    // representa un descuento comercial plausible (0.5 % a 80 % por debajo de qty × rawUnitCost).
+    // Nunca sobrescribir errores extremos de OCR (ej. 54354 vs 54.354 -> ratio 0.001) ni aumentos
+    // (lineTotal > qty × rawUnitCost), para preservar el costo leído y permitir que lineCheck lo delate.
+    const computedRawLineTotal = rawUnitCost != null ? qty * rawUnitCost : null;
+    const isPlausibleImplicitDiscount =
+      computedRawLineTotal != null &&
+      computedRawLineTotal > 0 &&
+      lineTotal != null &&
+      lineTotal > 0 &&
+      lineTotal < computedRawLineTotal &&
+      lineTotal / computedRawLineTotal >= 0.2;
+
     if (discountPct != null && rawUnitCost != null) {
       // Rama 1: descuento explícito en la línea
       unitCost = round4(rawUnitCost * (1 - discountPct / 100));
       usedDiscountDerivation = true;
     } else if (
       lineTotal != null &&
-      (rawUnitCost == null || Math.abs(qty * rawUnitCost - lineTotal) > lineTol)
+      (rawUnitCost == null ||
+        (Math.abs(qty * rawUnitCost - lineTotal) > lineTol &&
+          isPlausibleImplicitDiscount))
     ) {
-      // Rama 2: qty × rawUnitCost no cuadra con lineTotal -> derivar desde lineTotal
+      // Rama 2: falta rawUnitCost o descuento implícito plausible -> derivar desde lineTotal
       let derived = lineTotal / qty;
       if (effectiveLinesIncludeTax && effectiveTaxRate != null && effectiveTaxRate > 0) {
         derived = derived / (1 + effectiveTaxRate);
@@ -498,7 +516,7 @@ export function resolveInvoiceCostsAndChecks(
       unitCost = round4(derived);
       usedLineTotalDerivation = true;
     } else if (rawUnitCost != null) {
-      // Rama 3: qty × rawUnitCost cuadra con lineTotal (o no hay lineTotal)
+      // Rama 3: respetar el costo leído tal cual
       unitCost = round4(rawUnitCost);
     }
 

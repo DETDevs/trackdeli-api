@@ -5,6 +5,7 @@
  */
 
 import { RawDetectedPackaging } from './invoice-reader.interface';
+import { roundUpSuggestedPrice } from '../../../../common/utils/suggested-price.util';
 
 export type PackagingProposalSource =
   | 'SUPPLIER_CODE'
@@ -129,10 +130,6 @@ export function normalizePackagingName(raw: string | null | undefined): string {
     .replace(/\./g, '')
     .replace(/\s+/g, ' ')
     .trim();
-}
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
 }
 
 function round3(n: number): number {
@@ -644,11 +641,11 @@ export function computePresentationSuggestedPrice(params: {
     previousCost > 0
   ) {
     const ownMultiplier = currentPrice / previousCost;
-    return round2(newCost * ownMultiplier);
+    return roundUpSuggestedPrice(newCost * ownMultiplier);
   }
 
   if (productEffectiveMarkupPct != null && Number.isFinite(productEffectiveMarkupPct)) {
-    return round2(newCost * (1 + productEffectiveMarkupPct / 100));
+    return roundUpSuggestedPrice(newCost * (1 + productEffectiveMarkupPct / 100));
   }
 
   return null;

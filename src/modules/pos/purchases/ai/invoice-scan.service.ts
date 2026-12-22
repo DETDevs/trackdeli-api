@@ -41,7 +41,12 @@ import { normalizeStoredPackagingLevels } from './invoice-packaging.util';
 import {
   computeUnitCostWithoutTax,
   detectInvoiceTaxInclusion,
+  InvoiceTaxDetection,
 } from './invoice-tax.util';
+import {
+  buildSuspectLinesForMismatch,
+  checkInvoiceLine,
+} from './invoice-line-check.util';
 
 @Injectable()
 export class InvoiceScanService {
@@ -642,6 +647,41 @@ export class InvoiceScanService {
       return l;
     });
 
+    const linesWithChecks = linesWithTaxInfo.map((l) => {
+      const effectiveFactor =
+        l.packagingProposal?.conversionFactor ?? l.conversionFactor ?? 1;
+      const lineCheck = checkInvoiceLine({
+        quantity: l.quantity,
+        unitCost: l.unitCost,
+        unitCostWithoutTax: l.unitCostWithoutTax ?? null,
+        lineTotal: l.lineTotal,
+        conversionFactor: effectiveFactor,
+        lastBaseUnitCost: l.packagingProposal?.lastBaseUnitCost ?? null,
+        currencySymbol,
+      });
+      return {
+        ...l,
+        lineCheck,
+      };
+    });
+
+    const finalTaxDetection: InvoiceTaxDetection =
+      taxDetection.linePrices === 'MISMATCH'
+        ? {
+            ...taxDetection,
+            ...buildSuspectLinesForMismatch(
+              linesWithChecks.map((l) => ({
+                lineNumber: l.lineNumber,
+                description: l.description,
+                quantity: l.quantity,
+                conversionFactor:
+                  l.packagingProposal?.conversionFactor ?? l.conversionFactor ?? 1,
+                lineCheck: l.lineCheck,
+              })),
+            ),
+          }
+        : taxDetection;
+
     // 382a #6: Si currency viene null, asumir la moneda del negocio y NO marcar currencyMismatch
     const effectiveCurrency = (raw.currency || businessCurrency).toUpperCase();
     const currencyMismatch =
@@ -672,8 +712,8 @@ export class InvoiceScanService {
         total: raw.total,
       },
       matchedSupplier,
-      lines: linesWithTaxInfo,
-      taxDetection,
+      lines: linesWithChecks,
+      taxDetection: finalTaxDetection,
       checks: {
         sumMatchesTotal: costResolution.sumMatchesTotal,
         difference: costResolution.difference,
