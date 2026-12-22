@@ -2503,6 +2503,7 @@ WHERE a."customerId" = c."id"
       await this.ensureCobrosUnitsSchema();
       await this.ensurePurchasePackagingLevelsSchema();
       await this.ensureSupplierInvoiceTaxMemorySchema();
+      await this.ensureUserTokenVersionSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10493,5 +10494,33 @@ WHERE a."customerId" = c."id"
       );
       throw err;
     }
+  }
+
+  /**
+   * 398a — Versión de sesión y fecha de cambio de contraseña en usuarios:
+   * DDL idempotente con withAdvisoryLock(340035):
+   * - users."tokenVersion" INTEGER NOT NULL DEFAULT 1
+   * - users."passwordChangedAt" TIMESTAMPTZ
+   */
+  private async ensureUserTokenVersionSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340035,
+      'ensureUserTokenVersionSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "users"
+          ADD COLUMN IF NOT EXISTS "tokenVersion" INTEGER NOT NULL DEFAULT 1;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "users"
+          ADD COLUMN IF NOT EXISTS "passwordChangedAt" TIMESTAMPTZ;
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 398a - Columnas users.tokenVersion y users.passwordChangedAt sincronizadas',
+        );
+      },
+    );
   }
 }

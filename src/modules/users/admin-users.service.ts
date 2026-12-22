@@ -165,7 +165,11 @@ export class AdminUsersService {
     await this.prisma.$transaction([
       this.prisma.user.update({
         where: { id: targetUser.id },
-        data: { passwordHash },
+        data: {
+          passwordHash,
+          tokenVersion: { increment: 1 },
+          passwordChangedAt: new Date(),
+        },
       }),
       this.prisma.passwordChangeLog.create({
         data: {

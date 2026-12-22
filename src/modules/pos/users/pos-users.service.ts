@@ -334,10 +334,22 @@ export class PosUsersService {
     const tempPassword = this.generateTempPassword();
     const passwordHash = await bcrypt.hash(tempPassword, 10);
 
-    await this.prisma.user.update({
-      where: { id },
-      data: { passwordHash }
-    });
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id },
+        data: {
+          passwordHash,
+          tokenVersion: { increment: 1 },
+          passwordChangedAt: new Date(),
+        },
+      }),
+      this.prisma.passwordChangeLog.create({
+        data: {
+          targetUserId: id,
+          changedByUserId: actor.sub,
+        },
+      }),
+    ]);
 
     this.logger.log(`[resetPassword] updaterId=${actor.sub} reinició la contraseña de userId=${id}`);
     return { tempPassword };

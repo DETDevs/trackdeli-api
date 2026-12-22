@@ -600,7 +600,10 @@ model User {
   lastLocationAt   DateTime?
   isAvailable      Boolean  @default(true)
   // 383b - Último inicio de sesión (correo/contraseña o PIN)
-  lastLoginAt      DateTime?
+  lastLoginAt       DateTime?
+  // 398a - Invalidación de sesiones al cambiar o reiniciar contraseña
+  tokenVersion      Int       @default(1)
+  passwordChangedAt DateTime?
   
   createdAt    DateTime @default(now())
 

@@ -29,6 +29,7 @@ import {
   toCents,
 } from '../../../common/utils/service-combo.util';
 import { roundUpSuggestedPrice } from '../../../common/utils/suggested-price.util';
+import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
 
 export interface ImportTarget {
   id: string;
@@ -1639,7 +1640,11 @@ export class ProductsImportService {
   async exportProducts(businessId: string, filters?: any, userRole?: string): Promise<exceljs.Workbook> {
     const workbook = new exceljs.Workbook();
     const ws = workbook.addWorksheet('Productos');
-    const targets = await this.getTargets(businessId);
+    const hideCosts = isCostHiddenRole(userRole);
+    const allTargets = await this.getTargets(businessId);
+    const targets = hideCosts
+      ? allTargets.filter((t) => t.id !== 'cost' && t.id !== 'markupPct')
+      : allTargets;
 
     ws.columns = targets.map(t => ({
       header: t.label,
@@ -1661,9 +1666,10 @@ export class ProductsImportService {
           batches: { where: { quantity: { gt: 0 } }, orderBy: { expiryDate: 'asc' } },
         }
       });
-      if (userRole === UserRole.CAJERO || userRole === UserRole.WAITER) {
+      if (hideCosts) {
         for (const p of products) {
           delete (p as any).cost;
+          delete (p as any).markupPct;
         }
       }
     }

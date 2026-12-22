@@ -17,6 +17,8 @@ export interface JwtPayload {
   profilePhotoUrl?: string | null;
   isAvailable?: boolean;
   profileComplete: boolean;
+  /** 398a — Versión de sesión del usuario (users.tokenVersion); ausente en tokens previos equivale a 1 */
+  tv?: number;
   iat?: number;
   exp?: number;
 }
