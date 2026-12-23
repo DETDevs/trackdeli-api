@@ -14,6 +14,11 @@ import {
   computeBusinessCoverage,
   toManaguaDateString,
 } from '../../superadmin/utils/membership-billing.util';
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+  UserPermissionModuleKey,
+} from '../../../common/utils/user-permissions.util';
 
 export type SystemNotificationCategory =
   | 'MEMBERSHIP'
@@ -147,6 +152,7 @@ export class PosNotificationsCenterService {
   async getNotificationCenter(
     businessId: string,
     user: JwtPayload,
+    userPermissions?: ResolvedUserPermissionsContext,
   ): Promise<PosNotificationCenterResponse> {
     const now = new Date();
     const todayYmd = toManaguaDateString(now);
@@ -204,6 +210,30 @@ export class PosNotificationsCenterService {
     const role = user.role;
     const isManager = role === UserRole.SUPERADMIN || role === UserRole.ENCARGADO;
     const isCashierOrManager = isManager || role === UserRole.CAJERO;
+    const hideCosts = !canUserViewCosts(userPermissions, role);
+
+    const canAccessModule = (mod: UserPermissionModuleKey, defaultAllowed: boolean): boolean => {
+      if (
+        !userPermissions?.enabled ||
+        userPermissions.role === UserRole.SUPERADMIN ||
+        userPermissions.isOrgOwner
+      ) {
+        return defaultAllowed;
+      }
+      const ov = userPermissions.overrides.modules[mod];
+      if (ov === undefined) return defaultAllowed;
+      return ov !== 'NONE';
+    };
+
+    const canSeeReceivables = canAccessModule('customers_credit', isManager);
+    const canSeeInventory = canAccessModule('inventory', isManager);
+    const canSeePayables = canAccessModule('purchases', isManager);
+    const canSeeCashShift =
+      canAccessModule('cash_register', isCashierOrManager) ||
+      canAccessModule('pos', isCashierOrManager);
+    const canSeeQuotes = canAccessModule('pos', true);
+    const canSeePreventaCustomers = canAccessModule('customers_credit', isManager);
+    const canSeePreventaOrders = canAccessModule('pos', isManager);
 
     const [
       membershipResult,
@@ -227,27 +257,33 @@ export class PosNotificationsCenterService {
             items: [] as SystemNotificationItem[],
           }),
 
-      // B. Cartera por cobrar (solo ENCARGADO / SUPERADMIN + CARTERA_COBRO)
-      isManager && hasCartera
+      // B. Cartera por cobrar (solo ENCARGADO / SUPERADMIN + CARTERA_COBRO, o módulo customers_credit)
+      canSeeReceivables && hasCartera
         ? this.safeRun('receivables', () => this.detectReceivablesAlerts(businessId, now), [])
         : Promise.resolve([] as SystemNotificationItem[]),
 
-      // C + D. Lotes y Stock/Costos (solo ENCARGADO / SUPERADMIN + POS)
-      isManager && hasPos
+      // C + D. Lotes y Stock/Costos (solo ENCARGADO / SUPERADMIN + POS, o módulo inventory)
+      canSeeInventory && hasPos
         ? this.safeRun(
             'inventoryAndBatches',
-            () => this.detectInventoryAndBatchAlerts(businessId, Boolean(business.tracksBatches), todayYmd),
+            () =>
+              this.detectInventoryAndBatchAlerts(
+                businessId,
+                Boolean(business.tracksBatches),
+                todayYmd,
+                hideCosts,
+              ),
             [],
           )
         : Promise.resolve([] as SystemNotificationItem[]),
 
-      // E. Cuentas por pagar a proveedores (solo ENCARGADO / SUPERADMIN + CARTERA_COBRO)
-      isManager && hasCartera
+      // E. Cuentas por pagar a proveedores (solo ENCARGADO / SUPERADMIN + CARTERA_COBRO, o módulo purchases)
+      canSeePayables && hasCartera
         ? this.safeRun('payables', () => this.detectPayablesAlerts(businessId, now), [])
         : Promise.resolve([] as SystemNotificationItem[]),
 
       // F1. Turno de caja abierto +14 h (ENCARGADO / SUPERADMIN / CAJERO + POS)
-      isCashierOrManager && hasPos
+      canSeeCashShift && hasPos
         ? this.safeRun(
             'cashShift',
             () => this.detectLongOpenCashShift(businessId, role === UserRole.CAJERO ? user.sub : undefined, now),
@@ -256,7 +292,7 @@ export class PosNotificationsCenterService {
         : Promise.resolve([] as SystemNotificationItem[]),
 
       // F2. Proformas emitidas próximas a vencer <= 3 días (todos los roles operativos con POS)
-      hasPos
+      canSeeQuotes && hasPos
         ? this.safeRun(
             'quotesExpiring',
             () => this.detectExpiringQuotes(businessId, role === UserRole.VENDEDOR ? user.sub : undefined, now),
@@ -265,7 +301,7 @@ export class PosNotificationsCenterService {
         : Promise.resolve([] as SystemNotificationItem[]),
 
       // F3. Clientes nuevos de preventa por revisar (solo ENCARGADO / SUPERADMIN + PREVENTA)
-      isManager && hasPreventa
+      canSeePreventaCustomers && hasPreventa
         ? this.safeRun(
             'preventaPendingCustomers',
             () => this.detectPreventaPendingCustomers(businessId),
@@ -274,7 +310,7 @@ export class PosNotificationsCenterService {
         : Promise.resolve([] as SystemNotificationItem[]),
 
       // F4. Pedidos de preventa levantados por preparar (solo ENCARGADO / SUPERADMIN + PREVENTA)
-      isManager && hasPreventa
+      canSeePreventaOrders && hasPreventa
         ? this.safeRun(
             'preventaPendingOrders',
             () => this.detectPreventaRaisedOrders(businessId),
@@ -283,7 +319,7 @@ export class PosNotificationsCenterService {
         : Promise.resolve([] as SystemNotificationItem[]),
 
       // F5. Pedidos de preventa atrasados reteniendo existencias (solo ENCARGADO / SUPERADMIN + PREVENTA)
-      isManager && hasPreventa
+      canSeePreventaOrders && hasPreventa
         ? this.safeRun(
             'preventaOverdueOrders',
             () => this.detectPreventaOverdueOrders(businessId, todayYmd),
@@ -703,6 +739,7 @@ export class PosNotificationsCenterService {
     businessId: string,
     tracksBatches: boolean,
     todayYmd: string,
+    hideCosts = false,
   ): Promise<SystemNotificationItem[]> {
     const items: SystemNotificationItem[] = [];
     const expiredQtyByProduct = new Map<string, number>();
@@ -775,14 +812,15 @@ export class PosNotificationsCenterService {
       if (expiredCount > 0) {
         items.push({
           id: 'BATCH_EXPIRED',
-          fingerprint: `BATCH_EXPIRED:${expiredCount}:${expiredUnits}:${expiredLoss}`,
+          fingerprint: `BATCH_EXPIRED:${expiredCount}:${expiredUnits}:${hideCosts ? 0 : expiredLoss}`,
           category: 'EXPIRY',
           severity: 'CRITICAL',
-          title: `${expiredCount} ${expiredCount === 1 ? 'lote vencido en inventario' : 'lotes vencidos en inventario'} · ${this.fmtNio(expiredLoss)}`,
-          body: `Hay ${Math.round(expiredUnits * 100) / 100} unidades vencidas en stock contable que no se pueden vender y representan pérdida directa.`,
+          title: hideCosts
+            ? `${expiredCount} ${expiredCount === 1 ? 'lote vencido en inventario' : 'lotes vencidos en inventario'}`
+            : `${expiredCount} ${expiredCount === 1 ? 'lote vencido en inventario' : 'lotes vencidos en inventario'} · ${this.fmtNio(expiredLoss)}`,
+          body: `Hay ${Math.round(expiredUnits * 100) / 100} unidades vencidas en stock contable que no se pueden vender.`,
           count: expiredCount,
-          amount: expiredLoss,
-          currency: 'NIO',
+          ...(hideCosts ? {} : { amount: expiredLoss, currency: 'NIO' }),
           highlights: expiredHighlights,
           redirect: {
             route: '/reports',
@@ -795,14 +833,15 @@ export class PosNotificationsCenterService {
       if (criticalCount > 0) {
         items.push({
           id: 'BATCH_EXPIRING_30D',
-          fingerprint: `BATCH_EXPIRING_30D:${criticalCount}:${criticalRisk}`,
+          fingerprint: `BATCH_EXPIRING_30D:${criticalCount}:${hideCosts ? 0 : criticalRisk}`,
           category: 'EXPIRY',
           severity: 'WARNING',
           title: `${criticalCount} ${criticalCount === 1 ? 'lote crítico por vencer (≤30 d)' : 'lotes críticos por vencer (≤30 d)'}`,
-          body: `Capital en riesgo: ${this.fmtNio(criticalRisk)}. Priorizá su rotación o liquidación antes de que venza.`,
+          body: hideCosts
+            ? `Priorizá su rotación o liquidación antes de que venza.`
+            : `Capital en riesgo: ${this.fmtNio(criticalRisk)}. Priorizá su rotación o liquidación antes de que venza.`,
           count: criticalCount,
-          amount: criticalRisk,
-          currency: 'NIO',
+          ...(hideCosts ? {} : { amount: criticalRisk, currency: 'NIO' }),
           highlights: criticalHighlights,
           redirect: {
             route: '/reports',
@@ -943,7 +982,7 @@ export class PosNotificationsCenterService {
       });
     }
 
-    if (noCostProducts.length > 0) {
+    if (!hideCosts && noCostProducts.length > 0) {
       items.push({
         id: 'PRODUCT_NO_COST',
         fingerprint: `PRODUCT_NO_COST:${noCostProducts.length}`,

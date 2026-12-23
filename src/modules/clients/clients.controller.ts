@@ -13,6 +13,7 @@ import { ClientsService } from './clients.service';
 import { CreateClientDto } from './dto/create-client.dto';
 import { UpdateClientDto } from './dto/update-client.dto';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { UserRole } from '@prisma/client';
@@ -29,6 +30,7 @@ export class ClientsController {
   }
 
   @Get()
+  @RequirePermission('customers_credit', 'VIEW')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findAll(
     @CurrentUser() user: JwtPayload,
@@ -51,6 +53,7 @@ export class ClientsController {
   }
 
   @Get(':id')
+  @RequirePermission('customers_credit', 'VIEW')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findOne(
     @Param('id') id: string,
@@ -61,6 +64,7 @@ export class ClientsController {
   }
 
   @Post()
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   create(
     @Body() dto: CreateClientDto,
@@ -71,6 +75,7 @@ export class ClientsController {
   }
 
   @Patch(':id')
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   update(
     @Param('id') id: string,
@@ -82,6 +87,7 @@ export class ClientsController {
   }
 
   @Put(':id')
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   updatePut(
     @Param('id') id: string,
@@ -93,6 +99,7 @@ export class ClientsController {
   }
 
   @Delete(':id')
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   remove(
     @Param('id') id: string,

@@ -4,6 +4,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
@@ -28,6 +29,7 @@ export class ReceiptSettingsController {
     UserRole.WAITER,
     UserRole.REPARTIDOR,
   )
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   getSettings(@CurrentUser() user: JwtPayload, @Query('businessId') qBid?: string) {
     const businessId = resolveBusinessId(user, qBid);
     return this.service.getReceiptSettings(businessId);
@@ -39,6 +41,7 @@ export class ReceiptSettingsController {
    */
   @Put()
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'EDIT')
   updateSettings(
     @CurrentUser() user: JwtPayload,
     @Body() dto: UpdateReceiptSettingsDto,

@@ -28,6 +28,7 @@ import { resolveLineUnitPrice } from '../sales/utils/pricing.util';
 import { round3, validateProductQuantity } from '../products/product-unit.util';
 import { assertNotVariantParent } from '../products/variant.utils';
 import { CreateQuoteDto, CreateQuoteItemDto } from './dto/create-quote.dto';
+import { ResolvedUserPermissionsContext } from '../../../common/utils/user-permissions.util';
 import { UpdateQuoteDto } from './dto/update-quote.dto';
 import { UpdateQuoteStatusDto } from './dto/update-quote-status.dto';
 import { ListQuotesQueryDto } from './dto/list-quotes-query.dto';
@@ -295,6 +296,7 @@ export class PosQuotesService {
       discountAmount?: number;
       approvalToken?: string;
       missingProductStatus?: 'NOT_FOUND' | 'UNPROCESSABLE';
+      userPermissions?: ResolvedUserPermissionsContext;
     },
   ) {
     const {
@@ -306,6 +308,7 @@ export class PosQuotesService {
       discountAmount = 0,
       approvalToken,
       missingProductStatus = 'NOT_FOUND',
+      userPermissions,
     } = params;
 
     if (!items || items.length === 0) {
@@ -514,48 +517,71 @@ export class PosQuotesService {
         });
       }
 
-      if (isSeller) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          code: QUOTE_ERROR_CODES.DISCOUNT_NOT_ALLOWED,
-          message: 'Los vendedores no tienen permiso para aplicar descuentos',
-        });
-      }
+      const discountOverride = userPermissions?.enabled
+        ? userPermissions.overrides.flags.applyDiscounts
+        : undefined;
 
-      if (userRole === UserRole.CAJERO) {
-        const grossBase = calcResult.lines.reduce(
-          (sum, l) => sum + Number(l.unitPrice || 0) * Number(l.quantity || 0),
-          0,
-        );
-        const maxAllowedPercent = policies.cashierMaxDiscountPercent ?? 10;
-        const overallPercent =
-          grossBase > 0 ? (totalManualDiscount / grossBase) * 100 : 0;
-        let maxLinePercent = 0;
-        for (const l of calcResult.lines) {
-          const lineGross = Number(l.unitPrice || 0) * Number(l.quantity || 0);
-          if (lineGross > 0 && Number(l.discount || 0) > 0) {
-            const linePct = (Number(l.discount) / lineGross) * 100;
-            if (linePct > maxLinePercent) maxLinePercent = linePct;
-          }
+      if (discountOverride === false) {
+        if (approvalToken) {
+          await this.approvalsService.consumeToken(
+            businessId,
+            PosAction.APLICAR_DESCUENTO,
+            approvalToken,
+            tx,
+          );
+        } else {
+          throw new ForbiddenException({
+            statusCode: 403,
+            code: 'MODULE_PERMISSION_DENIED',
+            message: 'No tenés permiso para hacer esto.',
+          });
         }
-        const discountPercent = Math.max(overallPercent, maxLinePercent);
+      } else if (discountOverride === true) {
+        // Excepción explícita applyDiscounts=true: puede aplicar descuentos sin tope de rol.
+      } else {
+        if (isSeller) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            code: QUOTE_ERROR_CODES.DISCOUNT_NOT_ALLOWED,
+            message: 'Los vendedores no tienen permiso para aplicar descuentos',
+          });
+        }
 
-        if (discountPercent > maxAllowedPercent + 0.01) {
-          if (approvalToken) {
-            await this.approvalsService.consumeToken(
-              businessId,
-              PosAction.APLICAR_DESCUENTO,
-              approvalToken,
-              tx,
-            );
-          } else {
-            throw new ForbiddenException({
-              statusCode: 403,
-              code: QUOTE_ERROR_CODES.DISCOUNT_LIMIT_EXCEEDED,
-              message: `El descuento aplicado (${discountPercent.toFixed(1)}%) supera el tope permitido para cajeros (${maxAllowedPercent}%). Requiere autorización de encargado.`,
-              maxAllowedPercent,
-              requestedPercent: discountPercent,
-            });
+        if (userRole === UserRole.CAJERO) {
+          const grossBase = calcResult.lines.reduce(
+            (sum, l) => sum + Number(l.unitPrice || 0) * Number(l.quantity || 0),
+            0,
+          );
+          const maxAllowedPercent = policies.cashierMaxDiscountPercent ?? 10;
+          const overallPercent =
+            grossBase > 0 ? (totalManualDiscount / grossBase) * 100 : 0;
+          let maxLinePercent = 0;
+          for (const l of calcResult.lines) {
+            const lineGross = Number(l.unitPrice || 0) * Number(l.quantity || 0);
+            if (lineGross > 0 && Number(l.discount || 0) > 0) {
+              const linePct = (Number(l.discount) / lineGross) * 100;
+              if (linePct > maxLinePercent) maxLinePercent = linePct;
+            }
+          }
+          const discountPercent = Math.max(overallPercent, maxLinePercent);
+
+          if (discountPercent > maxAllowedPercent + 0.01) {
+            if (approvalToken) {
+              await this.approvalsService.consumeToken(
+                businessId,
+                PosAction.APLICAR_DESCUENTO,
+                approvalToken,
+                tx,
+              );
+            } else {
+              throw new ForbiddenException({
+                statusCode: 403,
+                code: QUOTE_ERROR_CODES.DISCOUNT_LIMIT_EXCEEDED,
+                message: `El descuento aplicado (${discountPercent.toFixed(1)}%) supera el tope permitido para cajeros (${maxAllowedPercent}%). Requiere autorización de encargado.`,
+                maxAllowedPercent,
+                requestedPercent: discountPercent,
+              });
+            }
           }
         }
       }
@@ -614,6 +640,7 @@ export class PosQuotesService {
     businessId: string,
     user: { sub: string; name?: string; email?: string; role: string },
     dto: CreateQuoteDto,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     if (dto.clientRequestId) {
       const existing = await this.prisma.posQuote.findUnique({
@@ -672,6 +699,7 @@ export class PosQuotesService {
             items: dto.items,
             discountAmount: dto.discountAmount,
             approvalToken: dto.approvalToken,
+            userPermissions,
           },
         );
 
@@ -869,6 +897,7 @@ export class PosQuotesService {
     id: string,
     user: { sub: string; role: string },
     dto: UpdateQuoteDto,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     await this.sweepExpiredQuotes(businessId);
 
@@ -980,6 +1009,7 @@ export class PosQuotesService {
           items: itemsInput,
           discountAmount: targetDiscount,
           approvalToken: dto.approvalToken,
+          userPermissions,
         });
 
       const validityDays =

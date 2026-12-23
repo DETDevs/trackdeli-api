@@ -12,6 +12,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
@@ -29,6 +30,7 @@ export class PrintAuditController {
    * Cualquier rol POS autenticado puede registrar los suyos.
    */
   @Post('events')
+  @RequirePermission('pos', 'EDIT')
   @Roles(
     UserRole.CAJERO,
     UserRole.ENCARGADO,
@@ -51,6 +53,12 @@ export class PrintAuditController {
    * Obtiene la auditoría de un documento específico.
    */
   @Get('document/:documentType/:documentId')
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   @Roles(
     UserRole.CAJERO,
     UserRole.ENCARGADO,
@@ -72,6 +80,12 @@ export class PrintAuditController {
    * Mapa de conteos para múltiples documentos (para insignias en listas).
    */
   @Post('counts')
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   @Roles(
     UserRole.CAJERO,
     UserRole.ENCARGADO,
@@ -92,6 +106,7 @@ export class PrintAuditController {
    * Reporte de auditoría de impresiones. Solo ENCARGADO y SUPERADMIN.
    */
   @Get('report')
+  @RequirePermission('reports', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getReport(
     @CurrentUser() user: JwtPayload,

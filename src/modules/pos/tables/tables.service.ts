@@ -14,6 +14,7 @@ import { PosPaymentMethod, Prisma, TableOrderStatus, TableShape, UserRole } from
 import { PrismaService } from '../../../prisma/prisma.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
+import { ResolvedUserPermissionsContext } from '../../../common/utils/user-permissions.util';
 import { SalesService } from '../sales/sales.service';
 import { AuditService } from '../audit/audit.service';
 import { CreateSaleDto } from '../sales/dto/create-sale.dto';
@@ -1538,7 +1539,11 @@ export class TablesService {
     tableId: string,
     dto: CheckoutTableOrderDto,
     userRole?: string,
-    clientInfo?: { channel?: string; deviceId?: string },
+    clientInfo?: {
+      channel?: string;
+      deviceId?: string;
+      userPermissions?: ResolvedUserPermissionsContext;
+    },
   ) {
     return this.prisma.$transaction(
       async (tx) => {
@@ -3900,8 +3905,21 @@ export class TablesService {
     tableId: string,
     dto: SetOrderDiscountDto,
     user: JwtPayload,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
-    if (user?.role === UserRole.WAITER) {
+    const discountOverride = userPermissions?.enabled
+      ? userPermissions.overrides.flags.applyDiscounts
+      : undefined;
+    const requestedDiscountPercent = dto.discountPercent !== undefined ? dto.discountPercent : 0;
+    const requestedDiscountAmount = dto.discountAmount !== undefined ? dto.discountAmount : 0;
+    if (discountOverride === false && (requestedDiscountPercent > 0 || requestedDiscountAmount > 0)) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        code: 'MODULE_PERMISSION_DENIED',
+        message: 'No tenés permiso para hacer esto.',
+      });
+    }
+    if (discountOverride !== true && user?.role === UserRole.WAITER) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',

@@ -9,6 +9,7 @@ import {
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
@@ -29,6 +30,7 @@ export class PedidosYaSettlementController {
 
   @Get('settlement')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('expenses_finances', 'VIEW')
   async getSettlement(
     @CurrentUser() user: JwtPayload,
     @Query() query: PedidosYaSettlementQueryDto,
@@ -40,6 +42,7 @@ export class PedidosYaSettlementController {
 
   @Post('settlements')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('expenses_finances', 'EDIT')
   async createSettlement(
     @CurrentUser() user: JwtPayload,
     @Body() dto: CreatePedidosYaSettlementDto,
@@ -51,6 +54,7 @@ export class PedidosYaSettlementController {
 
   @Get('settlements')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('expenses_finances', 'VIEW')
   async getSettlementsHistory(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,

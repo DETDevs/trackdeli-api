@@ -13,13 +13,19 @@ export class RolesGuard implements CanActivate {
       context.getClass(),
     ]);
 
-    const { user } = context.switchToHttp().getRequest();
+    const request = context.switchToHttp().getRequest();
+    const { user } = request;
 
     if (!user) {
       return !requiredRoles;
     }
 
     if (user.role === UserRole.SUPERADMIN) {
+      return true;
+    }
+
+    // 400b: Solo verdadero cuando una excepción guardada elevó el acceso por encima de la plantilla del rol
+    if (request.modulePermissionGranted === true) {
       return true;
     }
 

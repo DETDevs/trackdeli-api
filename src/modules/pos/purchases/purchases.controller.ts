@@ -16,6 +16,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -35,6 +36,7 @@ import { UploadedInvoiceFilesMap } from './ai/invoice-file.util';
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+@RequirePermission('purchases', 'EDIT')
 @Controller('pos/purchases')
 export class PurchasesController {
   constructor(
@@ -43,6 +45,7 @@ export class PurchasesController {
   ) {}
 
   @Get()
+  @RequirePermission('purchases', 'VIEW')
   findAll(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -64,6 +67,7 @@ export class PurchasesController {
   }
 
   @Get('check-invoice')
+  @RequirePermission('purchases', 'VIEW')
   checkInvoice(
     @CurrentUser() user: JwtPayload,
     @Query('supplierId') supplierId?: string,
@@ -126,6 +130,7 @@ export class PurchasesController {
   }
 
   @Get(':id/revisions')
+  @RequirePermission('purchases', 'VIEW')
   getRevisions(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -152,6 +157,7 @@ export class PurchasesController {
   }
 
   @Get(':id')
+  @RequirePermission('purchases', 'VIEW')
   findOne(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,

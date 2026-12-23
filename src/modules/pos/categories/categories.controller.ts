@@ -5,6 +5,7 @@ import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { CategoriesService } from './categories.service';
@@ -15,11 +16,18 @@ import { MoveCategoryProductsDto } from './dto/move-category-products.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('catalog', 'EDIT')
 @Controller('pos/categories')
 export class CategoriesController {
   constructor(private readonly service: CategoriesService) {}
 
   @Get('summary')
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER, UserRole.VENDEDOR)
   getSummary(
     @CurrentUser() user: JwtPayload,
@@ -32,6 +40,14 @@ export class CategoriesController {
   }
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'inventory', level: 'VIEW' },
+      { module: 'purchases', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER, UserRole.VENDEDOR)
   findAll(
     @CurrentUser() user: JwtPayload,

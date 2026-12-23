@@ -658,7 +658,15 @@ export class ReportsService {
     return { filename, csvData: csv };
   }
 
-  async getTopProducts(businessId: string, period?: string, from?: string, to?: string, limit = 10, channel?: string) {
+  async getTopProducts(
+    businessId: string,
+    period?: string,
+    from?: string,
+    to?: string,
+    limit = 10,
+    channel?: string,
+    _hideCosts = false,
+  ) {
     let startDate: Date;
     let endDate: Date;
     if (period || from || to) {
@@ -5116,6 +5124,7 @@ export class ReportsService {
       sellerId?: string;
       sortBy?: string;
       groupBy?: string;
+      hideCosts?: boolean;
     },
   ) {
     const range = this.resolveProductsSoldRange(query.period, query.from, query.to);
@@ -5443,6 +5452,32 @@ export class ReportsService {
 
     const currency = (business.currency || 'NIO').trim().toUpperCase();
     const currencySymbol = currency === 'USD' ? 'US$' : currency === 'NIO' ? 'C$' : currency;
+    const hideCosts = Boolean(query.hideCosts);
+
+    const cleanTotals = hideCosts
+      ? {
+          distinctProducts: totals.distinctProducts,
+          unitsSold: totals.unitsSold,
+          salesCount: totals.salesCount,
+          revenue: totals.revenue,
+          tax: totals.tax,
+          totalWithTax: totals.totalWithTax,
+          discounts: totals.discounts,
+          hasCostData: false,
+        }
+      : totals;
+
+    const cleanItems = items.map(
+      ({ _revenueCents, _taxCents, _discountsCents, _costCents, _coveredRevCents, ...clean }) => {
+        if (!hideCosts) return clean;
+        const { cost: _c, profit: _p, marginPercent: _m, hasCost: _hc, ...withoutCosts } = clean;
+        return withoutCosts;
+      },
+    );
+
+    const cleanCategories = hideCosts
+      ? categories.map(({ cost: _c, profit: _p, marginPercent: _m, hasCost: _hc, ...rest }) => rest)
+      : categories;
 
     return {
       business: {
@@ -5462,12 +5497,9 @@ export class ReportsService {
         sortBy,
         groupBy,
       },
-      totals,
-      items: items.map(
-        ({ _revenueCents, _taxCents, _discountsCents, _costCents, _coveredRevCents, ...clean }) =>
-          clean,
-      ),
-      ...(groupBy === 'category' ? { categories } : {}),
+      totals: cleanTotals,
+      items: cleanItems,
+      ...(groupBy === 'category' ? { categories: cleanCategories } : {}),
     };
   }
 
@@ -5491,101 +5523,137 @@ export class ReportsService {
       sellerId?: string;
       sortBy?: string;
       groupBy?: string;
+      hideCosts?: boolean;
     },
   ): Promise<{ filename: string; csvData: string }> {
     const report = await this.getProductsSoldReport(businessId, query);
     const isCat = report.filters.groupBy === 'category';
-    const showCost = report.totals.hasCostData;
+    const hideCosts = Boolean(query.hideCosts);
+    const showCost = !hideCosts && report.totals.hasCostData;
     const lines: string[] = [];
 
     if (isCat) {
-      const headers = [
-        'Categoría',
-        'Productos distintos',
-        'Unidades vendidas',
-        'Ventas',
-        'Total vendido',
-        'Descuentos',
-        'Costo',
-        'Ganancia',
-      ];
+      const headers = hideCosts
+        ? [
+            'Categoría',
+            'Productos distintos',
+            'Unidades vendidas',
+            'Ventas',
+            'Total vendido',
+            'Descuentos',
+          ]
+        : [
+            'Categoría',
+            'Productos distintos',
+            'Unidades vendidas',
+            'Ventas',
+            'Total vendido',
+            'Descuentos',
+            'Costo',
+            'Ganancia',
+          ];
       lines.push(headers.map((h) => this.formatCsvReportCell(h)).join(','));
-      for (const c of report.categories || []) {
-        lines.push(
-          [
-            this.formatCsvReportCell(c.categoryName),
-            this.formatCsvReportCell(c.distinctProducts),
-            this.formatCsvReportCell(c.unitsSold),
-            this.formatCsvReportCell(c.salesCount),
-            this.formatCsvReportCell(c.revenue),
-            this.formatCsvReportCell(c.discounts),
+      for (const c of (report.categories || []) as any[]) {
+        const rowCells = [
+          this.formatCsvReportCell(c.categoryName),
+          this.formatCsvReportCell(c.distinctProducts),
+          this.formatCsvReportCell(c.unitsSold),
+          this.formatCsvReportCell(c.salesCount),
+          this.formatCsvReportCell(c.revenue),
+          this.formatCsvReportCell(c.discounts),
+        ];
+        if (!hideCosts) {
+          rowCells.push(
             this.formatCsvReportCell(showCost && c.hasCost ? c.cost : ''),
             this.formatCsvReportCell(showCost && c.hasCost ? c.profit : ''),
-          ].join(','),
+          );
+        }
+        lines.push(rowCells.join(','));
+      }
+      const totCells = [
+        this.formatCsvReportCell('TOTAL'),
+        this.formatCsvReportCell(report.totals.distinctProducts),
+        this.formatCsvReportCell(report.totals.unitsSold),
+        this.formatCsvReportCell(report.totals.salesCount),
+        this.formatCsvReportCell(report.totals.revenue),
+        this.formatCsvReportCell(report.totals.discounts),
+      ];
+      if (!hideCosts) {
+        totCells.push(
+          this.formatCsvReportCell(showCost ? (report.totals as any).cost : ''),
+          this.formatCsvReportCell(showCost ? (report.totals as any).profit : ''),
         );
       }
-      lines.push(
-        [
-          this.formatCsvReportCell('TOTAL'),
-          this.formatCsvReportCell(report.totals.distinctProducts),
-          this.formatCsvReportCell(report.totals.unitsSold),
-          this.formatCsvReportCell(report.totals.salesCount),
-          this.formatCsvReportCell(report.totals.revenue),
-          this.formatCsvReportCell(report.totals.discounts),
-          this.formatCsvReportCell(showCost ? report.totals.cost : ''),
-          this.formatCsvReportCell(showCost ? report.totals.profit : ''),
-        ].join(','),
-      );
+      lines.push(totCells.join(','));
     } else {
-      const headers = [
-        'Código',
-        'Producto',
-        'Categoría',
-        'Unidad',
-        'Cantidad vendida',
-        'Presentaciones vendidas',
-        'Precio promedio',
-        'Total vendido',
-        'Descuentos',
-        'Costo',
-        'Ganancia',
-        'Número de ventas',
-      ];
+      const headers = hideCosts
+        ? [
+            'Código',
+            'Producto',
+            'Categoría',
+            'Unidad',
+            'Cantidad vendida',
+            'Presentaciones vendidas',
+            'Precio promedio',
+            'Total vendido',
+            'Descuentos',
+            'Número de ventas',
+          ]
+        : [
+            'Código',
+            'Producto',
+            'Categoría',
+            'Unidad',
+            'Cantidad vendida',
+            'Presentaciones vendidas',
+            'Precio promedio',
+            'Total vendido',
+            'Descuentos',
+            'Costo',
+            'Ganancia',
+            'Número de ventas',
+          ];
       lines.push(headers.map((h) => this.formatCsvReportCell(h)).join(','));
-      for (const it of report.items) {
-        lines.push(
-          [
-            this.formatCsvReportCell(it.code || ''),
-            this.formatCsvReportCell(it.name),
-            this.formatCsvReportCell(it.categoryName),
-            this.formatCsvReportCell(it.unit),
-            this.formatCsvReportCell(it.quantity),
-            this.formatCsvReportCell(this.formatPresentationsLabel(it.presentations, it.unit)),
-            this.formatCsvReportCell(it.avgUnitPrice),
-            this.formatCsvReportCell(it.revenue),
-            this.formatCsvReportCell(it.discounts),
+      for (const it of report.items as any[]) {
+        const rowCells = [
+          this.formatCsvReportCell(it.code || ''),
+          this.formatCsvReportCell(it.name),
+          this.formatCsvReportCell(it.categoryName),
+          this.formatCsvReportCell(it.unit),
+          this.formatCsvReportCell(it.quantity),
+          this.formatCsvReportCell(this.formatPresentationsLabel(it.presentations, it.unit)),
+          this.formatCsvReportCell(it.avgUnitPrice),
+          this.formatCsvReportCell(it.revenue),
+          this.formatCsvReportCell(it.discounts),
+        ];
+        if (!hideCosts) {
+          rowCells.push(
             this.formatCsvReportCell(showCost && it.hasCost ? it.cost : ''),
             this.formatCsvReportCell(showCost && it.hasCost ? it.profit : ''),
-            this.formatCsvReportCell(it.salesCount),
-          ].join(','),
+          );
+        }
+        rowCells.push(this.formatCsvReportCell(it.salesCount));
+        lines.push(rowCells.join(','));
+      }
+      const totCells = [
+        this.formatCsvReportCell('TOTAL'),
+        this.formatCsvReportCell(`${report.totals.distinctProducts} producto(s)`),
+        this.formatCsvReportCell(''),
+        this.formatCsvReportCell(''),
+        this.formatCsvReportCell(report.totals.unitsSold),
+        this.formatCsvReportCell(''),
+        this.formatCsvReportCell(''),
+        this.formatCsvReportCell(report.totals.revenue),
+        this.formatCsvReportCell(report.totals.discounts),
+      ];
+      if (!hideCosts) {
+        totCells.push(
+          this.formatCsvReportCell(showCost ? (report.totals as any).cost : ''),
+          this.formatCsvReportCell(showCost ? (report.totals as any).profit : ''),
         );
       }
-      lines.push(
-        [
-          this.formatCsvReportCell('TOTAL'),
-          this.formatCsvReportCell(`${report.totals.distinctProducts} producto(s)`),
-          this.formatCsvReportCell(''),
-          this.formatCsvReportCell(''),
-          this.formatCsvReportCell(report.totals.unitsSold),
-          this.formatCsvReportCell(''),
-          this.formatCsvReportCell(''),
-          this.formatCsvReportCell(report.totals.revenue),
-          this.formatCsvReportCell(report.totals.discounts),
-          this.formatCsvReportCell(showCost ? report.totals.cost : ''),
-          this.formatCsvReportCell(showCost ? report.totals.profit : ''),
-          this.formatCsvReportCell(report.totals.salesCount),
-        ].join(','),
-      );
+      totCells.push(this.formatCsvReportCell(report.totals.salesCount));
+      lines.push(totCells.join(','));
     }
 
     const bizSlug = this.slugifyFilenamePart(businessNameSlugSource(report.business));
@@ -5606,11 +5674,13 @@ export class ReportsService {
       sellerId?: string;
       sortBy?: string;
       groupBy?: string;
+      hideCosts?: boolean;
     },
   ): Promise<{ filename: string; buffer: Buffer }> {
     const report = await this.getProductsSoldReport(businessId, query);
     const isCat = report.filters.groupBy === 'category';
-    const showCost = report.totals.hasCostData;
+    const hideCosts = Boolean(query.hideCosts);
+    const showCost = !hideCosts && report.totals.hasCostData;
     const curFmt = `"${report.business.currencySymbol}"#,##0.00`;
     const qtyFmt = '#,##0.###';
 
@@ -5621,86 +5691,128 @@ export class ReportsService {
     const ws = wb.addWorksheet(isCat ? 'Por categoría' : 'Productos vendidos');
 
     if (isCat) {
-      const header = ws.addRow([
-        'Categoría',
-        'Productos distintos',
-        'Unidades vendidas',
-        'Ventas',
-        'Total vendido',
-        'Descuentos',
-        'Costo',
-        'Ganancia',
-      ]);
+      const header = ws.addRow(
+        hideCosts
+          ? [
+              'Categoría',
+              'Productos distintos',
+              'Unidades vendidas',
+              'Ventas',
+              'Total vendido',
+              'Descuentos',
+            ]
+          : [
+              'Categoría',
+              'Productos distintos',
+              'Unidades vendidas',
+              'Ventas',
+              'Total vendido',
+              'Descuentos',
+              'Costo',
+              'Ganancia',
+            ],
+      );
       header.font = { bold: true };
 
-      for (const c of report.categories || []) {
-        const row = ws.addRow([
+      for (const c of (report.categories || []) as any[]) {
+        const values: any[] = [
           this.neutralizeReportCell(c.categoryName),
           c.distinctProducts,
           c.unitsSold,
           c.salesCount,
           c.revenue,
           c.discounts,
-          showCost && c.hasCost ? c.cost : null,
-          showCost && c.hasCost ? c.profit : null,
-        ]);
+        ];
+        if (!hideCosts) {
+          values.push(showCost && c.hasCost ? c.cost : null, showCost && c.hasCost ? c.profit : null);
+        }
+        const row = ws.addRow(values);
         row.getCell(3).numFmt = qtyFmt;
         row.getCell(5).numFmt = curFmt;
         row.getCell(6).numFmt = curFmt;
-        if (showCost && c.hasCost) {
+        if (!hideCosts && showCost && c.hasCost) {
           row.getCell(7).numFmt = curFmt;
           row.getCell(8).numFmt = curFmt;
         }
       }
 
-      const totRow = ws.addRow([
+      const totValues: any[] = [
         'TOTAL',
         report.totals.distinctProducts,
         report.totals.unitsSold,
         report.totals.salesCount,
         report.totals.revenue,
         report.totals.discounts,
-        showCost ? report.totals.cost : null,
-        showCost ? report.totals.profit : null,
-      ]);
+      ];
+      if (!hideCosts) {
+        totValues.push(
+          showCost ? (report.totals as any).cost : null,
+          showCost ? (report.totals as any).profit : null,
+        );
+      }
+      const totRow = ws.addRow(totValues);
       totRow.font = { bold: true };
       totRow.getCell(3).numFmt = qtyFmt;
       totRow.getCell(5).numFmt = curFmt;
       totRow.getCell(6).numFmt = curFmt;
-      if (showCost) {
+      if (!hideCosts && showCost) {
         totRow.getCell(7).numFmt = curFmt;
         totRow.getCell(8).numFmt = curFmt;
       }
 
-      ws.columns = [
-        { width: 28 },
-        { width: 20 },
-        { width: 18 },
-        { width: 12 },
-        { width: 18 },
-        { width: 16 },
-        { width: 18 },
-        { width: 18 },
-      ];
+      ws.columns = hideCosts
+        ? [
+            { width: 28 },
+            { width: 20 },
+            { width: 18 },
+            { width: 12 },
+            { width: 18 },
+            { width: 16 },
+          ]
+        : [
+            { width: 28 },
+            { width: 20 },
+            { width: 18 },
+            { width: 12 },
+            { width: 18 },
+            { width: 16 },
+            { width: 18 },
+            { width: 18 },
+          ];
     } else {
-      const header = ws.addRow([
-        'Código',
-        'Producto',
-        'Categoría',
-        'Unidad',
-        'Cantidad vendida',
-        'Presentaciones vendidas',
-        'Precio promedio',
-        'Total vendido',
-        'Descuentos',
-        'Costo',
-        'Ganancia',
-        'Número de ventas',
-      ]);
+      const header = ws.addRow(
+        hideCosts
+          ? [
+              'Código',
+              'Producto',
+              'Categoría',
+              'Unidad',
+              'Cantidad vendida',
+              'Presentaciones vendidas',
+              'Precio promedio',
+              'Total vendido',
+              'Descuentos',
+              'Número de ventas',
+            ]
+          : [
+              'Código',
+              'Producto',
+              'Categoría',
+              'Unidad',
+              'Cantidad vendida',
+              'Presentaciones vendidas',
+              'Precio promedio',
+              'Total vendido',
+              'Descuentos',
+              'Costo',
+              'Ganancia',
+              'Número de ventas',
+            ],
+      );
       header.font = { bold: true };
 
-      for (const it of report.items) {
-        const row = ws.addRow([
+      for (const it of report.items as any[]) {
+        const values: any[] = [
           this.neutralizeReportCell(it.code || ''),
           this.neutralizeReportCell(it.name),
           this.neutralizeReportCell(it.categoryName),
@@ -5710,22 +5822,24 @@ export class ReportsService {
           it.avgUnitPrice,
           it.revenue,
           it.discounts,
-          showCost && it.hasCost ? it.cost : null,
-          showCost && it.hasCost ? it.profit : null,
-          it.salesCount,
-        ]);
+        ];
+        if (!hideCosts) {
+          values.push(showCost && it.hasCost ? it.cost : null, showCost && it.hasCost ? it.profit : null);
+        }
+        values.push(it.salesCount);
+        const row = ws.addRow(values);
         row.getCell(1).numFmt = '@';
         row.getCell(5).numFmt = qtyFmt;
         row.getCell(7).numFmt = curFmt;
         row.getCell(8).numFmt = curFmt;
         row.getCell(9).numFmt = curFmt;
-        if (showCost && it.hasCost) {
+        if (!hideCosts && showCost && it.hasCost) {
           row.getCell(10).numFmt = curFmt;
           row.getCell(11).numFmt = curFmt;
         }
       }
 
-      const totRow = ws.addRow([
+      const totValues: any[] = [
         'TOTAL',
         `${report.totals.distinctProducts} producto(s)`,
         '',
@@ -5735,33 +5849,51 @@ export class ReportsService {
         null,
         report.totals.revenue,
         report.totals.discounts,
-        showCost ? report.totals.cost : null,
-        showCost ? report.totals.profit : null,
-        report.totals.salesCount,
-      ]);
+      ];
+      if (!hideCosts) {
+        totValues.push(
+          showCost ? (report.totals as any).cost : null,
+          showCost ? (report.totals as any).profit : null,
+        );
+      }
+      totValues.push(report.totals.salesCount);
+      const totRow = ws.addRow(totValues);
       totRow.font = { bold: true };
       totRow.getCell(5).numFmt = qtyFmt;
       totRow.getCell(8).numFmt = curFmt;
       totRow.getCell(9).numFmt = curFmt;
-      if (showCost) {
+      if (!hideCosts && showCost) {
         totRow.getCell(10).numFmt = curFmt;
         totRow.getCell(11).numFmt = curFmt;
       }
 
-      ws.columns = [
-        { width: 16 },
-        { width: 34 },
-        { width: 22 },
-        { width: 12 },
-        { width: 18 },
-        { width: 30 },
-        { width: 16 },
-        { width: 18 },
-        { width: 16 },
-        { width: 18 },
-        { width: 18 },
-        { width: 18 },
-      ];
+      ws.columns = hideCosts
+        ? [
+            { width: 16 },
+            { width: 34 },
+            { width: 22 },
+            { width: 12 },
+            { width: 18 },
+            { width: 30 },
+            { width: 16 },
+            { width: 18 },
+            { width: 16 },
+            { width: 18 },
+          ]
+        : [
+            { width: 16 },
+            { width: 34 },
+            { width: 22 },
+            { width: 12 },
+            { width: 18 },
+            { width: 30 },
+            { width: 16 },
+            { width: 18 },
+            { width: 16 },
+            { width: 18 },
+            { width: 18 },
+            { width: 18 },
+          ];
     }
 
     const arrayBuffer = await wb.xlsx.writeBuffer();

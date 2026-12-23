@@ -29,6 +29,12 @@ import { ExchangeRateService } from "../exchange-rate/exchange-rate.service";
 import { BusinessProductsService } from "../../business-products/business-products.service";
 import { SharedCatalogService } from "../shared-catalog/shared-catalog.service";
 import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
+import {
+  resolveUsersPermissionsForBusiness,
+  ResolvedUserPermissionsContext,
+} from "../../../common/utils/user-permissions.util";
+import { evaluateModulePermissionRequirement } from "../../../common/guards/module-permissions.guard";
+import { PermissionRequirement } from "../../../common/decorators/require-permission.decorator";
 import { getSalePaymentBreakdown } from "../cash-register/pos-cash.utils";
 import {
   calculateSaleTotals,
@@ -196,6 +202,7 @@ export class OfflineBatchService {
         tracksBatches: true,
         wholesaleEnabled: true,
         warrantiesEnabled: true,
+        userPermissionsEnabled: true,
       },
     });
 
@@ -215,6 +222,7 @@ export class OfflineBatchService {
 
     const batchLocalIdToServerId = new Map<string, string>();
     const rejectedLocalIds = new Set<string>();
+    const opUserPermissionsCache = new Map<string, ResolvedUserPermissionsContext>();
     const results: OfflineBatchOperationResult[] = [];
 
     for (const op of dto.operations) {
@@ -235,6 +243,7 @@ export class OfflineBatchService {
         op,
         batchLocalIdToServerId,
         rejectedLocalIds,
+        opUserPermissionsCache,
       });
       results.push(result);
     }
@@ -457,6 +466,70 @@ export class OfflineBatchService {
     );
   }
 
+  private getOfflineOperationPermissionRequirement(
+    opType: OfflineOperationType,
+  ): PermissionRequirement | null {
+    switch (opType) {
+      case "SHIFT_OPEN":
+      case "SHIFT_CLOSE":
+        return {
+          anyOf: [
+            { module: "cash_register", level: "EDIT" },
+            { module: "pos", level: "EDIT" },
+          ],
+        };
+      case "CASH_IN":
+      case "CASH_OUT":
+        return { anyOf: [{ module: "cash_register", level: "EDIT" }] };
+      case "SALE":
+      case "VOID":
+      case "RETURN":
+        return { anyOf: [{ module: "pos", level: "EDIT" }] };
+      case "PRODUCT_CREATE":
+      case "PRODUCT_UPDATE":
+        return { anyOf: [{ module: "catalog", level: "EDIT" }] };
+      case "PURCHASE":
+        return { anyOf: [{ module: "purchases", level: "EDIT" }] };
+      case "CUSTOMER_CREATE":
+      case "CUSTOMER_UPDATE":
+        return {
+          anyOf: [
+            { module: "customers_credit", level: "EDIT" },
+            { module: "pos", level: "EDIT" },
+          ],
+        };
+      case "CREDIT_PAYMENT":
+        return { anyOf: [{ module: "customers_credit", level: "EDIT" }] };
+      case "EXPENSE":
+        return { anyOf: [{ module: "expenses_finances", level: "EDIT" }] };
+      default:
+        return null;
+    }
+  }
+
+  private async resolveOfflineOpUserPermissions(
+    businessId: string,
+    userPermissionsEnabled: boolean,
+    opUser: ResolvedOpUser,
+    policies: any,
+    cache: Map<string, ResolvedUserPermissionsContext>,
+  ): Promise<ResolvedUserPermissionsContext> {
+    const cacheKey = `${opUser.id}:${opUser.role}`;
+    const existing = cache.get(cacheKey);
+    if (existing) return existing;
+
+    const batch = await resolveUsersPermissionsForBusiness(
+      this.prisma,
+      businessId,
+      [{ id: opUser.id, role: opUser.role }],
+      userPermissionsEnabled,
+      policies,
+    );
+    const context = batch.contextByUserId.get(opUser.id)!;
+    cache.set(cacheKey, context);
+    return context;
+  }
+
   private async processSingleOperation(ctx: {
     businessId: string;
     business: {
@@ -468,6 +541,7 @@ export class OfflineBatchService {
       tracksBatches: boolean;
       wholesaleEnabled: boolean;
       warrantiesEnabled: boolean;
+      userPermissionsEnabled: boolean;
     };
     actor: JwtPayload;
     device: {
@@ -483,6 +557,7 @@ export class OfflineBatchService {
     op: OfflineBatchOperationDto;
     batchLocalIdToServerId: Map<string, string>;
     rejectedLocalIds: Set<string>;
+    opUserPermissionsCache: Map<string, ResolvedUserPermissionsContext>;
   }): Promise<OfflineBatchOperationResult> {
     const {
       businessId,
@@ -495,6 +570,7 @@ export class OfflineBatchService {
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
+      opUserPermissionsCache,
     } = ctx;
 
     const cleanClientReqId = op.clientRequestId.trim();
@@ -573,6 +649,43 @@ export class OfflineBatchService {
               op.offlineUserId,
             );
 
+          // 400b: Evaluar permisos por usuario sin bloquear ni rechazar operaciones offline.
+          // Si perdió permiso antes de sincronizar, se aplica igual y queda en NEEDS_REVIEW (OFFLINE_USER_PERMISSION_CHANGED).
+          let permissionChangedWarning = false;
+          let allowManagerActionWithoutRole = false;
+          let opUserPerms: ResolvedUserPermissionsContext | undefined;
+
+          if (business.userPermissionsEnabled) {
+            opUserPerms = await this.resolveOfflineOpUserPermissions(
+              businessId,
+              business.userPermissionsEnabled,
+              opUser,
+              policies,
+              opUserPermissionsCache,
+            );
+            const req = this.getOfflineOperationPermissionRequirement(op.type);
+            if (req) {
+              const decision = evaluateModulePermissionRequirement(req, opUserPerms, opUser.role);
+              if (decision === "DENY") {
+                permissionChangedWarning = true;
+                allowManagerActionWithoutRole = true;
+              } else if (decision === "GRANT_ELEVATED") {
+                allowManagerActionWithoutRole = true;
+              } else if (
+                (op.type === "PRODUCT_CREATE" ||
+                  op.type === "PRODUCT_UPDATE" ||
+                  op.type === "PURCHASE" ||
+                  op.type === "EXPENSE") &&
+                opUser.role !== UserRole.ENCARGADO &&
+                opUser.role !== UserRole.SUPERADMIN
+              ) {
+                // El usuario pudo tener permiso elevado cuando trabajó sin internet y luego fue restaurado a su rol.
+                permissionChangedWarning = true;
+                allowManagerActionWithoutRole = true;
+              }
+            }
+          }
+
           let handlerRes: HandlerOutcome;
           switch (op.type) {
             case "SHIFT_OPEN":
@@ -612,6 +725,10 @@ export class OfflineBatchService {
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
+                opUserPerms,
+                onPermissionChanged: () => {
+                  permissionChangedWarning = true;
+                },
               });
               break;
             case "RETURN":
@@ -626,6 +743,10 @@ export class OfflineBatchService {
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
+                opUserPerms,
+                onPermissionChanged: () => {
+                  permissionChangedWarning = true;
+                },
               });
               break;
             case "CASH_IN":
@@ -660,6 +781,7 @@ export class OfflineBatchService {
                 opUser,
                 occurredAt,
                 op,
+                skipManagerRoleCheck: allowManagerActionWithoutRole,
               });
               break;
             case "PRODUCT_UPDATE":
@@ -672,6 +794,7 @@ export class OfflineBatchService {
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
+                skipManagerRoleCheck: allowManagerActionWithoutRole,
               });
               break;
             case "PURCHASE":
@@ -684,6 +807,7 @@ export class OfflineBatchService {
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
+                skipManagerRoleCheck: allowManagerActionWithoutRole,
               });
               break;
             case "CUSTOMER_CREATE":
@@ -728,6 +852,7 @@ export class OfflineBatchService {
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
+                skipManagerRoleCheck: allowManagerActionWithoutRole,
               });
               break;
             default:
@@ -735,6 +860,43 @@ export class OfflineBatchService {
                 "UNSUPPORTED_OPERATION",
                 `Tipo de operación no soportado: ${op.type}`,
               );
+          }
+
+          // 400b: Si el usuario perdió permiso antes de sincronizar, aplicar igual y marcar revisión
+          if (permissionChangedWarning && handlerRes.serverId) {
+            const permConflictData = {
+              ...(handlerRes.conflictData || {}),
+              offlineUserId: opUser.id,
+              offlineUserName: opUser.name,
+              operationType: op.type,
+            };
+            if (handlerRes.status === "APPLIED") {
+              handlerRes = {
+                ...handlerRes,
+                status: "NEEDS_REVIEW",
+                code: "OFFLINE_USER_PERMISSION_CHANGED",
+                message:
+                  "Operación aplicada, pero el usuario ya no tiene permiso para este módulo.",
+                conflictData: permConflictData,
+              };
+            }
+            await tx.posOfflineReviewItem.create({
+              data: {
+                businessId,
+                entityType: handlerRes.reviewEntityType || this.defaultEntityType(op.type),
+                entityId: handlerRes.serverId,
+                operationType: op.type,
+                clientRequestId: cleanClientReqId,
+                deviceId: device.deviceId,
+                deviceName: device.name,
+                userId: opUser.id,
+                userName: opUser.name,
+                code: "OFFLINE_USER_PERMISSION_CHANGED",
+                reason:
+                  "El usuario perdió permiso para esta operación antes de sincronizar.",
+                conflictData: permConflictData as any,
+              },
+            });
           }
 
           // Si el usuario estaba inactivo y no se creó ya un review item específico, registrar revisión
@@ -2382,6 +2544,8 @@ export class OfflineBatchService {
       op: OfflineBatchOperationDto;
       batchLocalIdToServerId: Map<string, string>;
       rejectedLocalIds: Set<string>;
+      opUserPerms?: ResolvedUserPermissionsContext;
+      onPermissionChanged?: () => void;
     },
   ): Promise<HandlerOutcome> {
     const {
@@ -2394,6 +2558,8 @@ export class OfflineBatchService {
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
+      opUserPerms,
+      onPermissionChanged,
     } = ctx;
     const payload = op.payload || {};
 
@@ -2470,7 +2636,31 @@ export class OfflineBatchService {
     let approvedById: string | null = null;
     const isCashierOrSeller =
       opUser.role === UserRole.CAJERO || opUser.role === UserRole.VENDEDOR;
-    if (isCashierOrSeller && policies?.voidsRequireApproval) {
+    const voidFlagOverride = opUserPerms?.enabled
+      ? opUserPerms.overrides.flags.voidOrReturn
+      : undefined;
+    if (voidFlagOverride === false) {
+      if (payload.authorizedByUserId) {
+        approvedById = await this.validateApproverUser(
+          tx,
+          businessId,
+          business.organizationId,
+          payload.authorizedByUserId,
+        );
+      }
+      if (!approvedById) {
+        onPermissionChanged?.();
+      }
+    } else if (voidFlagOverride === true) {
+      if (payload.authorizedByUserId) {
+        approvedById = await this.validateApproverUser(
+          tx,
+          businessId,
+          business.organizationId,
+          payload.authorizedByUserId,
+        );
+      }
+    } else if (isCashierOrSeller && policies?.voidsRequireApproval) {
       approvedById = await this.validateApproverUser(
         tx,
         businessId,
@@ -2795,6 +2985,8 @@ export class OfflineBatchService {
       op: OfflineBatchOperationDto;
       batchLocalIdToServerId: Map<string, string>;
       rejectedLocalIds: Set<string>;
+      opUserPerms?: ResolvedUserPermissionsContext;
+      onPermissionChanged?: () => void;
     },
   ): Promise<HandlerOutcome> {
     const {
@@ -2807,6 +2999,8 @@ export class OfflineBatchService {
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
+      opUserPerms,
+      onPermissionChanged,
     } = ctx;
     const payload = op.payload || {};
 
@@ -2828,7 +3022,31 @@ export class OfflineBatchService {
     let approvedById: string | null = null;
     const isCashierOrSeller =
       opUser.role === UserRole.CAJERO || opUser.role === UserRole.VENDEDOR;
-    if (isCashierOrSeller && policies?.returnsRequireApproval) {
+    const returnFlagOverride = opUserPerms?.enabled
+      ? opUserPerms.overrides.flags.voidOrReturn
+      : undefined;
+    if (returnFlagOverride === false) {
+      if (payload.authorizedByUserId) {
+        approvedById = await this.validateApproverUser(
+          tx,
+          businessId,
+          business.organizationId,
+          payload.authorizedByUserId,
+        );
+      }
+      if (!approvedById) {
+        onPermissionChanged?.();
+      }
+    } else if (returnFlagOverride === true) {
+      if (payload.authorizedByUserId) {
+        approvedById = await this.validateApproverUser(
+          tx,
+          businessId,
+          business.organizationId,
+          payload.authorizedByUserId,
+        );
+      }
+    } else if (isCashierOrSeller && policies?.returnsRequireApproval) {
       approvedById = await this.validateApproverUser(
         tx,
         businessId,
@@ -4079,7 +4297,12 @@ export class OfflineBatchService {
     }
   }
 
-  private assertManagerRole(opUser: ResolvedOpUser, actionLabel: string) {
+  private assertManagerRole(
+    opUser: ResolvedOpUser,
+    actionLabel: string,
+    skipManagerRoleCheck?: boolean,
+  ) {
+    if (skipManagerRoleCheck) return;
     if (
       opUser.role !== UserRole.ENCARGADO &&
       opUser.role !== UserRole.SUPERADMIN
@@ -4103,12 +4326,13 @@ export class OfflineBatchService {
       opUser: ResolvedOpUser;
       occurredAt: Date;
       op: OfflineBatchOperationDto;
+      skipManagerRoleCheck?: boolean;
     },
   ): Promise<HandlerOutcome> {
-    const { businessId, business, device, opUser, occurredAt, op } = ctx;
+    const { businessId, business, device, opUser, occurredAt, op, skipManagerRoleCheck } = ctx;
     const payload = op.payload || {};
 
-    this.assertManagerRole(opUser, "crear productos");
+    this.assertManagerRole(opUser, "crear productos", skipManagerRoleCheck);
 
     if (!op.localId || !op.localId.trim()) {
       throw new OpRejectedError(
@@ -4470,6 +4694,7 @@ export class OfflineBatchService {
       op: OfflineBatchOperationDto;
       batchLocalIdToServerId: Map<string, string>;
       rejectedLocalIds: Set<string>;
+      skipManagerRoleCheck?: boolean;
     },
   ): Promise<HandlerOutcome> {
     const {
@@ -4481,10 +4706,11 @@ export class OfflineBatchService {
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
+      skipManagerRoleCheck,
     } = ctx;
     const payload = op.payload || {};
 
-    this.assertManagerRole(opUser, "editar productos");
+    this.assertManagerRole(opUser, "editar productos", skipManagerRoleCheck);
 
     const productId = await this.resolveLocalRef(
       tx,
@@ -4891,6 +5117,7 @@ export class OfflineBatchService {
       op: OfflineBatchOperationDto;
       batchLocalIdToServerId: Map<string, string>;
       rejectedLocalIds: Set<string>;
+      skipManagerRoleCheck?: boolean;
     },
   ): Promise<HandlerOutcome> {
     const {
@@ -4902,10 +5129,11 @@ export class OfflineBatchService {
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
+      skipManagerRoleCheck,
     } = ctx;
     const payload = op.payload || {};
 
-    this.assertManagerRole(opUser, "registrar compras");
+    this.assertManagerRole(opUser, "registrar compras", skipManagerRoleCheck);
 
     // Compras a crédito / anticipos / pagos a proveedor quedan fuera del modo offline
     if (
@@ -6046,6 +6274,7 @@ export class OfflineBatchService {
       op: OfflineBatchOperationDto;
       batchLocalIdToServerId: Map<string, string>;
       rejectedLocalIds: Set<string>;
+      skipManagerRoleCheck?: boolean;
     },
   ): Promise<HandlerOutcome> {
     const {
@@ -6057,10 +6286,11 @@ export class OfflineBatchService {
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
+      skipManagerRoleCheck,
     } = ctx;
     const payload = op.payload || {};
 
-    this.assertManagerRole(opUser, "registrar gastos");
+    this.assertManagerRole(opUser, "registrar gastos", skipManagerRoleCheck);
 
     if (!hasCartera) {
       throw new OpRejectedError(

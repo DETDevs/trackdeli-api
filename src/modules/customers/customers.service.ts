@@ -22,6 +22,7 @@ import { BusinessProductType, CreditAccountStatus, NotificationChannel, Notifica
 import { BusinessProductsService } from '../business-products/business-products.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { generateShortCode, normalizeShortCode } from '../../common/utils/short-code.util';
+import { ResolvedUserPermissionsContext } from '../../common/utils/user-permissions.util';
 import { v4 as uuidv4 } from 'uuid';
 
 @Injectable()
@@ -1431,6 +1432,7 @@ export class CustomersService {
     id: string,
     dto: UpdateCustomerDto,
     userRole?: UserRole,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     const customer = await this.prisma.customer.findFirst({
       where: { id, businessId },
@@ -1468,11 +1470,18 @@ export class CustomersService {
     // CAJERO en PATCH:
     // "si creditLimit, groupId o isBlocked vienen null, vacíos, 0 o iguales al valor actual,
     // ignoralos sin error. Dá 403 solo si el CAJERO intenta poner un valor distinto (ej. creditLimit 5000)."
-    let allowUpdateCreditLimit = !isCajero;
-    let allowUpdateGroup = !isCajero;
-    let allowUpdateBlocked = !isCajero;
+    // 400b: CAJERO sigue bloqueado salvo excepción explícita customers_credit = EDIT.
+    const canCajeroEditCreditFields = Boolean(
+      userPermissions?.enabled &&
+        userPermissions.overrides.modules.customers_credit === 'EDIT',
+    );
+    const restrictCajeroCreditFields = isCajero && !canCajeroEditCreditFields;
 
-    if (isCajero) {
+    let allowUpdateCreditLimit = !restrictCajeroCreditFields;
+    let allowUpdateGroup = !restrictCajeroCreditFields;
+    let allowUpdateBlocked = !restrictCajeroCreditFields;
+
+    if (restrictCajeroCreditFields) {
       if (dto.creditLimit !== undefined) {
         const isIgnoredLimit =
           dto.creditLimit === null ||
@@ -1634,7 +1643,7 @@ export class CustomersService {
         group: null,
       };
     }
-    if (isCajero) {
+    if (restrictCajeroCreditFields) {
       return { ...updated, creditLimit: null };
     }
     return updated;

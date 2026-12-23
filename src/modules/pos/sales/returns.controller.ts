@@ -4,6 +4,7 @@ import { PosGuard } from '../../../common/guards/pos.guard';
 import { PosPermissionsGuard } from '../permissions/permissions.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -18,6 +19,12 @@ export class ReturnsController {
   constructor(private readonly salesService: SalesService) {}
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   findReturns(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,

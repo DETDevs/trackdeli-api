@@ -11,6 +11,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
@@ -29,6 +30,7 @@ export class ReceiptLinksController {
    * Sube el comprobante de venta en PDF generado por el desktop a R2 y devuelve enlace público /comprobante/:token
    */
   @Post(':id/receipt-pdf')
+  @RequirePermission('pos', 'EDIT')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 500 * 1024 } }))
   async uploadReceiptPdf(
     @Param('id') id: string,
@@ -44,6 +46,7 @@ export class ReceiptLinksController {
    * Revoca el comprobante digital de una venta (solo ENCARGADO / SUPERADMIN) y borra el archivo de R2
    */
   @Post(':id/receipt-link/revoke')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async revokeReceiptLink(
     @Param('id') id: string,

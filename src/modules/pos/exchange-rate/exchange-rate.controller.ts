@@ -5,6 +5,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -24,6 +25,7 @@ export class ExchangeRateController {
     UserRole.WAITER,
     UserRole.REPARTIDOR,
   )
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   getCurrentRate(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -33,6 +35,7 @@ export class ExchangeRateController {
 
   @Put()
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('expenses_finances', 'EDIT')
   updateRate(
     @Body() dto: UpdateExchangeRateDto,
     @CurrentUser() user: JwtPayload,
@@ -48,6 +51,7 @@ export class ExchangeRateController {
 
   @Get('history')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('expenses_finances', 'VIEW')
   getHistory(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,

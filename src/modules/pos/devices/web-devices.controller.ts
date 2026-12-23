@@ -16,6 +16,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { PosDevicesService } from './pos-devices.service';
@@ -30,6 +31,7 @@ export class WebDevicesController {
   @Post('web-devices/register')
   @Throttle({ default: { limit: 60, ttl: 60000 } })
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   register(
     @Body() dto: RegisterWebDeviceDto,
     @CurrentUser() user: JwtPayload,
@@ -47,6 +49,7 @@ export class WebDevicesController {
 
   @Get('web-devices')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'VIEW')
   findAll(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -57,6 +60,7 @@ export class WebDevicesController {
 
   @Patch('web-devices/:id/revoke')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'EDIT')
   revoke(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -70,6 +74,7 @@ export class WebDevicesController {
 
   @Get('web-billing/status')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   getStatus(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,

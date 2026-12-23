@@ -11,6 +11,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
@@ -30,6 +31,7 @@ export class QuoteReceiptLinksController {
    * Sube la proforma en PDF generada por desktop/web a R2 y devuelve enlace público /proforma/:token
    */
   @Post(':id/receipt-link')
+  @RequirePermission('pos', 'EDIT')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 500 * 1024 } }))
   async uploadQuoteReceiptLink(
     @Param('id') id: string,

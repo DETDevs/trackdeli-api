@@ -6,6 +6,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
@@ -13,6 +14,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
@@ -22,6 +24,7 @@ import { UpdateVariantDto } from './dto/update-variant.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('catalog', 'EDIT')
 @Controller('pos/products/:id/variants')
 export class ProductVariantsController {
   constructor(private readonly service: ProductVariantsService) {}
@@ -32,6 +35,7 @@ export class ProductVariantsController {
     @Param('id') productId: string,
     @Body() dto: GenerateVariantsDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query('businessId') qBid?: string,
   ) {
     return this.service.generate(
@@ -39,10 +43,18 @@ export class ProductVariantsController {
       productId,
       dto,
       user.role,
+      req?.userPermissions,
     );
   }
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'purchases', level: 'VIEW' },
+    ],
+  })
   @Roles(
     UserRole.ENCARGADO,
     UserRole.CAJERO,
@@ -53,12 +65,14 @@ export class ProductVariantsController {
   listByParent(
     @Param('id') productId: string,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query('businessId') qBid?: string,
   ) {
     return this.service.listByParent(
       resolveBusinessId(user, qBid),
       productId,
       user.role,
+      req?.userPermissions,
     );
   }
 
@@ -69,6 +83,7 @@ export class ProductVariantsController {
     @Param('variantId') variantId: string,
     @Body() dto: UpdateVariantDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query('businessId') qBid?: string,
   ) {
     return this.service.updateVariant(
@@ -77,6 +92,7 @@ export class ProductVariantsController {
       variantId,
       dto,
       user.role,
+      req?.userPermissions,
     );
   }
 }

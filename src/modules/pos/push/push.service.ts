@@ -51,6 +51,25 @@ import {
   createAdvisoryLockLimiter,
   withDedicatedBlockingAdvisoryLock2,
 } from '../../../common/utils/advisory-lock.util';
+import {
+  ResolvedUserPermissionsContext,
+  resolveUsersPermissionsForBusiness,
+  sanitizeStoredOverrides,
+  UserPermissionModuleKey,
+} from '../../../common/utils/user-permissions.util';
+
+const PUSH_CATEGORY_REQUIRED_MODULE: Partial<Record<PushCategory, UserPermissionModuleKey>> = {
+  [PushCategory.STOCK_BAJO]: 'inventory',
+  [PushCategory.POR_VENCER]: 'inventory',
+  [PushCategory.CAJA_DESCUADRE]: 'cash_register',
+  [PushCategory.VENTA_ANULADA]: 'pos',
+  [PushCategory.RESUMEN_DIA]: 'reports',
+  [PushCategory.CREDITO_POR_VENCER]: 'customers_credit',
+  [PushCategory.CREDITO_VENCIDO]: 'customers_credit',
+  [PushCategory.ABONO_RECIBIDO]: 'customers_credit',
+  [PushCategory.PAGO_PROVEEDOR_POR_VENCER]: 'purchases',
+  [PushCategory.PEDIDO_PREVENTA_NUEVO]: 'pos',
+};
 
 export interface FcmMulticastMessage {
   tokens: string[];
@@ -425,6 +444,88 @@ export class PushService implements OnModuleInit {
     return [PushCategory.CUENTA_DISPOSITIVO];
   }
 
+  private async getAllowedCategoriesForUser(
+    userId: string,
+    role: UserRole,
+    businessId?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ): Promise<PushCategory[]> {
+    const base = this.getAllowedCategoriesForRole(role);
+    if (role === UserRole.SUPERADMIN) return base;
+
+    let perms = userPermissions;
+    if (!perms && businessId) {
+      const batch = await resolveUsersPermissionsForBusiness(
+        this.prisma,
+        businessId,
+        [{ id: userId, role }],
+      );
+      perms = batch.contextByUserId.get(userId);
+    }
+
+    if (
+      !perms?.enabled ||
+      perms.role === UserRole.SUPERADMIN ||
+      perms.isOrgOwner ||
+      !perms.hasAnyOverride
+    ) {
+      return base;
+    }
+
+    return base.filter((category) => {
+      if (MANDATORY_PUSH_CATEGORIES.has(category)) return true;
+      const requiredModule = PUSH_CATEGORY_REQUIRED_MODULE[category];
+      if (!requiredModule) return true;
+      const overrideLevel = perms!.overrides.modules[requiredModule];
+      if (overrideLevel === undefined) return true;
+      return overrideLevel !== 'NONE';
+    });
+  }
+
+  private async filterUserIdsByCategoryPermission(
+    businessId: string,
+    category: PushCategory,
+    userIds: string[],
+  ): Promise<string[]> {
+    if (userIds.length === 0 || MANDATORY_PUSH_CATEGORIES.has(category)) {
+      return userIds;
+    }
+    const requiredModule = PUSH_CATEGORY_REQUIRED_MODULE[category];
+    if (!requiredModule) {
+      return userIds;
+    }
+
+    const biz = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: { userPermissionsEnabled: true },
+    });
+    if (!biz?.userPermissionsEnabled) {
+      return userIds;
+    }
+
+    const rows = await this.prisma.userModulePermission.findMany({
+      where: {
+        businessId,
+        userId: { in: userIds },
+      },
+      select: { userId: true, moduleOverrides: true },
+    });
+    if (rows.length === 0) {
+      return userIds;
+    }
+
+    const deniedUsers = new Set<string>();
+    for (const row of rows) {
+      const overrides = sanitizeStoredOverrides(row.moduleOverrides, null);
+      if (overrides.modules[requiredModule] === 'NONE') {
+        deniedUsers.add(row.userId);
+      }
+    }
+
+    if (deniedUsers.size === 0) return userIds;
+    return userIds.filter((uid) => !deniedUsers.has(uid));
+  }
+
   private getDefaultEnabled(category: PushCategory): boolean {
     if (MANDATORY_PUSH_CATEGORIES.has(category)) {
       return true;
@@ -432,8 +533,18 @@ export class PushService implements OnModuleInit {
     return !DEFAULT_DISABLED_CATEGORIES.has(category);
   }
 
-  async getPreferences(userId: string, role: UserRole) {
-    const allowedCategories = this.getAllowedCategoriesForRole(role);
+  async getPreferences(
+    userId: string,
+    role: UserRole,
+    businessId?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
+    const allowedCategories = await this.getAllowedCategoriesForUser(
+      userId,
+      role,
+      businessId,
+      userPermissions,
+    );
 
     const rows = await this.prisma.$queryRaw<PreferenceRow[]>`
       SELECT "userId", "category", "enabled", "quietStart", "quietEnd"
@@ -486,8 +597,12 @@ export class PushService implements OnModuleInit {
     userId: string,
     role: UserRole,
     dto: UpdatePushPreferencesDto,
+    businessId?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
-    const allowedSet = new Set(this.getAllowedCategoriesForRole(role));
+    const allowedSet = new Set(
+      await this.getAllowedCategoriesForUser(userId, role, businessId, userPermissions),
+    );
 
     const hasGlobalQuietStart = dto.quietStart !== undefined;
     const hasGlobalQuietEnd = dto.quietEnd !== undefined;
@@ -1271,6 +1386,17 @@ export class PushService implements OnModuleInit {
       rows = rows.filter((r) => !excluded.has(r.userId));
     }
 
+    if (rows.length > 0) {
+      const allowedUserIds = new Set(
+        await this.filterUserIdsByCategoryPermission(
+          input.businessId,
+          input.category,
+          Array.from(new Set(rows.map((r) => r.userId))),
+        ),
+      );
+      rows = rows.filter((r) => allowedUserIds.has(r.userId));
+    }
+
     return rows;
   }
 
@@ -1417,11 +1543,16 @@ export class PushService implements OnModuleInit {
     }
 
     const unique = Array.from(new Set(userIds));
-    if (input.excludeUserIds && input.excludeUserIds.length > 0) {
-      const excluded = new Set(input.excludeUserIds);
-      return unique.filter((id) => !excluded.has(id));
-    }
-    return unique;
+    const afterExclude =
+      input.excludeUserIds && input.excludeUserIds.length > 0
+        ? unique.filter((id) => !new Set(input.excludeUserIds).has(id))
+        : unique;
+
+    return this.filterUserIdsByCategoryPermission(
+      input.businessId,
+      input.category,
+      afterExclude,
+    );
   }
 
   private async recordUserNotifications(

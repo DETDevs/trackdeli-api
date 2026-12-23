@@ -57,6 +57,7 @@ export class BusinessResponseDto {
   warrantyLimitAction?: string;
   aiInvoiceScanEnabled?: boolean;
   aiInvoiceScanDailyLimit?: number;
+  userPermissionsEnabled?: boolean;
   twoStepMinVersion?: string | null;
   taxEnabled?: boolean;
   taxIncluded?: boolean;

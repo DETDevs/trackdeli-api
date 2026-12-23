@@ -16,6 +16,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { UserRole } from '@prisma/client';
@@ -57,6 +58,7 @@ export class WaitersController {
    * Endpoints de administración de meseros (ENCARGADO y SUPERADMIN)
    */
   @UseGuards(JwtAuthGuard, PosGuard)
+  @RequirePermission('users', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Get('pos/waiters')
   findAll(
@@ -67,6 +69,7 @@ export class WaitersController {
   }
 
   @UseGuards(JwtAuthGuard, PosGuard)
+  @RequirePermission('users', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Get('pos/waiters/:id')
   findOne(
@@ -78,6 +81,7 @@ export class WaitersController {
   }
 
   @UseGuards(JwtAuthGuard, PosGuard)
+  @RequirePermission('users', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Post('pos/waiters')
   create(
@@ -89,6 +93,7 @@ export class WaitersController {
   }
 
   @UseGuards(JwtAuthGuard, PosGuard)
+  @RequirePermission('users', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Patch('pos/waiters/:id')
   update(
@@ -101,6 +106,7 @@ export class WaitersController {
   }
 
   @UseGuards(JwtAuthGuard, PosGuard)
+  @RequirePermission('users', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Delete('pos/waiters/:id')
   remove(

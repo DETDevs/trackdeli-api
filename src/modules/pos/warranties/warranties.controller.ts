@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { Response } from 'express';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
@@ -6,9 +6,10 @@ import { PosGuard } from '../../../common/guards/pos.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
-import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import { canUserViewCosts } from '../../../common/utils/user-permissions.util';
 import { resolveBusinessId } from '../pos.utils';
 import { WarrantiesService } from './warranties.service';
 import { WarrantyClaimsService } from './warranty-claims.service';
@@ -43,6 +44,7 @@ function buildContentDisposition(filename: string): string {
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, RolesGuard)
 @Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+@RequirePermission('customers_credit', 'VIEW')
 @Controller('pos/warranties')
 export class WarrantiesController {
   constructor(
@@ -54,6 +56,10 @@ export class WarrantiesController {
   // ── 378a: Reportes detallados y exportación de garantías (solo ENCARGADO / dueño / SUPERADMIN) ──
   @Get('reports/cases')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [{ module: 'reports', level: 'VIEW' }],
+    requireFlag: 'viewCosts',
+  })
   async getCasesReport(
     @CurrentUser() user: JwtPayload,
     @Query() query: WarrantyCasesReportQueryDto,
@@ -87,6 +93,10 @@ export class WarrantiesController {
 
   @Get('reports/export')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [{ module: 'reports', level: 'VIEW' }],
+    requireFlag: 'viewCosts',
+  })
   async exportReportView(
     @CurrentUser() user: JwtPayload,
     @Query() query: WarrantyReportViewExportQueryDto,
@@ -113,6 +123,10 @@ export class WarrantiesController {
   // ── 358b: Reportes de garantías (solo ENCARGADO / dueño / SUPERADMIN) ──
   @Get('reports')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [{ module: 'reports', level: 'VIEW' }],
+    requireFlag: 'viewCosts',
+  })
   getReports(
     @CurrentUser() user: JwtPayload,
     @Query() query: WarrantyReportsQueryDto,
@@ -135,6 +149,7 @@ export class WarrantiesController {
 
   @Post('damaged-units/send')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('customers_credit', 'EDIT')
   sendDamagedUnits(
     @CurrentUser() user: JwtPayload,
     @Body() dto: SendDamagedUnitsDto,
@@ -149,6 +164,7 @@ export class WarrantiesController {
 
   @Post('damaged-units/resolve')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('customers_credit', 'EDIT')
   resolveDamagedUnits(
     @CurrentUser() user: JwtPayload,
     @Body() dto: ResolveDamagedUnitsDto,
@@ -167,11 +183,12 @@ export class WarrantiesController {
   findAllClaims(
     @CurrentUser() user: JwtPayload,
     @Query() query: ListWarrantyClaimsQueryDto,
+    @Req() req?: any,
   ) {
     return this.claimsService.findAllClaims(
       resolveBusinessId(user, query.businessId),
       query,
-      isCostHiddenRole(user.role),
+      !canUserViewCosts(req?.userPermissions, user.role),
     );
   }
 
@@ -181,11 +198,12 @@ export class WarrantiesController {
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
     return this.claimsService.findOneClaim(
       resolveBusinessId(user, qBid),
       id,
-      isCostHiddenRole(user.role),
+      !canUserViewCosts(req?.userPermissions, user.role),
     );
   }
 
@@ -195,11 +213,12 @@ export class WarrantiesController {
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
     return this.reportsService.getClaimTimeline(
       resolveBusinessId(user, qBid),
       id,
-      isCostHiddenRole(user.role),
+      !canUserViewCosts(req?.userPermissions, user.role),
     );
   }
 
@@ -209,16 +228,18 @@ export class WarrantiesController {
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
     return this.claimsService.findOneClaim(
       resolveBusinessId(user, qBid),
       id,
-      isCostHiddenRole(user.role),
+      !canUserViewCosts(req?.userPermissions, user.role),
     );
   }
 
   @Post('claims/:id/approve')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('customers_credit', 'EDIT')
   approveClaim(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
@@ -230,6 +251,7 @@ export class WarrantiesController {
 
   @Post('claims/:id/reject')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('customers_credit', 'EDIT')
   rejectClaim(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
@@ -250,6 +272,7 @@ export class WarrantiesController {
 
   @Post(':id/claims')
   @Roles(UserRole.CAJERO, UserRole.VENDEDOR, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('customers_credit', 'EDIT')
   createClaim(
     @CurrentUser() user: JwtPayload,
     @Param('id') warrantyId: string,

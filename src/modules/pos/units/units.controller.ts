@@ -14,6 +14,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
@@ -23,11 +24,19 @@ import { UpdateUnitDto } from './dto/update-unit.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('catalog', 'EDIT')
 @Controller('pos/units')
 export class UnitsController {
   constructor(private readonly unitsService: UnitsService) {}
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'purchases', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER, UserRole.VENDEDOR)
   findAll(
     @CurrentUser() user: JwtPayload,

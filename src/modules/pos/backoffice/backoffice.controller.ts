@@ -3,6 +3,7 @@ import {
   Get,
   Param,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
@@ -11,6 +12,8 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
+import { canUserViewCosts } from '../../../common/utils/user-permissions.util';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { BackofficeService } from './backoffice.service';
@@ -24,6 +27,7 @@ import {
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, BackofficeGuard)
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+@RequirePermission('reports', 'VIEW')
 @Controller(['backoffice', 'pos/backoffice'])
 export class BackofficeController {
   constructor(private readonly backofficeService: BackofficeService) {}
@@ -33,9 +37,14 @@ export class BackofficeController {
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
     @Query('branchId') branchId?: string,
+    @Req() req?: any,
   ) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.backofficeService.getDashboard(businessId, branchId);
+    return this.backofficeService.getDashboard(
+      businessId,
+      branchId,
+      !canUserViewCosts(req?.userPermissions, user.role),
+    );
   }
 
   @Get('sales')

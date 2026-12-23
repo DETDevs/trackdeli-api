@@ -15,6 +15,7 @@ import { BusinessProductType, UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { SkipMembershipCheck } from '../../common/decorators/skip-membership.decorator';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
@@ -33,6 +34,7 @@ export class BusinessProductsController {
 
   @Get()
   @SkipMembershipCheck()
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   @Roles(UserRole.SUPERADMIN, UserRole.ENCARGADO, UserRole.CAJERO, UserRole.VENDEDOR)
   async getProducts(
     @Param('id') businessId: string | undefined,

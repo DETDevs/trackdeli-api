@@ -10,6 +10,7 @@ import {
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
@@ -26,6 +27,7 @@ export class ChannelsController {
   constructor(private readonly channelsService: ChannelsService) {}
 
   @Get('config')
+  @RequirePermission('settings', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async getConfig(
     @CurrentUser() user: JwtPayload,
@@ -36,6 +38,7 @@ export class ChannelsController {
   }
 
   @Patch('config')
+  @RequirePermission('settings', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async updateConfig(
     @CurrentUser() user: JwtPayload,
@@ -47,6 +50,7 @@ export class ChannelsController {
   }
 
   @Put('config')
+  @RequirePermission('settings', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async updateConfigPut(
     @CurrentUser() user: JwtPayload,
@@ -58,6 +62,12 @@ export class ChannelsController {
   }
 
   @Get('drivers')
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'settings', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   async listDrivers(
     @CurrentUser() user: JwtPayload,

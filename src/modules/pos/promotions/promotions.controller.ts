@@ -14,6 +14,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
@@ -28,6 +29,12 @@ export class PromotionsController {
   constructor(private readonly service: PromotionsService) {}
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'catalog', level: 'VIEW' },
+    ],
+  })
   @Roles(
     UserRole.ENCARGADO,
     UserRole.CAJERO,
@@ -57,6 +64,12 @@ export class PromotionsController {
   }
 
   @Get(':id')
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'catalog', level: 'VIEW' },
+    ],
+  })
   @Roles(
     UserRole.ENCARGADO,
     UserRole.CAJERO,
@@ -73,6 +86,7 @@ export class PromotionsController {
   }
 
   @Post()
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   create(
     @Body() dto: CreatePromotionDto,
@@ -83,6 +97,7 @@ export class PromotionsController {
   }
 
   @Patch(':id')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   update(
     @Param('id') id: string,
@@ -94,6 +109,7 @@ export class PromotionsController {
   }
 
   @Delete(':id')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   remove(
     @Param('id') id: string,

@@ -17,6 +17,7 @@ import { SkipWebAdminAccess } from '../../../common/decorators/skip-web-admin-ac
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { KitchenService } from './kitchen.service';
@@ -29,6 +30,7 @@ export class KitchenController {
   constructor(private readonly service: KitchenService) {}
 
   @Get('rounds/pending-print')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getPendingPrint(
     @CurrentUser() user: JwtPayload,
@@ -38,6 +40,7 @@ export class KitchenController {
   }
 
   @Post('rounds/:id/claim-print')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @HttpCode(HttpStatus.OK)
   claimPrint(
@@ -56,6 +59,7 @@ export class KitchenController {
   }
 
   @Post('rounds/:id/printed')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @HttpCode(HttpStatus.OK)
   markPrinted(
@@ -67,6 +71,7 @@ export class KitchenController {
   }
 
   @Post('rounds/:id/print-failed')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @HttpCode(HttpStatus.OK)
   markPrintFailed(
@@ -83,6 +88,7 @@ export class KitchenController {
   }
 
   @Post('rounds/:id/reprint')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @HttpCode(HttpStatus.OK)
   reprint(

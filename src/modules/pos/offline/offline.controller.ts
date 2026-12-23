@@ -6,6 +6,7 @@ import {
   Param,
   Body,
   Query,
+  Req,
   Headers,
   UseGuards,
 } from "@nestjs/common";
@@ -16,6 +17,7 @@ import { SkipMembershipCheck } from "../../../common/decorators/skip-membership.
 import { CurrentUser } from "../../../common/decorators/current-user.decorator";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
 import { Roles } from "../../../common/decorators/roles.decorator";
+import { RequirePermission } from "../../../common/decorators/require-permission.decorator";
 import { UserRole } from "@prisma/client";
 import { resolveBusinessId } from "../pos.utils";
 import { OfflineService } from "./offline.service";
@@ -42,6 +44,7 @@ export class OfflineController {
   ) {}
 
   @Get("offline-eligibility")
+  @RequirePermission({ bypass: 'OFFLINE_SYNC' })
   checkEligibility(
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
@@ -55,6 +58,7 @@ export class OfflineController {
   }
 
   @Post("sync-offline-sales")
+  @RequirePermission({ bypass: 'OFFLINE_SYNC' })
   @UseGuards(NoWebPlatformGuard)
   syncOfflineSales(
     @Body() dto: SyncOfflineBatchDto,
@@ -66,6 +70,7 @@ export class OfflineController {
   }
 
   @Post("sync-offline-batch")
+  @RequirePermission({ bypass: 'OFFLINE_SYNC' })
   @UseGuards(NoWebPlatformGuard)
   syncOfflineBatch(
     @Body() dto: SyncOfflineQueueBatchDto,
@@ -84,6 +89,7 @@ export class OfflineController {
   }
 
   @Get("offline-review")
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getOfflineReview(
     @CurrentUser() user: JwtPayload,
@@ -100,6 +106,7 @@ export class OfflineController {
   }
 
   @Post("offline-review/:id/resolve")
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   resolveOfflineReview(
     @Param("id") id: string,
@@ -116,15 +123,18 @@ export class OfflineController {
   }
 
   @Get("catalog-snapshot")
+  @RequirePermission({ bypass: 'OFFLINE_SYNC' })
   getCatalogSnapshot(
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query("businessId") qBid?: string,
     @Query("since") since?: string,
   ) {
-    return this.service.getCatalogSnapshot(resolveBusinessId(user, qBid), since, user.role);
+    return this.service.getCatalogSnapshot(resolveBusinessId(user, qBid), since, user.role, req?.userPermissions);
   }
 
   @Post("terminals")
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   registerTerminal(
     @Body() dto: RegisterTerminalDto,
     @CurrentUser() user: JwtPayload,
@@ -134,6 +144,7 @@ export class OfflineController {
   }
 
   @Get("terminals")
+  @RequirePermission('settings', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getTerminals(
     @CurrentUser() user: JwtPayload,
@@ -143,6 +154,7 @@ export class OfflineController {
   }
 
   @Patch("terminals/:id")
+  @RequirePermission('settings', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   updateTerminal(
     @Param("id") id: string,
@@ -154,6 +166,7 @@ export class OfflineController {
   }
 
   @Get("inventory-discrepancies")
+  @RequirePermission('inventory', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getDiscrepancies(
     @CurrentUser() user: JwtPayload,
@@ -165,6 +178,7 @@ export class OfflineController {
   }
 
   @Patch("inventory-discrepancies/:id/resolve")
+  @RequirePermission('inventory', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   resolveDiscrepancy(
     @Param("id") id: string,

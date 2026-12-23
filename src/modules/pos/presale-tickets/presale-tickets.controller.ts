@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
@@ -31,6 +32,7 @@ export class PresaleTicketsController {
 
   @Post()
   @UseInterceptors(IdempotencyInterceptor)
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.VENDEDOR, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   create(
     @Body() dto: CreatePresaleTicketDto,
@@ -49,6 +51,7 @@ export class PresaleTicketsController {
   }
 
   @Get()
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findAll(
     @CurrentUser() user: any,
@@ -60,6 +63,7 @@ export class PresaleTicketsController {
   }
 
   @Get('mine')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.VENDEDOR, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findMine(
     @CurrentUser() user: any,
@@ -70,6 +74,7 @@ export class PresaleTicketsController {
   }
 
   @Get('by-code/:scanCode')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.VENDEDOR, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findByCode(
     @Param('scanCode') scanCode: string,
@@ -81,6 +86,7 @@ export class PresaleTicketsController {
   }
 
   @Get(':id')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.VENDEDOR, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findOne(
     @Param('id') id: string,
@@ -92,6 +98,7 @@ export class PresaleTicketsController {
   }
 
   @Post(':id/claim')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   claim(
     @Param('id') id: string,
@@ -103,6 +110,7 @@ export class PresaleTicketsController {
   }
 
   @Patch(':id/items')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   updateItems(
     @Param('id') id: string,
@@ -116,6 +124,7 @@ export class PresaleTicketsController {
 
   @Post(':id/charge')
   @UseInterceptors(IdempotencyInterceptor)
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   charge(
     @Param('id') id: string,
@@ -136,6 +145,7 @@ export class PresaleTicketsController {
   }
 
   @Post(':id/cancel')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.VENDEDOR, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   cancel(
     @Param('id') id: string,

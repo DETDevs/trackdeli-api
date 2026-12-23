@@ -22,6 +22,7 @@ import { SkipWebAdminAccess } from '../../../common/decorators/skip-web-admin-ac
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { TablesService } from './tables.service';
@@ -48,11 +49,13 @@ import { RequestTableBillDto } from './dto/request-table-bill.dto';
 @SkipMembershipCheck()
 @SkipWebAdminAccess()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('pos', 'EDIT')
 @Controller('pos/tables')
 export class TablesController {
   constructor(private readonly service: TablesService) {}
 
   @Get()
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findAll(
     @CurrentUser() user: JwtPayload,
@@ -83,6 +86,7 @@ export class TablesController {
   }
 
   @Get('status')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER)
   getTablesStatus(
     @CurrentUser() user: JwtPayload,
@@ -125,6 +129,7 @@ export class TablesController {
   }
 
   @Get(':id/order')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER)
   getActiveOrder(
     @Param('id') tableId: string,
@@ -196,6 +201,7 @@ export class TablesController {
   }
 
   @Get(':id/order/rounds')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER)
   getTableOrderRounds(
     @Param('id') tableId: string,
@@ -252,7 +258,7 @@ export class TablesController {
       tableId,
       dto,
       user.role,
-      { channel, deviceId },
+      { channel, deviceId, userPermissions: req?.userPermissions },
     );
   }
 
@@ -375,8 +381,9 @@ export class TablesController {
     @Body() dto: SetOrderDiscountDto,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
-    return this.service.setOrderDiscount(resolveBusinessId(user, qBid), tableId, dto, user);
+    return this.service.setOrderDiscount(resolveBusinessId(user, qBid), tableId, dto, user, req?.userPermissions);
   }
 
   @Patch(':id/order/tip')
@@ -404,6 +411,7 @@ export class TablesController {
   }
 
   @Get(':id/order/bills')
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.WAITER, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getOrderBills(
     @Param('id') tableId: string,

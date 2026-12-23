@@ -9,10 +9,12 @@ import {
   Patch,
   Post,
   Query,
+  Req,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { CustomersService } from './customers.service';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
 import { SkipMembershipCheck } from '../../common/decorators/skip-membership.decorator';
@@ -40,6 +42,12 @@ export class CustomersController {
     'pos/customers',
     'customers',
   ])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   async findAll(
     @CurrentUser() user: JwtPayload,
@@ -75,6 +83,7 @@ export class CustomersController {
     'pos/credit/groups/:groupId/customers',
     'credit/groups/:groupId/customers',
   ])
+  @RequirePermission('customers_credit', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async findByGroup(
     @CurrentUser() user: JwtPayload,
@@ -110,6 +119,12 @@ export class CustomersController {
     'pos/customers/search',
     'customers/search',
   ])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   async search(
     @CurrentUser() user: JwtPayload,
@@ -136,6 +151,12 @@ export class CustomersController {
     'pos/customers/lookup',
     'customers/lookup',
   ])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   async lookup(
     @Query('phone') phone: string,
@@ -159,6 +180,12 @@ export class CustomersController {
     'pos/customers/by-code/:code',
     'customers/by-code/:code',
   ])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   async getByCode(
     @Param('code') code: string,
@@ -182,6 +209,7 @@ export class CustomersController {
     'pos/customers/:id/history',
     'customers/:id/history',
   ])
+  @RequirePermission('customers_credit', 'VIEW')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async getHistory(
     @Param('id') id: string,
@@ -205,6 +233,12 @@ export class CustomersController {
     'pos/customers/:id',
     'customers/:id',
   ])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   async findOne(
     @Param('id') id: string,
@@ -228,12 +262,14 @@ export class CustomersController {
     'pos/customers/:id',
     'customers/:id',
   ])
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async updateCustomer(
     @Param('id') id: string,
     @Body() dto: UpdateCustomerDto,
     @CurrentUser() user: JwtPayload,
     @Param('businessId') paramBusinessId?: string,
+    @Req() req?: any,
   ) {
     const businessId =
       paramBusinessId && paramBusinessId !== 'me'
@@ -243,7 +279,7 @@ export class CustomersController {
       throw new ForbiddenException('Negocio no especificado');
     }
     this.checkBusinessAccess(user, businessId);
-    return this.customersService.updateCustomer(businessId, id, dto, user.role);
+    return this.customersService.updateCustomer(businessId, id, dto, user.role, req?.userPermissions);
   }
 
   @Patch([
@@ -252,6 +288,7 @@ export class CustomersController {
     'pos/customers/:id/status',
     'customers/:id/status',
   ])
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async setStatus(
     @Param('id') id: string,
@@ -276,6 +313,7 @@ export class CustomersController {
     'pos/customers/:id',
     'customers/:id',
   ])
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async remove(
     @Param('id') id: string,
@@ -299,6 +337,12 @@ export class CustomersController {
     'pos/customers',
     'customers',
   ])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'EDIT' },
+      { module: 'pos', level: 'EDIT' },
+    ],
+  })
   @Roles(UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   async create(
     @Body() dto: CreateCustomerDto,
@@ -317,6 +361,7 @@ export class CustomersController {
   }
 
   @Post('customers/location-confirmation-link')
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async createConfirmationLinkByData(
     @Body() dto: CreateLocationConfirmationLinkDto,
@@ -330,6 +375,7 @@ export class CustomersController {
   }
 
   @Post('customers/:id/location-confirmation-link')
+  @RequirePermission('customers_credit', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async createConfirmationLink(
     @Param('id') customerId: string,

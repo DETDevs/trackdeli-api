@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, UploadedFiles, UseGuards, UseInterceptors,
+  BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req, UploadedFiles, UseGuards, UseInterceptors,
 } from "@nestjs/common";
 import { AnyFilesInterceptor } from "@nestjs/platform-express";
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard";
@@ -8,6 +8,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from "../../../common/decorators/current-user.decorator";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
 import { Roles } from "../../../common/decorators/roles.decorator";
+import { RequirePermission } from "../../../common/decorators/require-permission.decorator";
 import { UserRole } from "@prisma/client";
 import { resolveBusinessId } from "../pos.utils";
 import { ProductsService } from "./products.service";
@@ -30,6 +31,7 @@ const MAX_PRODUCT_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('catalog', 'EDIT')
 @Controller("pos/products")
 export class ProductsController {
   constructor(
@@ -110,9 +112,18 @@ export class ProductsController {
   }
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'inventory', level: 'VIEW' },
+      { module: 'purchases', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER, UserRole.VENDEDOR)
   findAll(
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query("businessId") qBid?: string,
     @Query("search") search?: string,
     @Query("categoryId") categoryId?: string,
@@ -146,24 +157,43 @@ export class ProductsController {
         includePurchaseOnly: includePurchaseOnly === "true" || includePurchaseOnly === "1",
       },
       user.role,
+      req?.userPermissions,
     );
   }
 
   @Get("barcode/:barcode")
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'inventory', level: 'VIEW' },
+      { module: 'purchases', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   findByBarcode(
     @Param("barcode") barcode: string,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query("businessId") qBid?: string,
   ) {
-    return this.service.findByBarcode(resolveBusinessId(user, qBid), barcode, user.role);
+    return this.service.findByBarcode(resolveBusinessId(user, qBid), barcode, user.role, req?.userPermissions);
   }
 
   @Get(":id")
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'inventory', level: 'VIEW' },
+      { module: 'purchases', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
   findOne(
     @Param("id") id: string,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query("businessId") qBid?: string,
     @Query("includePurchaseOnly") includePurchaseOnly?: string,
   ) {
@@ -172,6 +202,7 @@ export class ProductsController {
       resolveBusinessId(user, qBid),
       user.role,
       includePurchaseOnly === "true" || includePurchaseOnly === "1",
+      req?.userPermissions,
     );
   }
 
@@ -245,6 +276,7 @@ export class ProductsController {
   }
 
   @Get(":id/components")
+  @RequirePermission('catalog', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getComponents(
     @Param("id") id: string,
@@ -266,6 +298,7 @@ export class ProductsController {
   }
 
   @Post(":id/stock")
+  @RequirePermission('inventory', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   adjustStock(
     @Param("id") id: string,
@@ -277,6 +310,7 @@ export class ProductsController {
   }
 
   @Get(":id/stock-movements")
+  @RequirePermission('inventory', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getStockMovements(
     @Param("id") id: string,
@@ -298,6 +332,7 @@ export class ProductsController {
   }
 
   @Get(":id/movements")
+  @RequirePermission('inventory', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getMovements(
     @Param("id") id: string,

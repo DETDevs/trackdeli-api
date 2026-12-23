@@ -15,6 +15,7 @@ import { RequirePosAction } from '../permissions/require-action.decorator';
 import { PosAction } from '../permissions/permissions.service';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -31,6 +32,12 @@ export class InventoryController {
   constructor(private readonly service: InventoryService) {}
 
   @Post('adjustments')
+  @RequirePermission({
+    anyOf: [
+      { module: 'inventory', level: 'EDIT' },
+      { module: 'pos', level: 'EDIT', allowRoles: [UserRole.CAJERO] },
+    ],
+  })
   @RequirePosAction(PosAction.AJUSTE_INVENTARIO)
   @UseInterceptors(IdempotencyInterceptor)
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
@@ -48,6 +55,7 @@ export class InventoryController {
   }
 
   @Post('counts')
+  @RequirePermission('inventory', 'EDIT')
   @RequirePosAction(PosAction.AJUSTE_INVENTARIO)
   @UseInterceptors(IdempotencyInterceptor)
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
@@ -65,6 +73,7 @@ export class InventoryController {
   }
 
   @Get('adjustments')
+  @RequirePermission('inventory', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findAllAdjustments(
     @CurrentUser() user: JwtPayload,
@@ -87,6 +96,7 @@ export class InventoryController {
   }
 
   @Get('adjustments/:id')
+  @RequirePermission('inventory', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findOneAdjustment(
     @Param('id') id: string,

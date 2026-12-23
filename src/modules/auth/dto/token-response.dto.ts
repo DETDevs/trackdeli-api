@@ -1,4 +1,5 @@
 import { BusinessProductType, UserRole } from '@prisma/client';
+import { ResolvedUserPermissions } from '../../../common/utils/user-permissions.util';
 
 export class TokenResponseDto {
   accessToken: string;
@@ -40,6 +41,7 @@ export class TokenResponseDto {
       cobrosEnabled?: boolean;
       cobrosVertical?: string | null;
       cobrosMultiUnitEnabled?: boolean;
+      userPermissionsEnabled?: boolean;
       cobrosUnits?: Array<{
         id: string;
         code: string;
@@ -53,6 +55,7 @@ export class TokenResponseDto {
     } | null;
     salonProfile?: string | null;
     salonLabels?: any;
+    permissions?: ResolvedUserPermissions;
   };
   trial?: {
     endsAt: string | null;

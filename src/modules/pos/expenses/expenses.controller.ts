@@ -17,6 +17,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { PosPermissionsGuard } from '../permissions/permissions.guard';
@@ -32,6 +33,7 @@ import { UpdateExpenseCategoryDto } from './dto/update-expense-category.dto';
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, CarteraCobroGuard, RolesGuard, PosPermissionsGuard)
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+@RequirePermission('expenses_finances', 'EDIT')
 @Controller('pos')
 export class ExpensesController {
   constructor(private readonly service: ExpensesService) {}
@@ -40,6 +42,7 @@ export class ExpensesController {
   // Categorías de Gastos
   // --------------------------------------------------------------------------
   @Get('expense-categories')
+  @RequirePermission('expenses_finances', 'VIEW')
   getCategories(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -72,6 +75,7 @@ export class ExpensesController {
   // Gastos Operativos
   // --------------------------------------------------------------------------
   @Get('expenses')
+  @RequirePermission('expenses_finances', 'VIEW')
   findAll(
     @Query() query: GetExpensesDto,
     @CurrentUser() user: JwtPayload,

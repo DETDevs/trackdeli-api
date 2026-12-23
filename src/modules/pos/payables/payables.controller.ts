@@ -15,6 +15,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { PosPermissionsGuard } from '../permissions/permissions.guard';
@@ -28,16 +29,19 @@ import { VoidPayablePaymentDto } from './dto/void-payable-payment.dto';
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, CarteraCobroGuard, RolesGuard, PosPermissionsGuard)
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+@RequirePermission('purchases', 'EDIT')
 @Controller('pos/payables')
 export class PayablesController {
   constructor(private readonly service: PayablesService) {}
 
   @Get('summary')
+  @RequirePermission('purchases', 'VIEW')
   getSummary(@CurrentUser() user: JwtPayload, @Query('businessId') qBid?: string) {
     return this.service.getSummary(resolveBusinessId(user, qBid));
   }
 
   @Get(':id')
+  @RequirePermission('purchases', 'VIEW')
   findOne(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -47,6 +51,7 @@ export class PayablesController {
   }
 
   @Get()
+  @RequirePermission('purchases', 'VIEW')
   findAll(
     @Query() query: GetPayablesDto,
     @CurrentUser() user: JwtPayload,

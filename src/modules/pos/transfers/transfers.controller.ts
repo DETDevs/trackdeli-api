@@ -13,6 +13,7 @@ import { PosGuard } from '../../../common/guards/pos.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
@@ -23,12 +24,14 @@ import { CancelTransferDto } from './dto/cancel-transfer.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, RolesGuard)
+@RequirePermission('inventory', 'EDIT')
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
 @Controller('pos/transfers')
 export class TransfersController {
   constructor(private readonly service: TransfersService) {}
 
   @Get('pending-count')
+  @RequirePermission('inventory', 'VIEW')
   getPendingCount(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -37,6 +40,7 @@ export class TransfersController {
   }
 
   @Get('destinations')
+  @RequirePermission('inventory', 'VIEW')
   getDestinations(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -45,6 +49,7 @@ export class TransfersController {
   }
 
   @Get()
+  @RequirePermission('inventory', 'VIEW')
   findAll(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -66,6 +71,7 @@ export class TransfersController {
   }
 
   @Get(':id')
+  @RequirePermission('inventory', 'VIEW')
   findOne(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,

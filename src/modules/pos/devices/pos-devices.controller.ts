@@ -5,6 +5,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { PosDeviceStatus, UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { PosDevicesService } from './pos-devices.service';
@@ -18,6 +19,7 @@ export class PosDevicesController {
 
   @Get('offline-credentials')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.VENDEDOR, UserRole.SUPERADMIN)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   getOfflineCredentials(
     @CurrentUser() user: JwtPayload,
     @Headers('x-device-id') deviceId?: string,
@@ -30,6 +32,7 @@ export class PosDevicesController {
 
   @Post('offline-barcode-block')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   requestOfflineBarcodeBlock(
     @CurrentUser() user: JwtPayload,
     @Headers('x-device-id') deviceId?: string,
@@ -49,6 +52,7 @@ export class PosDevicesController {
 
   @Get()
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.CAJERO)
+  @RequirePermission('settings', 'VIEW')
   getDevices(@CurrentUser() user: JwtPayload, @Query('businessId') qBid?: string) {
     const businessId = resolveBusinessId(user, qBid);
     return this.service.getBusinessDevices(businessId);
@@ -56,6 +60,7 @@ export class PosDevicesController {
 
   @Patch(':id')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'EDIT')
   updateDevice(
     @Param('id') id: string,
     @Body() dto: UpdateDeviceDto,
@@ -68,6 +73,7 @@ export class PosDevicesController {
 
   @Patch(':id/revoke')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'EDIT')
   revokeDevice(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,

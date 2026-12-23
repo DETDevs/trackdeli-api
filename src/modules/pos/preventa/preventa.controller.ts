@@ -22,6 +22,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { SkipWebAdminAccess } from '../../../common/decorators/skip-web-admin-access.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
 import { PreventaGuard } from './preventa.guard';
@@ -63,6 +64,7 @@ import {
 @SkipMembershipCheck()
 @SkipWebAdminAccess()
 @UseGuards(JwtAuthGuard, PreventaGuard)
+@RequirePermission('pos', 'EDIT')
 @Controller('pos/preventa')
 export class PreventaController {
   constructor(
@@ -96,6 +98,7 @@ export class PreventaController {
 
   @Get('sellers')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('users', 'VIEW')
   listSellers(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -105,6 +108,7 @@ export class PreventaController {
 
   @Post('sellers')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('users', 'EDIT')
   createSeller(
     @Body() dto: CreateRouteSellerDto,
     @CurrentUser() user: JwtPayload,
@@ -115,6 +119,7 @@ export class PreventaController {
 
   @Patch('sellers/:id')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('users', 'EDIT')
   @HttpCode(HttpStatus.OK)
   updateSeller(
     @Param('id') id: string,
@@ -127,6 +132,12 @@ export class PreventaController {
 
   @Get('settings')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.PREVENTISTA)
+  @RequirePermission({
+    anyOf: [
+      { module: 'settings', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   getSettings(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -136,6 +147,7 @@ export class PreventaController {
 
   @Patch('settings')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'EDIT')
   @HttpCode(HttpStatus.OK)
   updateSettings(
     @Body() dto: UpdatePreventaSettingsDto,
@@ -149,6 +161,12 @@ export class PreventaController {
 
   @Get('customers')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.PREVENTISTA)
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   listCustomers(
     @CurrentUser() user: JwtPayload,
     @Query('routeId') routeId?: string,
@@ -171,6 +189,12 @@ export class PreventaController {
 
   @Get('customers/:id')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.PREVENTISTA)
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   getCustomerById(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -181,6 +205,12 @@ export class PreventaController {
 
   @Post('customers')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.PREVENTISTA)
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'EDIT' },
+      { module: 'pos', level: 'EDIT' },
+    ],
+  })
   createCustomer(
     @Body() dto: CreatePreventaCustomerDto,
     @CurrentUser() user: JwtPayload,
@@ -191,6 +221,12 @@ export class PreventaController {
 
   @Patch('customers/:id')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.PREVENTISTA)
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'EDIT' },
+      { module: 'pos', level: 'EDIT' },
+    ],
+  })
   @HttpCode(HttpStatus.OK)
   updateCustomer(
     @Param('id') id: string,
@@ -203,6 +239,7 @@ export class PreventaController {
 
   @Post('customers/:id/approve')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('customers_credit', 'EDIT')
   @HttpCode(HttpStatus.OK)
   approveCustomer(
     @Param('id') id: string,
@@ -217,6 +254,7 @@ export class PreventaController {
 
   @Get('routes')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   listRoutes(
     @CurrentUser() user: JwtPayload,
     @Query('sellerId') sellerId?: string,
@@ -294,6 +332,7 @@ export class PreventaController {
 
   @Get('my-route')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   getMyRoute(
     @CurrentUser() user: JwtPayload,
     @Query('date') date?: string,
@@ -323,6 +362,7 @@ export class PreventaController {
 
   @Get('catalog')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   getCatalog(
     @CurrentUser() user: JwtPayload,
     @Query('customerId') customerId?: string,
@@ -343,6 +383,7 @@ export class PreventaController {
 
   @Get('catalog/all')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   getAllCatalog(
     @CurrentUser() user: JwtPayload,
     @Query('customerId') customerId?: string,
@@ -357,6 +398,7 @@ export class PreventaController {
 
   @Get('catalog/stock')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   getCatalogStock(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
@@ -368,6 +410,7 @@ export class PreventaController {
 
   @Get('warehouse/loading-list')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   getLoadingList(
     @CurrentUser() user: JwtPayload,
     @Query('deliveryDate') deliveryDate?: string,
@@ -386,6 +429,7 @@ export class PreventaController {
 
   @Get('orders')
   @Roles(UserRole.PREVENTISTA, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   listOrders(
     @CurrentUser() user: JwtPayload,
     @Query('status') status?: string,
@@ -446,6 +490,7 @@ export class PreventaController {
 
   @Get('orders/:id/pick-sheet')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   getPickSheet(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -456,6 +501,7 @@ export class PreventaController {
 
   @Get('orders/:id')
   @Roles(UserRole.PREVENTISTA, UserRole.CAJERO, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('pos', 'VIEW')
   getOrderById(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -547,6 +593,12 @@ export class PreventaController {
 
   @Get('reports/by-seller')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [
+      { module: 'reports', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW', allowRoles: [UserRole.PREVENTISTA] },
+    ],
+  })
   async reportBySeller(
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
@@ -568,6 +620,12 @@ export class PreventaController {
 
   @Get('reports/visits')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [
+      { module: 'reports', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW', allowRoles: [UserRole.PREVENTISTA] },
+    ],
+  })
   async reportVisits(
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
@@ -588,6 +646,12 @@ export class PreventaController {
 
   @Get('reports/by-customer-route')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [
+      { module: 'reports', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW', allowRoles: [UserRole.PREVENTISTA] },
+    ],
+  })
   async reportByCustomerRoute(
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
@@ -608,6 +672,12 @@ export class PreventaController {
 
   @Get('reports/top-products')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [
+      { module: 'reports', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW', allowRoles: [UserRole.PREVENTISTA] },
+    ],
+  })
   async reportTopProducts(
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
@@ -636,6 +706,12 @@ export class PreventaController {
 
   @Get('reports/shortages')
   @Roles(UserRole.PREVENTISTA, UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [
+      { module: 'reports', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW', allowRoles: [UserRole.PREVENTISTA] },
+    ],
+  })
   async reportShortages(
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
@@ -657,6 +733,7 @@ export class PreventaController {
 
   @Get('reports/my-summary')
   @Roles(UserRole.PREVENTISTA)
+  @RequirePermission('pos', 'VIEW')
   async reportMySummary(
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,

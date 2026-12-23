@@ -99,6 +99,7 @@ import { PushService } from '../pos/push/push.service';
 import { PushCategory } from '../pos/push/push.constants';
 import { BroadcastPushDto } from '../pos/push/dto/broadcast-push.dto';
 import { CobrosUnitsService } from '../cobros/cobros-units.service';
+import { UserPermissionsCacheService } from '../../common/permissions/user-permissions-cache.service';
 import {
   DEFAULT_BUSINESS_TIMEZONE,
   formatDateInTimezone,
@@ -120,6 +121,7 @@ export class SuperAdminService {
     private readonly commercialService: CommercialService,
     private readonly sharedCatalogService: SharedCatalogService,
     private readonly cobrosUnitsService: CobrosUnitsService,
+    private readonly permissionsCache: UserPermissionsCacheService,
   ) { }
 
   private async fetchEnrichedBusinesses(now: Date = new Date()) {
@@ -571,6 +573,7 @@ export class SuperAdminService {
         warrantyLimitAction: (b as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
         aiInvoiceScanEnabled: Boolean((b as any).aiInvoiceScanEnabled),
         cobrosMultiUnitEnabled: Boolean((b as any).cobrosMultiUnitEnabled),
+        userPermissionsEnabled: Boolean((b as any).userPermissionsEnabled),
         aiInvoiceScanDailyLimit: Number((b as any).aiInvoiceScanDailyLimit ?? 30),
         deliveryChannelEnabled: b.deliveryChannelEnabled,
         pedidosYaChannelEnabled: b.pedidosYaChannelEnabled,
@@ -1758,6 +1761,7 @@ export class SuperAdminService {
       warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
       cobrosMultiUnitEnabled: Boolean((business as any).cobrosMultiUnitEnabled),
+      userPermissionsEnabled: Boolean((business as any).userPermissionsEnabled),
       aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
       deliveryChannelEnabled: business.deliveryChannelEnabled,
       pedidosYaChannelEnabled: business.pedidosYaChannelEnabled,
@@ -2264,6 +2268,8 @@ export class SuperAdminService {
                 : isDistributorIndustry,
             warrantiesEnabled:
               dto.warrantiesEnabled !== undefined ? dto.warrantiesEnabled : false,
+            userPermissionsEnabled:
+              dto.userPermissionsEnabled !== undefined ? dto.userPermissionsEnabled : false,
             warrantyReplacementPolicy:
               dto.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
             warrantyMaxReplacementsPerUnit:
@@ -3528,6 +3534,9 @@ export class SuperAdminService {
         ...(dto.cobrosMultiUnitEnabled !== undefined && {
           cobrosMultiUnitEnabled: dto.cobrosMultiUnitEnabled,
         }),
+        ...(dto.userPermissionsEnabled !== undefined && {
+          userPermissionsEnabled: dto.userPermissionsEnabled,
+        }),
         ...(dto.deliveryChannelEnabled !== undefined && { deliveryChannelEnabled: dto.deliveryChannelEnabled }),
         ...(dto.pedidosYaChannelEnabled !== undefined && { pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled }),
         ...(addressToUpdate !== undefined && { posAddress: addressToUpdate }),
@@ -3587,6 +3596,10 @@ export class SuperAdminService {
           where: { id },
           data: updateBusinessData,
         });
+
+    if (dto.userPermissionsEnabled !== undefined) {
+      this.permissionsCache.invalidateBusiness(id);
+    }
 
     if (nextAccountType !== undefined && nextAccountType !== previousAccountType) {
       await this.auditService.record({

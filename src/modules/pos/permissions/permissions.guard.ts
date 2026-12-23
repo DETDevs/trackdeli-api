@@ -64,6 +64,22 @@ export class PosPermissionsGuard implements CanActivate {
     // By default SUPERADMIN bypasses early
     if (user.role === UserRole.SUPERADMIN) return true;
 
+    // 400b: Si una excepción guardada elevó el acceso al módulo, no re-bloquear por rol aquí
+    // (los bloqueos globales de negocio voidsCompletedEnabled/returnsEnabled ya se validaron arriba)
+    if (request.modulePermissionGranted === true) {
+      return true;
+    }
+
+    // 400b: Si hay excepción explícita de voidOrReturn, delegar al servicio para evaluar token/permiso
+    const userPerms = request.userPermissions;
+    if (
+      userPerms?.enabled &&
+      userPerms.overrides?.flags?.voidOrReturn !== undefined &&
+      (action === PosAction.ANULAR_VENTA_COBRADA || action === PosAction.DEVOLUCION)
+    ) {
+      return true;
+    }
+
     // Regla 113d: El cajero solicita y el encargado aprueba en esa caja.
     // Para anular y devolver, se permite el acceso al controller para que el servicio
     // valide el token de aprobación o permita directo si no se requiere aprobación.

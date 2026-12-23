@@ -10,6 +10,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   Res,
   UseGuards,
   UseInterceptors,
@@ -38,11 +39,13 @@ import { PosGuard } from '../../../common/guards/pos.guard';
 import { WebBillingGuard } from '../../../common/guards/web-billing.guard';
 import { NoWebPlatformGuard } from '../../../common/guards/no-web-platform.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, CarteraCobroGuard, PosPermissionsGuard)
 @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+@RequirePermission('customers_credit', 'EDIT')
 @Controller()
 export class CreditController {
   constructor(private readonly service: CreditService) {}
@@ -53,6 +56,7 @@ export class CreditController {
   @Post(['pos/credit-accounts/:id/payments', 'credit-accounts/:id/payments'])
   @UseGuards(WebBillingGuard)
   @RequirePosAction(PosAction.ABONAR_CREDITO)
+  @RequirePermission('customers_credit', 'EDIT')
   registerPayment(
     @Param('id') id: string,
     @Body() dto: RegisterCreditPaymentDto,
@@ -68,6 +72,12 @@ export class CreditController {
   }
 
   @Get(['pos/customers/:id/credit-accounts', 'customers/:id/credit-accounts'])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   getCustomerCreditAccounts(
     @Param('id') customerId: string,
     @CurrentUser() user: JwtPayload,
@@ -80,6 +90,12 @@ export class CreditController {
   }
 
   @Get(['pos/credit-accounts/:id', 'credit-accounts/:id'])
+  @RequirePermission({
+    anyOf: [
+      { module: 'customers_credit', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   getCreditAccount(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -108,6 +124,7 @@ export class CreditController {
 
   @Get(['pos/credit/groups', 'credit/groups'])
   @RequirePosAction(PosAction.GROUP_MANAGE)
+  @RequirePermission('customers_credit', 'VIEW')
   findAllGroups(
     @Query('isActive') isActive: string,
     @Query('q') q: string,
@@ -123,6 +140,7 @@ export class CreditController {
 
   @Get(['pos/credit/groups/:id/next-cut', 'credit/groups/:id/next-cut'])
   @RequirePosAction(PosAction.GROUP_MANAGE)
+  @RequirePermission('customers_credit', 'VIEW')
   getNextCut(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -133,6 +151,7 @@ export class CreditController {
 
   @Get(['pos/credit/groups/:id', 'credit/groups/:id'])
   @RequirePosAction(PosAction.GROUP_MANAGE)
+  @RequirePermission('customers_credit', 'VIEW')
   findGroupById(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -165,8 +184,13 @@ export class CreditController {
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
-    if (user.role === UserRole.CAJERO || (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN)) {
+    if (
+      !req?.modulePermissionGranted &&
+      (user.role === UserRole.CAJERO ||
+        (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN))
+    ) {
       throw new ForbiddenException('Solo el encargado puede eliminar una empresa cliente');
     }
     return this.service.deleteGroup(
@@ -199,6 +223,7 @@ export class CreditController {
   // -------------------------------------------------------------
   @Get(['pos/credit/groups/:id/statement', 'credit/groups/:id/statement'])
   @RequirePosAction(PosAction.GROUP_STATEMENT)
+  @RequirePermission('customers_credit', 'VIEW')
   async getGroupStatementReport(
     @Param('id') id: string,
     @Query('from') from: string,
@@ -252,6 +277,7 @@ export class CreditController {
 
   @Get(['pos/credit/groups/:id/statements', 'credit/groups/:id/statements'])
   @RequirePosAction(PosAction.GROUP_STATEMENT)
+  @RequirePermission('customers_credit', 'VIEW')
   findStatementsByGroup(
     @Param('id') groupId: string,
     @Query('page') page: number = 1,
@@ -269,6 +295,7 @@ export class CreditController {
 
   @Get(['pos/credit/statements/:id', 'credit/statements/:id'])
   @RequirePosAction(PosAction.GROUP_STATEMENT)
+  @RequirePermission('customers_credit', 'VIEW')
   findStatementById(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -316,8 +343,13 @@ export class CreditController {
     @Headers() headers: Record<string, string>,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
-    if (user.role === UserRole.CAJERO || (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN)) {
+    if (
+      !req?.modulePermissionGranted &&
+      (user.role === UserRole.CAJERO ||
+        (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN))
+    ) {
       throw new ForbiddenException('Solo el encargado puede anular un estado de cuenta');
     }
     const idempKey = headers['idempotency-key'] || headers['Idempotency-Key'];
@@ -345,7 +377,8 @@ export class CreditController {
     @Headers() headers: Record<string, string>,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
-    return this.cancelStatement(id, dto, headers, user, qBid);
+    return this.cancelStatement(id, dto, headers, user, qBid, req);
   }
 }

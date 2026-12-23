@@ -3,6 +3,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -17,6 +18,7 @@ export class AuditController {
 
   @Get()
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('reports', 'VIEW')
   async getAuditLogs(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,

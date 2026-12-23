@@ -6,6 +6,8 @@ import { randomBytes, createHash } from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { CreateApprovalDto } from './dto/create-approval.dto';
 import { resolveBranchAccess } from '../../../common/utils/branch-access.util';
+import { resolveUsersPermissionsForBusiness } from '../../../common/utils/user-permissions.util';
+import { PosAction } from '../permissions/permissions.service';
 
 @Injectable()
 export class ApprovalsService {
@@ -70,6 +72,32 @@ export class ApprovalsService {
       ) {
         approver = candidate;
         approverEffectiveRole = access.effectiveRole;
+      }
+    }
+
+    if (approver && approverEffectiveRole !== UserRole.SUPERADMIN) {
+      const resolvedBatch = await resolveUsersPermissionsForBusiness(
+        this.prisma,
+        businessId,
+        [{ id: approver.id, role: approverEffectiveRole }],
+      );
+      const ctx = resolvedBatch.contextByUserId.get(approver.id);
+      if (ctx?.enabled) {
+        const action = dto.action;
+        const flagOv = ctx.overrides.flags;
+        const modOv = ctx.overrides.modules;
+        const isDenied =
+          ((action === PosAction.ANULAR_VENTA_COBRADA ||
+            action === PosAction.DEVOLUCION) &&
+            flagOv.voidOrReturn === false) ||
+          (action === PosAction.APLICAR_DESCUENTO &&
+            flagOv.applyDiscounts === false) ||
+          (action === PosAction.AJUSTE_INVENTARIO &&
+            modOv.inventory !== undefined &&
+            modOv.inventory !== 'EDIT');
+        if (isDenied) {
+          approver = null;
+        }
       }
     }
 
