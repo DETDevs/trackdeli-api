@@ -42,9 +42,23 @@ export interface PackagingProposalLevel {
   suggestedPrice: number | null;
 }
 
+export interface SuggestedPackagingData {
+  packagingName: string;
+  conversionFactor: number;
+  levels: PackagingProposalLevel[];
+  estimatedBaseUnitCost: number | null;
+}
+
 export interface PackagingProposal {
   source: PackagingProposalSource;
   confidence: 'high' | 'medium' | 'low';
+  /**
+   * 401a: true cuando la presentación está confirmada (SUPPLIER_CODE, SUPPLIER_HISTORY,
+   * PRODUCT_PRESENTATION o BASE_UNIT). false cuando proviene de texto/IA/ratio de costo
+   * (TEXT_AND_COST, TEXT_ONLY, COST_RATIO): en ese caso el factor efectivo es 1 hasta
+   * que el usuario acepte la sugerencia.
+   */
+  autoApply: boolean;
   presentationId: string | null;
   packagingName: string | null;
   conversionFactor: number;
@@ -54,6 +68,12 @@ export interface PackagingProposal {
   lastBaseUnitCost: number | null;
   lastBaseCostSource: 'SAME_SUPPLIER' | 'CATALOG' | null;
   ratioVsLastCost: number | null;
+  /**
+   * 401a: Sugerencia de empaque sin aplicar cuando autoApply === false (null en otro caso).
+   * Los clientes ya instalados aplican conversionFactor=1 y levels=[]; los actualizados
+   * pueden ofrecer esta sugerencia para aplicarla explícitamente.
+   */
+  suggestedPackaging: SuggestedPackagingData | null;
 }
 
 export interface PackagingAlert {
@@ -156,6 +176,13 @@ export const PACKAGING_GENERIC_BASE_UNITS = new Set([
   'ea',
   'pcs',
   'u',
+  'jgo',
+  'juego',
+  'juegos',
+  'set',
+  'sets',
+  'kit',
+  'kits',
 ]);
 
 export function isGenericBaseUnitText(unitText: string | null | undefined): boolean {
@@ -264,6 +291,146 @@ const HARDWARE_DIMENSION_CONTEXT_RE =
 const PHARMA_CONTEXT_RE =
   /\b(mg|mcg|tab|tabs|tableta|tabletas|cap|caps|capsula|capsulas|comp|comprimido|comprimidos|gragea|grageas|pastilla|pastillas|blis|blister|blisters|blt|sobre|sobres|ampolla|ampollas|jarabe|susp|suspension|gotas|crema|unguento|pomada|solucion|iny|vial)\b/;
 
+// 401a — Indicadores de juego/set/kit donde "N PCS / PZS / PIEZAS" describe el contenido del juego (no una caja)
+const SET_KIT_CUE_RE = /\b(juegos?|jgo|sets?|kits?)\b/i;
+
+const EXPLICIT_OUTER_CONTAINER_RE =
+  /\b(cajas?|cja|cj|caj|box|display|disp|fardos?|fdo|sacos?|sac|cajillas?|paquetes?|paq|pqt|bolsas?|bol|blisters?|blis|blt)\b/i;
+
+const VALID_PACKAGING_ALNUM_TOKEN_RE = new RegExp(
+  '^(?:' +
+    '[x×]\\d{1,5}(?:tabs?|tabletas?|caps?|capsulas?|comp|pastillas?|grageas?|ampollas?|sobres?|unds?|unids?|unidades?|pcs|pzas?|piezas?)?' +
+    '|\\d{1,3}[x×]\\d{1,4}(?:tabs?|tabletas?|caps?|capsulas?|comp|pastillas?|grageas?|ampollas?|sobres?|unds?|unids?|unidades?|pcs|pzas?|piezas?)?' +
+    '|\\d{1,5}(?:tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|sobres?|pcs|pzas?|piezas?|unds?|unids?|unidades?|blisters?|blis|bli|blt|paquetes?|paq|pqt|pkt|bolsas?|bol|bls|tiras?|cajitas?|cajas?|cja|cj|caj|fardos?|fdo|sacos?|sac|lbs?|libras?)' +
+    ')$',
+  'i',
+);
+
+const PACKAGING_CUE_FOR_AI_RE =
+  /\b(cajas?|cja|cj|caj|box|display|disp|fardos?|fdo|sacos?|sac|cajillas?|paquetes?|paq|pqt|pkt|bolsas?|bol|blisters?|blis|bli|blt|tiras?|sobres?|tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|botellas?|latas?|rollos?|docenas?|doc|cientos?|cto|millares?|quintales?|qq|arrobas?|pcs|pzas?|piezas?|unds?|unids?|unidades?|empaque|pack)\b|(?:^|[^a-z0-9])[x×]\s*\d|\d\s*[x×]\s*\d/i;
+
+/**
+ * 401a — Elimina medidas físicas, roscas, rangos, fracciones, unidades de peso/volumen/eléctricas,
+ * códigos de modelo y el conteo de piezas de "JUEGO / SET / KIT ... N PCS" antes de extraer
+ * empaques desde texto o validar lo devuelto por la IA.
+ */
+export function sanitizeDescriptionForPackaging(
+  descClean: string,
+  unitClean: string,
+): {
+  sanitized: string;
+  hasSetKitCue: boolean;
+  hasExplicitOuter: boolean;
+} {
+  const hasSetKitCue =
+    SET_KIT_CUE_RE.test(descClean) || /^(?:juegos?|jgo|sets?|kits?)$/.test(unitClean);
+  const hasExplicitOuter =
+    EXPLICIT_OUTER_CONTAINER_RE.test(descClean) ||
+    (Boolean(unitClean) &&
+      !isGenericBaseUnitText(unitClean) &&
+      Boolean(CONTAINER_DISPLAY_MAP[unitClean]));
+
+  let s = descClean;
+
+  // 1. Especificaciones y códigos etiquetados (SCH 40, MOD 250, REF 120, CAL 14, GRADO 8, #12)
+  s = s.replace(
+    /\b(?:sch|schedule|mod(?:elo)?|ref|cod(?:igo)?|art|serie|grado|cal(?:ibre)?|no\.?|n°)\s*[-]?\s*[a-z0-9-]+/gi,
+    ' ',
+  );
+  s = s.replace(/#\s*\d+(?:[./-]\d+)?/g, ' ');
+
+  // 2. Roscas métricas y rangos de roscas (M3, M10, M3-M10, M8X1.25)
+  s = s.replace(
+    /(?<![a-z0-9])m\d+(?:\.\d+)?(?:\s*(?:[-–x×])\s*m?\d+(?:\.\d+)?)?(?![a-z0-9])/gi,
+    ' ',
+  );
+
+  // 3. Dimensiones A X B (o A X B X C) acompañadas de unidad de medida (20 X 30 CM, 2" X 4", 1/2 X 3/4 PLG)
+  s = s.replace(
+    /(?<![a-z0-9/])\d+(?:[.,/]\d+)?\s*(?:"|plg|pulg(?:adas?)?|in|mm|cm|m|ft|pies?)?\s*[x×]\s*\d+(?:[.,/]\d+)?(?:\s*[x×]\s*\d+(?:[.,/]\d+)?)?\s*(?:"|plg|pulg(?:adas?)?|in|inch|mm|cm|mts?|metros?|m|ft|pies?)(?![a-z0-9])/gi,
+    ' ',
+  );
+  s = s.replace(/(?<![a-z0-9/])\d+(?:[.,/]\d+)?\s*"\s*[x×]\s*\d+(?:[.,/]\d+)?\s*"?/gi, ' ');
+
+  // 4. Rangos numéricos (3-16MM, 3-16 MM, 110-220V, 1/2-3/4, 10-20)
+  s = s.replace(
+    /(?<![a-z0-9/])\d+(?:[.,/]\d+)?\s*[-–]\s*\d+(?:[.,/]\d+)?\s*(?:mm2|mm|cm|mts?|metros?|m|plg|pulg(?:adas?)?|in|inch|mg|mcg|ug|ml|lts?|litros?|l|grs?|gramos?|g|kgs?|kilos?|kg|lbs?|libras?|onzas?|oz|voltios?|volts?|v|watts?|w|amperios?|amps?|a|hp|kw|kva|hz|mah|ah|psi|bar|rpm|awg|cal|ga|")?(?![a-z0-9/])/gi,
+    ' ',
+  );
+
+  // 5. Fracciones mixtas y simples (2 1/2", 1/2, 3/4 PLG, 3/8")
+  s = s.replace(
+    /(?<![a-z0-9])\d+\s+\d+\s*\/\s*\d+(?:\s*(?:"|plg|pulg(?:adas?)?|in|inch|mm|cm))?(?![a-z0-9])/gi,
+    ' ',
+  );
+  s = s.replace(
+    /(?<![a-z0-9])\d+\s*\/\s*\d+(?:\s*(?:"|plg|pulg(?:adas?)?|in|inch|mm|cm))?(?![a-z0-9])/gi,
+    ' ',
+  );
+
+  // 6. Medidas con comillas de pulgada (2", 16")
+  s = s.replace(/(?<![a-z0-9])\d+(?:[.,]\d+)?\s*"/g, ' ');
+
+  // 7. Números con unidades de medida multi-carácter (35 MM, 26 MM, 50MG, 120ML, 5 KG, 16 OZ, 1.5 HP, X16MM)
+  s = s.replace(
+    /(?<![0-9.,])\d+(?:[.,]\d+)?\s*(?:mm2|mm|cm|mts?|metros?|plg|pulgadas?|pulg|inch|mg|mcg|ug|ml|lts?|litros?|grs?|gramos?|kgs?|kilos?|kg|onzas?|oz|voltios?|volts?|watts?|amperios?|amps?|hp|kw|kva|hz|mah|ah|psi|bar|rpm|awg|cal|ga|ft|pies?)(?![a-z0-9])/gi,
+    ' ',
+  );
+
+  // 8. Números con unidades de medida de 1-2 letras (6M, 10 M, 30G, 12W, 110V, 20A, 2L, 4 IN)
+  s = s.replace(
+    /(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:m|g|l|v|w|a|in)(?![a-z0-9])/gi,
+    ' ',
+  );
+
+  // 9. Códigos de modelo alfanuméricos (KY715R, E27, T8, IP65, CR2032, WD40, 10W30, 6203-2RS)
+  //    conservando tokens legítimos de empaque (x100, 4x10, 100tab, 30caps, 100und, 6pcs)
+  s = s
+    .split(/\s+/)
+    .map((tok) => {
+      if (!tok) return '';
+      const stripped = tok.replace(/^[([{]+|[)\]},.;:]+$/g, '');
+      if (!stripped) return '';
+      const hasLetter = /[a-z]/i.test(stripped);
+      const hasDigit = /\d/.test(stripped);
+      if (hasLetter && hasDigit) {
+        if (VALID_PACKAGING_ALNUM_TOKEN_RE.test(stripped)) {
+          return tok;
+        }
+        return ' ';
+      }
+      return tok;
+    })
+    .join(' ');
+
+  // 10. "JUEGO / SET / KIT ... N PCS (PZS, PIEZAS, UNDS)": describe lo que trae el juego, no un empaque
+  if (hasSetKitCue && !hasExplicitOuter) {
+    s = s.replace(
+      /(?:^|[^a-z0-9/])(?:(?:de|con|x|×)\s+)?\d{1,5}\s*(?:pcs|pc|pzas?|piezas?|unds?|unids?|unidades?)(?![a-z0-9/])/gi,
+      ' ',
+    );
+    s = s.replace(/(?:^|[^a-z0-9/])[x×]\s*\d{1,5}(?![a-z0-9/])/gi, ' ');
+  }
+
+  s = s.replace(/\s+/g, ' ').trim();
+  return { sanitized: s, hasSetKitCue, hasExplicitOuter };
+}
+
+function extractNumbersFromText(text: string): number[] {
+  const out: number[] = [];
+  const re = /\d+(?:\.\d+)?/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const n = Number(m[0]);
+    if (Number.isFinite(n) && n > 0) out.push(round3(n));
+  }
+  return out;
+}
+
+function hasCloseNumber(list: number[], target: number): boolean {
+  return list.some((n) => Math.abs(n - target) < 0.001);
+}
+
 export function canonicalContainerDisplayName(raw: string | null | undefined, fallback = 'Caja'): string {
   const norm = normalizePackagingName(raw);
   if (!norm) return fallback;
@@ -362,11 +529,14 @@ export function parsePackagingFromText(
   const isPharmaCtx = PHARMA_CONTEXT_RE.test(descClean);
   const isHardwareDimCtx = HARDWARE_DIMENSION_CONTEXT_RE.test(descClean);
 
+  // 401a: Limpiar medidas físicas, roscas, rangos, fracciones, códigos de modelo y conteos de JUEGO/SET/KIT
+  const { sanitized: descForPack } = sanitizeDescriptionForPackaging(descClean, unitClean);
+
   // 1. Patrón explícito de 3 niveles con nombre de envase intermedio:
   //    "4 BLIS X 10", "20 SOBRES X 4", "10 PAQ X 100", "4 TIRAS X 10 TAB"
   const explicit3LevelRe =
     /(?:^|[^a-z0-9/])(\d{1,4})\s*(blisters?|blis|bli|blt|sobres?|sbr|paquetes?|paq|pqt|pkt|bolsas?|bol|bls|tiras?|cajitas?)\s*[x×]\s*(\d{1,4})(?:\s*(tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|unds?|unids?|unidades?|pzas?|piezas?|pcs|clavos?|tornillos?|sobres?|uds?))?(?![a-z0-9/"])/i;
-  const m3Explicit = descClean.match(explicit3LevelRe);
+  const m3Explicit = descForPack.match(explicit3LevelRe);
   if (m3Explicit) {
     const qtyOuter = Number(m3Explicit[1]);
     const innerRaw = m3Explicit[2];
@@ -396,7 +566,7 @@ export function parsePackagingFromText(
   const compact3LevelRe =
     /(?:^|[^a-z0-9/."])(\d{1,3})\s*[x×]\s*(\d{1,4})(?:\s*(tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|unds?|unids?|unidades?|pzas?|piezas?|pcs|sobres?))?(?![a-z0-9/."])/gi;
   let mCompact: RegExpExecArray | null;
-  while ((mCompact = compact3LevelRe.exec(descClean)) !== null) {
+  while ((mCompact = compact3LevelRe.exec(descForPack)) !== null) {
     const qtyOuter = Number(mCompact[1]);
     const qtyInner = Number(mCompact[2]);
     const trailingUnit = mCompact[3] || '';
@@ -432,8 +602,8 @@ export function parsePackagingFromText(
   //    (descartando ángulos de codo como "(1/2")X90" o "CODO ... X90")
   const isAngleCtx = /\b(codo|tee|yee|angulo)\b/.test(descClean);
   const singleXRe =
-    /(?:^|[^a-z0-9/"])(?:(cajas?|cja|cj|caj|box|blisters?|blis|bli|blt|paquetes?|paq|pqt|sobres?|bolsas?|bol|fardos?|fdo|sacos?|sac|tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|ampollas?|frascos?|fco)\s+)?[x×]\s*(\d{1,5})(?:\s*(tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|unds?|unids?|unidades?|pzas?|piezas?|pcs|sobres?|clavos?|tornillos?|lbs?|libras?|kgs?|kilos?))?(?![a-z0-9/°"])/i;
-  const mSingleX = descClean.match(singleXRe);
+    /(?:^|[^a-z0-9/"])(?:(cajas?|cja|cj|caj|box|blisters?|blis|bli|blt|paquetes?|paq|pqt|sobres?|bolsas?|bol|fardos?|fdo|sacos?|sac|tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|ampollas?|frascos?|fco)\s+)?[x×]\s*(\d{1,5})(?:\s*(tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|unds?|unids?|unidades?|pzas?|piezas?|pcs|sobres?|clavos?|tornillos?|lbs?|libras?))?(?![a-z0-9/°"])/i;
+  const mSingleX = descForPack.match(singleXRe);
   if (mSingleX) {
     const prefixWord = mSingleX[1] || '';
     const qty = Number(mSingleX[2]);
@@ -460,14 +630,14 @@ export function parsePackagingFromText(
     }
   }
 
-  // 4. Patrón de 2 niveles por peso/volumen en envase o unidad base: "50 LB", "CAJA 50 LB", "SACO 100 LB", "25 KG"
+  // 4. Patrón de 2 niveles por peso en libras dentro de envase o cuando la unidad base es libra: "CAJA 50 LB", "SACO 100 LB"
+  //    (kg/g/mg/ml/oz ya fueron filtrados como medidas en sanitizeDescriptionForPackaging)
   const normBase = normalizePackagingName(baseUnitLabel);
   const baseIsWeight =
-    normBase === 'lb' || normBase === 'libra' || normBase === 'libras' ||
-    normBase === 'kg' || normBase === 'kilo' || normBase === 'kilos';
+    normBase === 'lb' || normBase === 'libra' || normBase === 'libras';
   const weightPackRe =
-    /(?:^|[^a-z0-9/])(\d+(?:\.\d+)?)\s*(lbs?|libras?|kgs?|kilos?)(?![a-z0-9/])/i;
-  const mWeight = descClean.match(weightPackRe);
+    /(?:^|[^a-z0-9/])(\d+(?:\.\d+)?)\s*(lbs?|libras?)(?![a-z0-9/])/i;
+  const mWeight = descForPack.match(weightPackRe);
   if (mWeight) {
     const qty = round3(Number(mWeight[1]));
     const hasContainerOrWeightBase =
@@ -485,9 +655,10 @@ export function parsePackagingFromText(
   }
 
   // 5. Patrón de 2 niveles por conteo explícito con sustantivo de unidad: "100 TAB", "30 CAPS", "(100UND)", "50 PCS"
+  //    (los conteos "JUEGO/SET/KIT ... N PCS/PZS/PIEZAS" ya fueron eliminados en descForPack)
   const countUnitRe =
     /(?:^|[^a-z0-9/])(\d{1,5})\s*(tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|sobres?|pcs|pzas?|piezas?|unds?|unids?|unidades?)(?![a-z0-9/])/i;
-  const mCount = descClean.match(countUnitRe);
+  const mCount = descForPack.match(countUnitRe);
   if (mCount) {
     const qty = Number(mCount[1]);
     if (qty >= 2 && qty <= 10_000) {
@@ -519,7 +690,7 @@ export function parsePackagingFromText(
     };
   }
   const fixedInDescRe = /\b(docenas?|doc|cientos?|cto|millares?|quintales?|qq|arrobas?)\b/i;
-  const mFixedDesc = descClean.match(fixedInDescRe);
+  const mFixedDesc = descForPack.match(fixedInDescRe);
   if (mFixedDesc) {
     const fixed = FIXED_UNIT_FACTORS[normalizePackagingName(mFixedDesc[1])];
     if (fixed) {
@@ -554,12 +725,41 @@ export function parsePackagingFromText(
 }
 
 /**
- * Convierte el `detectedPackaging` opcional de Gemini al mismo formato que `parsePackagingFromText`.
+ * 401a — Convierte y valida el `detectedPackaging` opcional de Gemini contra la descripción
+ * y la unidad impresas. Nunca confía a ciegas en la IA: descarta factores que provengan de
+ * medidas físicas (mm, cm, plg, M3-M10, 3-16MM, mg, ml, kg, W, V, etc.), códigos de modelo
+ * o del conteo de piezas de un JUEGO/SET/KIT.
  */
 function normalizeAiDetectedPackaging(
   aiPkg: RawDetectedPackaging | null | undefined,
+  description?: string | null,
+  unitText?: string | null,
 ): ParsedPackagingResult | null {
   if (!aiPkg) return null;
+
+  const descClean = stripPackagingDiacritics(description || '')
+    .toLowerCase()
+    .replace(/[“”″]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const unitClean = normalizePackagingName(unitText);
+  const { sanitized: descForPack, hasSetKitCue, hasExplicitOuter } =
+    sanitizeDescriptionForPackaging(descClean, unitClean);
+
+  // Si es JUEGO/SET/KIT sin envase externo explícito, rechazar cualquier empaque inventado por IA
+  if (hasSetKitCue && !hasExplicitOuter) {
+    return null;
+  }
+
+  // Si la IA marcó outerUnit como juego/set/kit/unidad genérica sin envase externo real, descartar
+  if (
+    aiPkg.outerUnit &&
+    /^(?:juegos?|jgo|sets?|kits?)$/i.test(normalizePackagingName(aiPkg.outerUnit)) &&
+    !hasExplicitOuter
+  ) {
+    return null;
+  }
+
   const levelsRaw = Array.isArray(aiPkg.levels) ? aiPkg.levels.slice(0, 2) : [];
   const validLevels: Array<{ name: string; containsNext: number; factorToBase: number }> = [];
 
@@ -575,6 +775,8 @@ function normalizeAiDetectedPackaging(
     }
   }
 
+  let candidate: ParsedPackagingResult | null = null;
+
   if (validLevels.length > 0) {
     let acc = 1;
     for (let i = validLevels.length - 1; i >= 0; i--) {
@@ -582,7 +784,7 @@ function normalizeAiDetectedPackaging(
       validLevels[i].factorToBase = acc;
     }
     if (acc > 1) {
-      return {
+      candidate = {
         outerName: validLevels[0].name,
         levels: validLevels,
         totalFactor: acc,
@@ -592,29 +794,82 @@ function normalizeAiDetectedPackaging(
     }
   }
 
-  const totalBase = Number(aiPkg.totalBaseUnits);
-  if (Number.isFinite(totalBase) && totalBase > 1 && totalBase <= 10_000) {
-    const outerName = canonicalContainerDisplayName(aiPkg.outerUnit, 'Caja');
-    return {
-      outerName,
-      levels: [{ name: outerName, containsNext: round3(totalBase), factorToBase: round3(totalBase) }],
-      totalFactor: round3(totalBase),
-      hasOuterUnitCue: true,
-      sourceKind: 'SINGLE_FACTOR',
-    };
+  if (!candidate) {
+    const totalBase = Number(aiPkg.totalBaseUnits);
+    if (Number.isFinite(totalBase) && totalBase > 1 && totalBase <= 10_000) {
+      const outerName = canonicalContainerDisplayName(aiPkg.outerUnit, 'Caja');
+      candidate = {
+        outerName,
+        levels: [
+          {
+            name: outerName,
+            containsNext: round3(totalBase),
+            factorToBase: round3(totalBase),
+          },
+        ],
+        totalFactor: round3(totalBase),
+        hasOuterUnitCue: true,
+        sourceKind: 'SINGLE_FACTOR',
+      };
+    }
   }
 
-  if (aiPkg.outerUnit && !isGenericBaseUnitText(aiPkg.outerUnit)) {
-    return {
-      outerName: canonicalContainerDisplayName(aiPkg.outerUnit, 'Caja'),
-      levels: [],
-      totalFactor: null,
-      hasOuterUnitCue: true,
-      sourceKind: 'OUTER_ONLY',
-    };
+  if (!candidate) {
+    if (aiPkg.outerUnit && !isGenericBaseUnitText(aiPkg.outerUnit) && hasExplicitOuter) {
+      return {
+        outerName: canonicalContainerDisplayName(aiPkg.outerUnit, 'Caja'),
+        levels: [],
+        totalFactor: null,
+        hasOuterUnitCue: true,
+        sourceKind: 'OUTER_ONLY',
+      };
+    }
+    return null;
   }
 
-  return null;
+  // Validar contra el texto limpio (sin medidas, roscas, rangos, fracciones ni códigos de modelo)
+  const allowedNumbers = extractNumbersFromText(descForPack);
+  const unitFixed = unitClean ? FIXED_UNIT_FACTORS[unitClean] : undefined;
+  if (unitFixed) {
+    allowedNumbers.push(unitFixed.factor);
+  }
+  const fixedDescMatch = descForPack.match(
+    /\b(docenas?|doc|cientos?|cto|millares?|quintales?|qq|arrobas?)\b/i,
+  );
+  if (fixedDescMatch) {
+    const fDesc = FIXED_UNIT_FACTORS[normalizePackagingName(fixedDescMatch[1])];
+    if (fDesc) allowedNumbers.push(fDesc.factor);
+  }
+
+  if (candidate.totalFactor != null && candidate.totalFactor > 1) {
+    if (allowedNumbers.length === 0) {
+      return null;
+    }
+
+    const hasTextPackCue =
+      hasExplicitOuter ||
+      Boolean(unitFixed) ||
+      Boolean(fixedDescMatch) ||
+      PACKAGING_CUE_FOR_AI_RE.test(descForPack);
+
+    if (!hasTextPackCue) {
+      return null;
+    }
+
+    if (candidate.levels.length >= 2) {
+      const allLevelsSupported = candidate.levels.every(
+        (lv) => lv.containsNext <= 1 || hasCloseNumber(allowedNumbers, lv.containsNext),
+      );
+      const totalSupported = hasCloseNumber(allowedNumbers, candidate.totalFactor);
+      if (!allLevelsSupported && !totalSupported) {
+        return null;
+      }
+    } else if (!hasCloseNumber(allowedNumbers, candidate.totalFactor)) {
+      return null;
+    }
+  }
+
+  return candidate;
 }
 
 /**
@@ -830,7 +1085,11 @@ export function resolvePackagingProposalAndAlert(
     input.unitText,
     baseUnitLabel,
   );
-  const parsedFromAi = normalizeAiDetectedPackaging(input.aiDetectedPackaging);
+  const parsedFromAi = normalizeAiDetectedPackaging(
+    input.aiDetectedPackaging,
+    input.description,
+    input.unitText,
+  );
   const effectiveParsed: ParsedPackagingResult =
     parsedFromText.totalFactor != null && parsedFromText.totalFactor > 1
       ? parsedFromText
@@ -1048,53 +1307,86 @@ export function resolvePackagingProposalAndAlert(
     }
   }
 
-  // ── Enriquecer niveles con precios sugeridos y presentaciones existentes ──
+  // ── 401a: Separar presentaciones confirmadas (autoApply=true) de sugerencias inferidas (autoApply=false) ──
+  const isConfirmedSource =
+    source === 'SUPPLIER_CODE' ||
+    source === 'SUPPLIER_HISTORY' ||
+    source === 'PRODUCT_PRESENTATION' ||
+    source === 'BASE_UNIT';
+  const hasUnconfirmedSuggestion = !isConfirmedSource && resolvedFactor > 1;
+  const autoApply = !hasUnconfirmedSuggestion;
+
+  const buildEnrichedLevels = (
+    levelsInput: StoredPackagingLevel[],
+    baseCostForLevels: number | null,
+  ): PackagingProposalLevel[] =>
+    levelsInput.map((lvl) => {
+      const fBase =
+        lvl.factorToBase != null && lvl.factorToBase > 0
+          ? round3(lvl.factorToBase)
+          : round3(lvl.containsNext);
+      const matched = findMatchingPresentationForLevel(
+        { name: lvl.name, factorToBase: fBase, presentationId: lvl.presentationId },
+        activePresentations,
+      );
+      const levelNewCost =
+        baseCostForLevels != null ? round4(baseCostForLevels * fBase) : null;
+      const prevPresCost =
+        matched?.cost != null && Number(matched.cost) > 0
+          ? Number(matched.cost)
+          : lastBaseUnitCost != null
+            ? round4(lastBaseUnitCost * fBase)
+            : null;
+      const currentPrice =
+        matched?.price != null && Number.isFinite(Number(matched.price))
+          ? Number(matched.price)
+          : null;
+      const suggestedPrice =
+        levelNewCost != null && levelNewCost > 0
+          ? computePresentationSuggestedPrice({
+              newCost: levelNewCost,
+              previousCost: prevPresCost,
+              currentPrice,
+              productEffectiveMarkupPct: effectiveMarkup,
+            })
+          : null;
+
+      return {
+        name: lvl.name,
+        containsNext: round3(lvl.containsNext),
+        factorToBase: fBase,
+        presentationId: matched?.id ?? null,
+        sellEnabled: matched ? matched.sellEnabled !== false : true,
+        currentPrice,
+        suggestedPrice,
+      };
+    });
+
+  // Factor efectivo: 1 cuando es solo sugerencia sin confirmar (compatible con desktops/web ya instalados)
+  const effectiveFactor = autoApply ? resolvedFactor : 1;
   const estimatedBaseUnitCost =
-    unitCost != null && resolvedFactor > 0
-      ? round4(unitCost / resolvedFactor)
+    unitCost != null && effectiveFactor > 0
+      ? round4(unitCost / effectiveFactor)
       : null;
 
-  const proposalLevels: PackagingProposalLevel[] = rawLevels.map((lvl) => {
-    const fBase =
-      lvl.factorToBase != null && lvl.factorToBase > 0
-        ? round3(lvl.factorToBase)
-        : round3(lvl.containsNext);
-    const matched = findMatchingPresentationForLevel(
-      { name: lvl.name, factorToBase: fBase, presentationId: lvl.presentationId },
-      activePresentations,
-    );
-    const levelNewCost =
-      estimatedBaseUnitCost != null ? round4(estimatedBaseUnitCost * fBase) : null;
-    const prevPresCost =
-      matched?.cost != null && Number(matched.cost) > 0
-        ? Number(matched.cost)
-        : lastBaseUnitCost != null
-          ? round4(lastBaseUnitCost * fBase)
-          : null;
-    const currentPrice =
-      matched?.price != null && Number.isFinite(Number(matched.price))
-        ? Number(matched.price)
-        : null;
-    const suggestedPrice =
-      levelNewCost != null && levelNewCost > 0
-        ? computePresentationSuggestedPrice({
-            newCost: levelNewCost,
-            previousCost: prevPresCost,
-            currentPrice,
-            productEffectiveMarkupPct: effectiveMarkup,
-          })
-        : null;
+  let proposalLevels: PackagingProposalLevel[] = [];
+  let suggestedPackaging: SuggestedPackagingData | null = null;
 
-    return {
-      name: lvl.name,
-      containsNext: round3(lvl.containsNext),
-      factorToBase: fBase,
-      presentationId: matched?.id ?? null,
-      sellEnabled: matched ? matched.sellEnabled !== false : true,
-      currentPrice,
-      suggestedPrice,
+  if (autoApply) {
+    proposalLevels = buildEnrichedLevels(rawLevels, estimatedBaseUnitCost);
+  } else {
+    const suggestedBaseUnitCost =
+      unitCost != null && resolvedFactor > 0
+        ? round4(unitCost / resolvedFactor)
+        : null;
+    const suggestedLevels = buildEnrichedLevels(rawLevels, suggestedBaseUnitCost);
+    suggestedPackaging = {
+      packagingName: resolvedName || suggestedLevels[0]?.name || 'Caja',
+      conversionFactor: resolvedFactor,
+      levels: suggestedLevels,
+      estimatedBaseUnitCost: suggestedBaseUnitCost,
     };
-  });
+  }
 
   const ratioVsLastCost =
     lastBaseUnitCost != null &&
@@ -1107,15 +1399,19 @@ export function resolvePackagingProposalAndAlert(
   const packagingProposal: PackagingProposal = {
     source,
     confidence,
-    presentationId: resolvedPres?.id ?? proposalLevels[0]?.presentationId ?? null,
-    packagingName: resolvedName,
-    conversionFactor: resolvedFactor,
+    autoApply,
+    presentationId: autoApply
+      ? (resolvedPres?.id ?? proposalLevels[0]?.presentationId ?? null)
+      : null,
+    packagingName: autoApply ? resolvedName : null,
+    conversionFactor: effectiveFactor,
     levels: proposalLevels,
     baseUnitLabel,
     estimatedBaseUnitCost,
     lastBaseUnitCost,
     lastBaseCostSource,
     ratioVsLastCost,
+    suggestedPackaging,
   };
 
   // ── Semáforo packagingAlert (390c Decisión 6: sin historial NUNCA es RED) ──
@@ -1162,9 +1458,12 @@ function computePackagingAlert(params: {
     const candidatePackFactor =
       proposal.conversionFactor > 1
         ? proposal.conversionFactor
-        : parsed.totalFactor != null && parsed.totalFactor > 1
-          ? parsed.totalFactor
-          : null;
+        : proposal.suggestedPackaging?.conversionFactor &&
+            proposal.suggestedPackaging.conversionFactor > 1
+          ? proposal.suggestedPackaging.conversionFactor
+          : parsed.totalFactor != null && parsed.totalFactor > 1
+            ? parsed.totalFactor
+            : null;
 
     if (
       candidatePackFactor != null &&
@@ -1175,7 +1474,11 @@ function computePackagingAlert(params: {
       rawCostRatio <= candidatePackFactor * 1.8
     ) {
       const suggestedQuantity = Math.max(1, Math.round(quantity / candidatePackFactor));
-      const packLabel = proposal.packagingName || parsed.outerName || 'caja';
+      const packLabel =
+        proposal.packagingName ||
+        proposal.suggestedPackaging?.packagingName ||
+        parsed.outerName ||
+        'caja';
       return {
         severity: 'RED',
         code: 'QTY_PACK_CONFUSION',
@@ -1235,7 +1538,22 @@ function computePackagingAlert(params: {
     }
   }
 
-  // 4. Unidad no genérica (ej. "CJA", "FDO", "BLIS") sin factor resuelto -> YELLOW
+  // 4. Sugerencia inferida de texto/IA/ratio sin confirmar (401a: factor efectivo = 1) -> YELLOW
+  if (!proposal.autoApply && proposal.suggestedPackaging) {
+    const sug = proposal.suggestedPackaging;
+    const summary =
+      sug.levels.length >= 2
+        ? `${sug.levels[0].name} (${sug.levels[0].containsNext} ${sug.levels[1].name} × ${sug.levels[1].containsNext} = ${sug.conversionFactor})`
+        : `${sug.packagingName || 'Empaque'} × ${sug.conversionFactor}`;
+    return {
+      severity: 'YELLOW',
+      code: 'PACKAGING_TEXT_MISMATCH',
+      suggestedQuantity: null,
+      message: `Sugerencia detectada: ${summary}. Se aplica factor 1 hasta que la confirmés.`,
+    };
+  }
+
+  // 5. Unidad no genérica (ej. "CJA", "FDO", "BLIS") sin factor resuelto -> YELLOW
   if (
     unitText &&
     !isGenericBaseUnitText(unitText) &&
@@ -1247,16 +1565,6 @@ function computePackagingAlert(params: {
       code: 'PACKAGING_UNKNOWN_UNIT',
       suggestedQuantity: null,
       message: `La factura indica "${unitText.trim()}". Indicá cuántas unidades base contiene este empaque.`,
-    };
-  }
-
-  // 5. Texto sugiere empaque distinto o sin historial para confirmar -> YELLOW
-  if (proposal.source === 'TEXT_ONLY' || proposal.source === 'COST_RATIO') {
-    return {
-      severity: 'YELLOW',
-      code: 'PACKAGING_TEXT_MISMATCH',
-      suggestedQuantity: null,
-      message: `Confirmá la presentación sugerida (${proposal.packagingName || 'Empaque'} × ${proposal.conversionFactor}) antes de guardar.`,
     };
   }
 

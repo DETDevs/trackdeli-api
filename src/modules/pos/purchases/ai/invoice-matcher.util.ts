@@ -2037,7 +2037,7 @@ export function matchInvoiceLinesWithCatalog(params: {
     // Toda propuesta inferida sin presentación guardada queda únicamente dentro de packagingProposal.
     const realPres =
       matchedPres ??
-      (matchedProduct && packagingProposal.presentationId
+      (matchedProduct && packagingProposal.autoApply && packagingProposal.presentationId
         ? matchedProduct.presentations.find(
             (p) => p.id === packagingProposal.presentationId && p.isActive,
           ) || null
