@@ -151,7 +151,7 @@ const ROLE_TEMPLATES: Record<UserRole, UserPermissionsTemplate> = {
     modules: {
       pos: 'EDIT',
       cash_register: 'EDIT',
-      catalog: 'VIEW',
+      catalog: 'NONE',
       inventory: 'NONE',
       purchases: 'NONE',
       customers_credit: 'VIEW',
@@ -170,7 +170,7 @@ const ROLE_TEMPLATES: Record<UserRole, UserPermissionsTemplate> = {
     modules: {
       pos: 'EDIT',
       cash_register: 'NONE',
-      catalog: 'VIEW',
+      catalog: 'NONE',
       inventory: 'NONE',
       purchases: 'NONE',
       customers_credit: 'VIEW',
