@@ -1145,7 +1145,7 @@ export class PresaleTicketsService {
     businessId: string,
     id: string,
     cashier: { sub: string; name?: string; email?: string; role?: string },
-    clientInfo: { channel?: string; deviceId?: string },
+    clientInfo: { channel?: string; deviceId?: string; platform?: string },
     dto: ChargePresaleTicketDto,
   ) {
     return this.prisma.$transaction(async (tx) => {

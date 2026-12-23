@@ -210,7 +210,10 @@ export class AdminUsersService {
 
     const updated = await this.prisma.user.update({
       where: { id: targetUser.id },
-      data: { isActive: dto.isActive },
+      data: {
+        isActive: dto.isActive,
+        ...(dto.isActive === false && { tokenVersion: { increment: 1 } }),
+      },
       select: USER_SELECT_FIELDS,
     });
 

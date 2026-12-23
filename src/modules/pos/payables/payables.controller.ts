@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Param,
   Post,
   Query,
@@ -67,12 +68,15 @@ export class PayablesController {
     @Body() dto: CreatePayablePaymentDto,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-client-platform') clientPlatform?: string,
   ) {
     return this.service.registerPayment(
       id,
       dto,
       resolveBusinessId(user, qBid),
       user.sub,
+      { deviceId, clientPlatform },
     );
   }
 

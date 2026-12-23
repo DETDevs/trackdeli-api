@@ -19,6 +19,10 @@ import { assertNotVariantParent } from '../products/variant.utils';
 import { resolveLineUnitPrice, resolveChannelUnitPrice } from './utils/pricing.util';
 
 import { BatchesService } from '../batches/batches.service';
+import {
+  isWebClientPlatform,
+  NON_WEB_REGISTER_SOURCE_WHERE,
+} from '../cash-register/cash-register-platform.util';
 import { buildBusinessDateRange } from '../../../common/utils/date.util';
 import {
   calculateSaleTotals,
@@ -950,18 +954,25 @@ export class SalesService {
           });
         }
         if (isWeb && explicitRegister) {
-          if (explicitRegister.cashierId === cashierId && explicitRegister.registerSource === 'WEB') {
-            if (cleanDeviceId && explicitRegister.deviceId !== cleanDeviceId) {
-              const cleanName = explicitRegister.cashier?.name?.trim() || 'Cajero';
-              await tx.cashRegister.update({
-                where: { id: explicitRegister.id },
-                data: {
-                  deviceId: cleanDeviceId,
-                  deviceName: `Caja web · ${cleanName}`,
-                },
-              });
-            }
-          } else if (cleanDeviceId && explicitRegister.deviceId && explicitRegister.deviceId !== cleanDeviceId) {
+          // 405a: En la web solo se permite vender contra la caja WEB del propio usuario (nunca la del desktop ni la de otro usuario)
+          if (explicitRegister.cashierId !== cashierId || explicitRegister.registerSource !== 'WEB') {
+            throw new ConflictException({
+              statusCode: 409,
+              code: 'NO_OPEN_SHIFT',
+              message: 'La caja especificada no corresponde a tu caja web abierta.',
+              error: 'Conflict',
+            });
+          }
+        } else if (explicitRegister) {
+          if (explicitRegister.registerSource === 'WEB') {
+            throw new ConflictException({
+              statusCode: 409,
+              code: 'NO_OPEN_SHIFT',
+              message: 'La caja especificada corresponde a una caja web y no a esta computadora.',
+              error: 'Conflict',
+            });
+          }
+          if (cleanDeviceId && explicitRegister.deviceId && explicitRegister.deviceId !== cleanDeviceId) {
             throw new ConflictException({
               statusCode: 409,
               code: 'NO_OPEN_SHIFT',
@@ -969,13 +980,6 @@ export class SalesService {
               error: 'Conflict',
             });
           }
-        } else if (cleanDeviceId && explicitRegister?.deviceId && explicitRegister.deviceId !== cleanDeviceId) {
-          throw new ConflictException({
-            statusCode: 409,
-            code: 'NO_OPEN_SHIFT',
-            message: 'La caja especificada no pertenece a esta computadora.',
-            error: 'Conflict',
-          });
         }
         cashRegisterId = explicitRegister?.id || null;
         soldWithoutOpenShift = !explicitRegister;
@@ -996,30 +1000,19 @@ export class SalesService {
             },
             orderBy: { openedAt: "desc" },
           });
-
-          if (activeRegister && cleanDeviceId && activeRegister.deviceId !== cleanDeviceId) {
-            const cleanName = activeRegister.cashier?.name?.trim() || 'Cajero';
-            await tx.cashRegister.update({
-              where: { id: activeRegister.id },
-              data: {
-                deviceId: cleanDeviceId,
-                deviceName: `Caja web · ${cleanName}`,
-              },
-            });
-          }
         } else if (cleanDeviceId) {
           activeRegister = await tx.cashRegister.findFirst({
             where: {
               businessId,
               deviceId: cleanDeviceId,
               status: "OPEN",
-              registerSource: { not: "WEB" },
+              ...NON_WEB_REGISTER_SOURCE_WHERE,
             },
             select: { id: true },
             orderBy: { openedAt: "desc" },
           });
 
-          // Adopción de turno viejo sin deviceId para este usuario (no web)
+          // Adopción de turno viejo sin deviceId para este usuario (no web, incluye NULL)
           if (!activeRegister && cashierId) {
             const legacyShift = await tx.cashRegister.findFirst({
               where: {
@@ -1027,7 +1020,7 @@ export class SalesService {
                 cashierId,
                 deviceId: null,
                 status: "OPEN",
-                registerSource: { not: "WEB" },
+                ...NON_WEB_REGISTER_SOURCE_WHERE,
               },
               select: { id: true },
               orderBy: { openedAt: "desc" },
@@ -1041,9 +1034,14 @@ export class SalesService {
             }
           }
         } else {
-          // Sin X-Device-Id: busca por usuario (SIN ATAJO AL NEGOCIO)
+          // Sin X-Device-Id (desktop viejo): busca por usuario excluyendo cajas WEB (incluye NULL)
           activeRegister = await tx.cashRegister.findFirst({
-            where: { businessId, cashierId, status: "OPEN" },
+            where: {
+              businessId,
+              cashierId,
+              status: "OPEN",
+              ...NON_WEB_REGISTER_SOURCE_WHERE,
+            },
             select: { id: true },
             orderBy: { openedAt: "desc" },
           });
@@ -3263,25 +3261,72 @@ export class SalesService {
     executorUserId: string,
     approvedById?: string | null,
     deviceId?: string | null,
+    clientPlatform?: string | null,
   ) {
+    const isWeb = isWebClientPlatform(clientPlatform);
+    if (isWeb) {
+      // 405a: Desde la web, los reembolsos en efectivo salen exclusivamente de una caja WEB (nunca de una caja desktop)
+      let openWebShift = await tx.cashRegister.findFirst({
+        where: {
+          businessId,
+          cashierId: executorUserId,
+          status: 'OPEN',
+          registerSource: 'WEB',
+        },
+        select: { id: true },
+        orderBy: { openedAt: 'desc' },
+      });
+      if (!openWebShift && approvedById) {
+        openWebShift = await tx.cashRegister.findFirst({
+          where: {
+            businessId,
+            cashierId: approvedById,
+            status: 'OPEN',
+            registerSource: 'WEB',
+          },
+          select: { id: true },
+          orderBy: { openedAt: 'desc' },
+        });
+      }
+      return openWebShift;
+    }
+
     const cleanDeviceId = deviceId?.trim() || null;
     if (cleanDeviceId) {
       const shift = await tx.cashRegister.findFirst({
-        where: { businessId, deviceId: cleanDeviceId, status: 'OPEN' },
+        where: {
+          businessId,
+          deviceId: cleanDeviceId,
+          status: 'OPEN',
+          ...NON_WEB_REGISTER_SOURCE_WHERE,
+        },
         select: { id: true },
+        orderBy: { openedAt: 'desc' },
       });
       if (shift) return shift;
     }
-    // 1. Turno abierto del usuario que ejecuta
+    // 1. Turno abierto del usuario que ejecuta (excluyendo cajas WEB, incluyendo NULL)
     let openShift = await tx.cashRegister.findFirst({
-      where: { businessId, cashierId: executorUserId, status: 'OPEN' },
+      where: {
+        businessId,
+        cashierId: executorUserId,
+        status: 'OPEN',
+        ...NON_WEB_REGISTER_SOURCE_WHERE,
+      },
       select: { id: true },
+      orderBy: { openedAt: 'desc' },
     });
-    // 2. Si no tiene, el del encargado que aprobó (si existe y tiene uno abierto)
+    // 2. Si no tiene, el del encargado que aprobó (si existe y tiene uno abierto no-web)
     if (!openShift && approvedById) {
       openShift = await tx.cashRegister.findFirst({
-        where: { businessId, cashierId: approvedById, status: 'OPEN' },
+        where: {
+          businessId,
+          cashierId: approvedById,
+          status: 'OPEN',
+          ...NON_WEB_REGISTER_SOURCE_WHERE,
+        },
         select: { id: true },
+        orderBy: { openedAt: 'desc' },
       });
     }
     return openShift;
@@ -3600,6 +3645,7 @@ export class SalesService {
     dto: { reason: string; approvalToken?: string },
     deviceId?: string,
     userPermissions?: ResolvedUserPermissionsContext,
+    clientPlatform?: string,
   ) {
     if (!dto.reason || !dto.reason.trim()) {
       throw new BadRequestException({
@@ -3948,7 +3994,7 @@ export class SalesService {
 
       let cashRefundMovement: any = null;
       if (netCashPaidDec.greaterThan(0) || tipUsdCashToRefundDec.greaterThan(0)) {
-        const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId);
+        const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId, clientPlatform);
         if (!openShift) {
           if (requireOpenShift) {
             throw new UnprocessableEntityException({
@@ -4011,7 +4057,7 @@ export class SalesService {
 
         // Si el cliente ya hizo abonos, se le deben reembolsar en efectivo en el turno abierto actual
         if (totalAbonosPaidDec.greaterThan(0)) {
-          const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId);
+          const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId, clientPlatform);
           if (!openShift) {
             if (requireOpenShift) {
               throw new UnprocessableEntityException({
@@ -4195,6 +4241,7 @@ export class SalesService {
     dto: CreateReturnDto,
     deviceId?: string,
     userPermissions?: ResolvedUserPermissionsContext,
+    clientPlatform?: string,
   ) {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException({
@@ -4557,7 +4604,7 @@ export class SalesService {
         totalReturnRefundDec.greaterThan(0) &&
         shouldAffectCashRegister
       ) {
-        const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId);
+        const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId, clientPlatform);
         if (!openShift) {
           if (requireOpenShift) {
             throw new UnprocessableEntityException({
@@ -4596,7 +4643,7 @@ export class SalesService {
           // El excedente se reembolsa al cliente en efectivo en el turno abierto actual.
           const excessRefundDec = totalReturnRefundDec.minus(currentBalDec);
 
-          const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId);
+          const openShift = await this.findOpenShiftForRefund(tx, businessId, userId, approvedById, deviceId, clientPlatform);
           if (!openShift) {
             if (requireOpenShift) {
               throw new UnprocessableEntityException({

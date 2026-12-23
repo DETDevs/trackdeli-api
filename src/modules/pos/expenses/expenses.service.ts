@@ -19,6 +19,10 @@ import {
   parseLocalDateToUtc,
   buildBusinessDateRange,
 } from '../../../common/utils/date.util';
+import {
+  isWebClientPlatform,
+  NON_WEB_REGISTER_SOURCE_WHERE,
+} from '../cash-register/cash-register-platform.util';
 
 @Injectable()
 export class ExpensesService {
@@ -260,7 +264,7 @@ export class ExpensesService {
         }
 
         const cleanDeviceId = deviceId?.trim() || null;
-        const isWeb = Boolean(clientPlatform && clientPlatform.trim().toLowerCase().startsWith('web'));
+        const isWeb = isWebClientPlatform(clientPlatform);
         let openShift: any = null;
 
         if (isWeb) {
@@ -271,25 +275,16 @@ export class ExpensesService {
               status: 'OPEN',
               registerSource: 'WEB',
             },
-            include: { cashier: { select: { name: true } } },
             orderBy: { openedAt: 'desc' },
           });
-          if (openShift && cleanDeviceId && openShift.deviceId !== cleanDeviceId) {
-            const cleanName = openShift.cashier?.name?.trim() || 'Cajero';
-            openShift = await tx.cashRegister.update({
-              where: { id: openShift.id },
-              data: {
-                deviceId: cleanDeviceId,
-                deviceName: `Caja web · ${cleanName}`,
-              },
-              include: { cashier: { select: { name: true } } },
-            });
-          }
         } else {
-          const shiftWhere: any = { businessId, status: 'OPEN' };
+          const shiftWhere: any = {
+            businessId,
+            status: 'OPEN',
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
+          };
           if (cleanDeviceId) {
             shiftWhere.deviceId = cleanDeviceId;
-            shiftWhere.registerSource = { not: 'WEB' };
           } else {
             shiftWhere.cashierId = userId;
           }
@@ -303,7 +298,7 @@ export class ExpensesService {
           throw new ConflictException({
             statusCode: 409,
             error: 'Conflict',
-            code: 'NO_OPEN_CASH_REGISTER',
+            code: isWeb ? 'NO_OPEN_SHIFT' : 'NO_OPEN_CASH_REGISTER',
             message: 'No hay un turno de caja abierto para el usuario actual para descontar el gasto de la gaveta.',
           });
         }

@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -542,8 +543,13 @@ export class PreventaController {
     @Body() dto: DeliverPreorderDto,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-client-platform') clientPlatform?: string,
   ) {
-    return this.ordersService.deliverOrder(resolveBusinessId(user, qBid), id, dto || {}, user);
+    return this.ordersService.deliverOrder(resolveBusinessId(user, qBid), id, dto || {}, user, {
+      deviceId,
+      clientPlatform,
+    });
   }
 
   @Post('orders/:id/not-delivered')

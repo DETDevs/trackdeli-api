@@ -262,6 +262,9 @@ export class PreventaService {
         this.assertQuotaAvailable(quota.used, quota.max);
       }
       updateData.isActive = dto.isActive;
+      if (dto.isActive === false && !updateData.tokenVersion) {
+        updateData.tokenVersion = { increment: 1 };
+      }
     }
 
     const sellerSelect = {
