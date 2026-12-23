@@ -48,6 +48,14 @@ import {
   INTERNAL_BARCODE_PREFIX,
   MAX_INTERNAL_BARCODE_SEQUENCE,
 } from '../products/barcode.util';
+import {
+  isNonBillingAccountType,
+  isSubscriptionActiveForNonBilling,
+} from '../../superadmin/utils/membership-billing.util';
+import {
+  isWebBillingAllowedForSub,
+  isWebClientPlatform,
+} from '../cash-register/cash-register-platform.util';
 
 export const OFFLINE_BARCODE_BLOCK_SIZE = 200n;
 export const OFFLINE_BARCODE_REFILL_THRESHOLD = 20n;
@@ -376,6 +384,12 @@ export class PosDevicesService {
     }
 
     const headers = req?.headers || {};
+    const platformRaw = headers['x-client-platform'] || headers['X-Client-Platform'];
+    // 405a: Navegadores web no se bloquean por revocación de dispositivo al cambiar de sucursal
+    if (isWebClientPlatform(platformRaw ? String(platformRaw) : null)) {
+      return;
+    }
+
     const deviceIdRaw = headers['x-device-id'] || headers['X-Device-Id'];
     const deviceId = deviceIdRaw ? String(deviceIdRaw).trim() : null;
     if (!deviceId) {
@@ -395,6 +409,7 @@ export class PosDevicesService {
         deviceId,
         businessId: { in: businessIdsToCheck },
         status: PosDeviceStatus.REVOKED,
+        category: { not: 'WEB' },
       },
       select: { id: true, businessId: true, deviceId: true },
     });
@@ -1161,7 +1176,10 @@ export class PosDevicesService {
   }
 
   /**
-   * 165a - Registro de dispositivo web (roles CAJERO, ENCARGADO, SUPERADMIN).
+   * 165a / 405a - Registro informativo de navegador web (roles CAJERO, ENCARGADO, SUPERADMIN).
+   * - Ya no limita la cantidad de navegadores cuando maxWebDevices es null o >= 1.
+   * - maxWebDevices <= 0 (o webBillingEnabled = false / webAdminEnabled = false) sigue bloqueando con 403 WEB_BILLING_DISABLED.
+   * - Un navegador previamente revocado o sin secreto previo se reactiva como registro informativo sin bloquear.
    */
   async registerWebDevice(
     dto: RegisterWebDeviceDto,
@@ -1176,9 +1194,16 @@ export class PosDevicesService {
           productType: BusinessProductType.POS,
         },
       },
+      include: {
+        business: { select: { accountType: true } },
+      },
     });
 
-    if (!posSub || posSub.status !== BusinessProductStatus.ACTIVE || !posSub.webBillingEnabled) {
+    const isPosSubActive = isNonBillingAccountType(posSub?.business?.accountType)
+      ? isSubscriptionActiveForNonBilling(posSub)
+      : posSub?.status === BusinessProductStatus.ACTIVE;
+
+    if (!isWebBillingAllowedForSub(posSub, isPosSubActive)) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
@@ -1202,49 +1227,22 @@ export class PosDevicesService {
     });
 
     if (existingDevice) {
-      if (existingDevice.status === PosDeviceStatus.REVOKED) {
-        this.logger.warn(`[registerWebDevice] Dispositivo web revocado: ${dto.deviceId} en businessId=${businessId}`);
-        await this.auditService.record({
-          businessId,
-          userId: user.id,
-          userRole: user.role,
-          action: 'WEB_DEVICE_BLOCKED_REVOKED',
-          entityType: 'PosDevice',
-          entityId: existingDevice.id,
-          reason: `Intento de registro con dispositivo web revocado (${dto.deviceId})`,
-          ipAddress,
-        });
+      let returnedSecret: string | undefined;
+      let nextSecretHash: string | undefined;
 
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'DEVICE_REVOKED',
-          message: 'Este dispositivo ha sido revocado. Contacta al administrador para reactivarlo.',
-        });
+      const providedHash = secretHeader
+        ? crypto.createHash('sha256').update(String(secretHeader).trim()).digest('hex')
+        : null;
+      const secretMatches = Boolean(
+        providedHash && existingDevice.secretHash && providedHash === existingDevice.secretHash,
+      );
+
+      if (!secretMatches || existingDevice.status !== PosDeviceStatus.ACTIVE) {
+        const freshSecret = crypto.randomBytes(32).toString('hex');
+        returnedSecret = freshSecret;
+        nextSecretHash = crypto.createHash('sha256').update(freshSecret).digest('hex');
       }
 
-      // Dispositivo existente ACTIVE: exigir el secreto
-      if (!secretHeader) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'DEVICE_INVALID',
-          message: 'Secreto del dispositivo requerido para actualizar dispositivo existente',
-        });
-      }
-
-      const providedHash = crypto.createHash('sha256').update(String(secretHeader).trim()).digest('hex');
-      if (!existingDevice.secretHash || providedHash !== existingDevice.secretHash) {
-        this.logger.warn(`[registerWebDevice] Secreto incorrecto para deviceId: ${dto.deviceId}`);
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'DEVICE_INVALID',
-          message: 'El secreto del dispositivo es inválido o no coincide',
-        });
-      }
-
-      // Si coincide: actualizar lastSeenAt, userAgent, ipAddress y userId (sin gastar un lugar nuevo)
       const updated = await this.prisma.posDevice.update({
         where: { id: existingDevice.id },
         data: {
@@ -1252,6 +1250,10 @@ export class PosDevicesService {
           userId: user.id,
           lastUserId: user.id,
           category: 'WEB',
+          platform: 'web',
+          status: PosDeviceStatus.ACTIVE,
+          archivedAt: null,
+          ...(nextSecretHash ? { secretHash: nextSecretHash } : {}),
           ...(dto.name && { name: dto.name.trim() }),
           ...(userAgent && { userAgent }),
           ...(ipAddress && { ipAddress }),
@@ -1265,50 +1267,17 @@ export class PosDevicesService {
         action: 'WEB_DEVICE_UPDATED',
         entityType: 'PosDevice',
         entityId: updated.id,
-        reason: 'Dispositivo web reactivado/actualizado con secreto válido',
+        reason: 'Registro informativo de navegador web actualizado',
         ipAddress,
       });
 
       const { secretHash: _, ...safeDevice } = updated;
-      return { success: true, device: safeDevice };
+      return returnedSecret
+        ? { success: true, device: safeDevice, secret: returnedSecret }
+        : { success: true, device: safeDevice };
     }
 
-    // Dispositivo nuevo: verificar límite maxWebDevices
-    const activeWebDevices = await this.prisma.posDevice.count({
-      where: {
-        businessId,
-        status: PosDeviceStatus.ACTIVE,
-        category: 'WEB',
-      },
-    });
-
-    if (posSub.maxWebDevices !== null && activeWebDevices >= posSub.maxWebDevices) {
-      this.logger.warn(
-        `[registerWebDevice] Límite de dispositivos web alcanzado para businessId=${businessId}: ${activeWebDevices}/${posSub.maxWebDevices}`,
-      );
-
-      await this.auditService.record({
-        businessId,
-        userId: user.id,
-        userRole: user.role,
-        action: 'WEB_DEVICE_LIMIT_EXCEEDED',
-        entityType: 'PosDevice',
-        reason: `Intento de registrar dispositivo web '${dto.deviceId}' excediendo límite (${activeWebDevices}/${posSub.maxWebDevices})`,
-        before: { activeWebDevices, maxWebDevices: posSub.maxWebDevices },
-        ipAddress,
-      });
-
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'Forbidden',
-        code: 'WEB_DEVICE_LIMIT_REACHED',
-        message: `Límite de dispositivos web alcanzado (${activeWebDevices}/${posSub.maxWebDevices}).`,
-        maxWebDevices: posSub.maxWebDevices,
-        activeWebDevices,
-      });
-    }
-
-    // Generar secreto aleatorio de 256 bits y guardar solo su hash SHA-256
+    // 405a: Navegadores sin límite cuando web billing está habilitado (maxWebDevices null o >= 1).
     const secret = crypto.randomBytes(32).toString('hex');
     const secretHash = crypto.createHash('sha256').update(secret).digest('hex');
 
@@ -1347,7 +1316,7 @@ export class PosDevicesService {
     });
 
     this.logger.log(
-      `[registerWebDevice] Dispositivo web registrado: id=${newDevice.id} deviceId=${dto.deviceId} en businessId=${businessId}`,
+      `[registerWebDevice] Navegador web registrado (informativo): id=${newDevice.id} deviceId=${dto.deviceId} en businessId=${businessId}`,
     );
 
     const { secretHash: _, ...safeDevice } = newDevice;
@@ -1437,9 +1406,16 @@ export class PosDevicesService {
           productType: BusinessProductType.POS,
         },
       },
+      include: {
+        business: { select: { accountType: true } },
+      },
     });
 
-    const enabled = !!(posSub && posSub.status === BusinessProductStatus.ACTIVE && posSub.webBillingEnabled);
+    const isPosSubActive = isNonBillingAccountType(posSub?.business?.accountType)
+      ? isSubscriptionActiveForNonBilling(posSub)
+      : posSub?.status === BusinessProductStatus.ACTIVE;
+
+    const enabled = isWebBillingAllowedForSub(posSub, isPosSubActive);
     const maxWebDevices = posSub?.maxWebDevices ?? null;
 
     const activeWebDevices = await this.prisma.posDevice.count({
@@ -1450,10 +1426,16 @@ export class PosDevicesService {
       },
     });
 
+    // 405a: Solo cuenta la caja web abierta del propio usuario (nunca desktop ni de otros usuarios)
     const openShift = await this.prisma.cashRegister.findFirst({
-      where: { businessId, cashierId: userId, status: 'OPEN' },
-    }) || await this.prisma.cashRegister.findFirst({
-      where: { businessId, status: 'OPEN' },
+      where: {
+        businessId,
+        cashierId: userId,
+        status: 'OPEN',
+        registerSource: 'WEB',
+      },
+      select: { id: true },
+      orderBy: { openedAt: 'desc' },
     });
 
     const webAdminEnabled = (posSub as any)?.webAdminEnabled ?? true;

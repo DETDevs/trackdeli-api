@@ -101,6 +101,7 @@ export class UsersService {
         ...(dto.name !== undefined && { name: dto.name }),
         ...(dto.phone !== undefined && { phone: dto.phone }),
         ...(dto.isActive !== undefined && { isActive: dto.isActive }),
+        ...(dto.isActive === false && { tokenVersion: { increment: 1 } }),
       },
     });
 
@@ -137,7 +138,10 @@ export class UsersService {
 
     const updatedUser = await this.prisma.user.update({
       where: { id },
-      data: { isActive: false },
+      data: {
+        isActive: false,
+        tokenVersion: { increment: 1 },
+      },
     });
 
     try {

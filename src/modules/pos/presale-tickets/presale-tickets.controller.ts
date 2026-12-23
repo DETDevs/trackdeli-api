@@ -24,6 +24,7 @@ import { CreatePresaleTicketDto } from './dto/create-presale-ticket.dto';
 import { UpdatePresaleItemsDto } from './dto/update-presale-items.dto';
 import { ChargePresaleTicketDto } from './dto/charge-presale-ticket.dto';
 import { CancelPresaleTicketDto } from './dto/cancel-presale-ticket.dto';
+import { isWebClientPlatform } from '../cash-register/cash-register-platform.util';
 
 @Controller('pos/presale-tickets')
 @UseGuards(JwtAuthGuard, RolesGuard, PosGuard)
@@ -133,13 +134,17 @@ export class PresaleTicketsController {
     @Query('businessId') qBid?: string,
     @Headers('x-channel') channel?: string,
     @Headers('x-device-id') deviceId?: string,
+    @Headers('x-client-platform') clientPlatform?: string,
   ) {
     const businessId = resolveBusinessId(user, qBid);
+    // 405a (Corrección #7): Aplicar regla web SOLO si X-Client-Platform empieza con "web".
+    // Si falta el encabezado, comportarse exactamente igual que hoy (desktops viejos).
+    const effectiveChannel = isWebClientPlatform(clientPlatform) ? 'WEB' : channel;
     return this.service.charge(
       businessId,
       id,
       user,
-      { channel, deviceId },
+      { channel: effectiveChannel, deviceId, platform: clientPlatform },
       dto,
     );
   }

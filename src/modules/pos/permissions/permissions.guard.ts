@@ -87,6 +87,15 @@ export class PosPermissionsGuard implements CanActivate {
       return true;
     }
 
+    // 405a (Decisión #3): En POST /pos/cash-register/:id/close (NO force-close), permitir al CAJERO
+    // llegar al servicio para que valide que es SU propia caja web vieja (si no lo es, responde 403).
+    if (user.role === UserRole.CAJERO && action === PosAction.CIERRE_TURNO_OTRO) {
+      const routePath = String(request.route?.path || '');
+      if (routePath === ':id/close' || routePath.endsWith('/:id/close')) {
+        return true;
+      }
+    }
+
     const allowed = this.permissionsService.can(user.role, action, policies);
 
     if (!allowed) {

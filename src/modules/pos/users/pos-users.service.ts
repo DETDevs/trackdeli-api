@@ -317,7 +317,10 @@ export class PosUsersService {
 
     const updated = await this.prisma.user.update({
       where: { id },
-      data: { isActive: false },
+      data: {
+        isActive: false,
+        tokenVersion: { increment: 1 },
+      },
       select: { id: true, name: true, email: true, phone: true, role: true, isActive: true, createdAt: true }
     });
     try {

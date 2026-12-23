@@ -140,7 +140,8 @@ export class SalesController {
     @Query("businessId") qBid?: string,
   ) {
     const deviceId = (req.headers['x-device-id'] || req.headers['X-Device-Id'] || null)?.toString().trim() || undefined;
-    return this.service.voidSale(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId, req?.userPermissions);
+    const clientPlatform = (req.headers['x-client-platform'] || req.headers['X-Client-Platform'] || '').toString().trim() || undefined;
+    return this.service.voidSale(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId, req?.userPermissions, clientPlatform);
   }
 
   @Post(":id/cancel")
@@ -156,10 +157,11 @@ export class SalesController {
     @Query("businessId") qBid?: string,
   ) {
     const deviceId = (req.headers['x-device-id'] || req.headers['X-Device-Id'] || null)?.toString().trim() || undefined;
+    const clientPlatform = (req.headers['x-client-platform'] || req.headers['X-Client-Platform'] || '').toString().trim() || undefined;
     return this.service.voidSale(id, resolveBusinessId(user, qBid), user.sub, user.role, {
       reason: dto.reason || 'Cancelación de venta',
       approvalToken: dto.approvalToken,
-    }, deviceId, req?.userPermissions);
+    }, deviceId, req?.userPermissions, clientPlatform);
   }
 
   @Post(":id/returns")
@@ -175,7 +177,8 @@ export class SalesController {
     @Query("businessId") qBid?: string,
   ) {
     const deviceId = (req.headers['x-device-id'] || req.headers['X-Device-Id'] || null)?.toString().trim() || undefined;
-    return this.service.createReturn(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId, req?.userPermissions);
+    const clientPlatform = (req.headers['x-client-platform'] || req.headers['X-Client-Platform'] || '').toString().trim() || undefined;
+    return this.service.createReturn(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId, req?.userPermissions, clientPlatform);
   }
 
   @Patch(":id/tip")

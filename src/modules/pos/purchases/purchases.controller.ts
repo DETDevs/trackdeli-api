@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -125,8 +126,13 @@ export class PurchasesController {
     @Body() dto: CreatePurchaseDto,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-client-platform') clientPlatform?: string,
   ) {
-    return this.service.create(dto, resolveBusinessId(user, qBid), user.sub);
+    return this.service.create(dto, resolveBusinessId(user, qBid), user.sub, {
+      deviceId,
+      clientPlatform,
+    });
   }
 
   @Get(':id/revisions')

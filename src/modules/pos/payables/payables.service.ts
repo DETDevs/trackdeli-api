@@ -17,6 +17,10 @@ import {
   formatDateInTimezone,
   parseLocalDateToUtc,
 } from '../../../common/utils/date.util';
+import {
+  isWebClientPlatform,
+  NON_WEB_REGISTER_SOURCE_WHERE,
+} from '../cash-register/cash-register-platform.util';
 
 @Injectable()
 export class PayablesService {
@@ -265,6 +269,7 @@ export class PayablesService {
     dto: CreatePayablePaymentDto,
     businessId: string,
     userId: string,
+    clientInfo?: { deviceId?: string; clientPlatform?: string },
   ) {
     if (dto.amount <= 0) {
       throw new BadRequestException({
@@ -326,16 +331,50 @@ export class PayablesService {
           });
         }
 
-        const openShift = await tx.cashRegister.findFirst({
-          where: { businessId, cashierId: userId, status: 'OPEN' },
-          orderBy: { openedAt: 'desc' },
-        });
+        const isWeb = isWebClientPlatform(clientInfo?.clientPlatform);
+        const cleanDeviceId = clientInfo?.deviceId?.trim() || null;
+        let openShift: any = null;
+
+        if (isWeb) {
+          openShift = await tx.cashRegister.findFirst({
+            where: {
+              businessId,
+              cashierId: userId,
+              status: 'OPEN',
+              registerSource: 'WEB',
+            },
+            orderBy: { openedAt: 'desc' },
+          });
+        } else {
+          if (cleanDeviceId) {
+            openShift = await tx.cashRegister.findFirst({
+              where: {
+                businessId,
+                deviceId: cleanDeviceId,
+                status: 'OPEN',
+                ...NON_WEB_REGISTER_SOURCE_WHERE,
+              },
+              orderBy: { openedAt: 'desc' },
+            });
+          }
+          if (!openShift) {
+            openShift = await tx.cashRegister.findFirst({
+              where: {
+                businessId,
+                cashierId: userId,
+                status: 'OPEN',
+                ...NON_WEB_REGISTER_SOURCE_WHERE,
+              },
+              orderBy: { openedAt: 'desc' },
+            });
+          }
+        }
 
         if (!openShift) {
           throw new ConflictException({
             statusCode: 409,
             error: 'Conflict',
-            code: 'NO_OPEN_CASH_REGISTER',
+            code: isWeb ? 'NO_OPEN_SHIFT' : 'NO_OPEN_CASH_REGISTER',
             message: 'No hay un turno de caja abierto para el usuario actual para descontar el abono de la gaveta.',
           });
         }

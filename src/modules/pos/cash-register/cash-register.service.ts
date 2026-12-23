@@ -15,6 +15,10 @@ import { PushService } from '../push/push.service';
 import { PushCategory } from '../push/push.constants';
 import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
 import { parsePresaleReservedComponents } from '../../../common/utils/recipe.util';
+import {
+  isWebClientPlatform,
+  NON_WEB_REGISTER_SOURCE_WHERE,
+} from './cash-register-platform.util';
 
 @Injectable()
 export class CashRegisterService {
@@ -388,8 +392,20 @@ export class CashRegisterService {
   }
 
   private isWebPlatform(clientPlatform?: string | null): boolean {
-    if (!clientPlatform) return false;
-    return clientPlatform.trim().toLowerCase().startsWith('web');
+    return isWebClientPlatform(clientPlatform);
+  }
+
+  private formatOtherOpenWebRegisters(registers: any[]) {
+    return (registers || []).map((r) => ({
+      id: r.id,
+      openedAt: r.openedAt,
+      openingCash: Number(
+        new Prisma.Decimal(r.openingCash != null ? r.openingCash.toString() : 0).toDecimalPlaces(2),
+      ),
+      deviceName: r.deviceName ?? null,
+      registerSource: r.registerSource || 'WEB',
+      salesCount: r._count?.sales ?? (Array.isArray(r.sales) ? r.sales.length : 0),
+    }));
   }
 
   private resolveRegisterSource(clientPlatform?: string | null, deviceCategory?: string | null): 'WEB' | 'DESKTOP' | 'MOBILE' {
@@ -497,6 +513,10 @@ export class CashRegisterService {
         deviceId: reg.deviceId ?? null,
         deviceName: reg.deviceName ?? null,
         registerSource: reg.registerSource || 'DESKTOP',
+        ...(reg.alreadyOpen !== undefined ? { alreadyOpen: Boolean(reg.alreadyOpen) } : {}),
+        ...(Array.isArray(reg.otherOpenWebRegisters)
+          ? { otherOpenWebRegisters: reg.otherOpenWebRegisters }
+          : {}),
         byMethodAndBank: obfuscateByMethodAndBank(reg.byMethodAndBank),
 
         // 235a: Fondo inicial visible con su valor real para el cajero en sus turnos
@@ -570,9 +590,11 @@ export class CashRegisterService {
       _count: { select: { sales: true } },
     };
 
+    let otherOpenWebRegisters: ReturnType<typeof this.formatOtherOpenWebRegisters> | undefined;
+
     if (isWeb) {
       if (cashierId) {
-        register = await this.prisma.cashRegister.findFirst({
+        const openWebRegisters = await this.prisma.cashRegister.findMany({
           where: {
             businessId,
             cashierId,
@@ -582,18 +604,9 @@ export class CashRegisterService {
           include: fullInclude,
           orderBy: { openedAt: "desc" },
         });
-
-        // Si el usuario tiene turno web abierto y entra desde otro navegador (otro deviceId), re-asociar
-        if (register && cleanDeviceId && register.deviceId !== cleanDeviceId) {
-          const newDeviceName = this.buildWebRegisterName(register.cashier?.name);
-          register = await this.prisma.cashRegister.update({
-            where: { id: register.id },
-            data: {
-              deviceId: cleanDeviceId,
-              deviceName: newDeviceName,
-            },
-            include: fullInclude,
-          });
+        register = openWebRegisters[0] ?? null;
+        if (register) {
+          otherOpenWebRegisters = this.formatOtherOpenWebRegisters(openWebRegisters.slice(1));
         }
       }
     } else if (cleanDeviceId) {
@@ -602,7 +615,7 @@ export class CashRegisterService {
           businessId,
           deviceId: cleanDeviceId,
           status: "OPEN",
-          registerSource: { not: "WEB" },
+          ...NON_WEB_REGISTER_SOURCE_WHERE,
         },
         include: fullInclude,
         orderBy: { openedAt: "desc" },
@@ -616,7 +629,7 @@ export class CashRegisterService {
             cashierId,
             deviceId: null,
             status: "OPEN",
-            registerSource: { not: "WEB" },
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
           },
           orderBy: { openedAt: "desc" },
         });
@@ -636,16 +649,25 @@ export class CashRegisterService {
         }
       }
     } else if (cashierId) {
-      // Sin X-Device-Id ni plataforma web explícita: busca por usuario
+      // Sin X-Device-Id ni plataforma web explícita (desktop viejo): busca por usuario excluyendo cajas WEB (incluye NULL)
       register = await this.prisma.cashRegister.findFirst({
-        where: { businessId, cashierId, status: "OPEN" },
+        where: {
+          businessId,
+          cashierId,
+          status: "OPEN",
+          ...NON_WEB_REGISTER_SOURCE_WHERE,
+        },
         include: fullInclude,
         orderBy: { openedAt: "desc" },
       });
     }
 
     if (!register) return null;
-    return this.obfuscateRegister(this.formatRegister(register), businessId, userRole, cashierId, cleanDeviceId);
+    const formatted = this.formatRegister(register);
+    if (isWeb) {
+      formatted.otherOpenWebRegisters = otherOpenWebRegisters ?? [];
+    }
+    return this.obfuscateRegister(formatted, businessId, userRole, cashierId, cleanDeviceId);
   }
 
   async findAll(businessId: string, userRole?: string, userId?: string) {
@@ -684,26 +706,40 @@ export class CashRegisterService {
     const openingCash = Number(dto.openingCash ?? dto.initialAmount ?? dto.amount ?? 0);
 
     if (isWeb) {
-      const createdWeb = await this.prisma.$transaction(async (tx) => {
+      const webOpenInclude = {
+        cashier: { select: { id: true, name: true } },
+        discrepancyAuthorizer: { select: { id: true, name: true, role: true } },
+        movements: true,
+        tips: true,
+        sales: {
+          orderBy: { createdAt: "desc" as const },
+          include: { payments: true, returns: { include: { items: true } } },
+        },
+        _count: { select: { sales: true } },
+      };
+
+      const webResult = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${businessId}:web_shift:${cashierId}`}))`;
 
-        const existingWebOpen = await tx.cashRegister.findFirst({
+        const existingWebOpenList = await tx.cashRegister.findMany({
           where: {
             businessId,
             cashierId,
             status: "OPEN",
             registerSource: "WEB",
           },
+          include: webOpenInclude,
           orderBy: { openedAt: "desc" },
         });
 
-        if (existingWebOpen) {
-          throw new BadRequestException({
-            statusCode: 400,
-            code: 'WEB_REGISTER_ALREADY_OPEN',
-            message: 'Ya tenés una caja web abierta. Seguí con esa o cerrala antes de abrir otra.',
-            error: 'Bad Request',
-          });
+        // 405a (Decisión #2): Si ya tiene caja web abierta, devolver la más reciente con alreadyOpen: true
+        // (sin modificar su fondo ni crear movimientos) e informar las adicionales en otherOpenWebRegisters.
+        if (existingWebOpenList.length > 0) {
+          return {
+            register: existingWebOpenList[0],
+            alreadyOpen: true,
+            otherOpenWebRegisters: this.formatOtherOpenWebRegisters(existingWebOpenList.slice(1)),
+          };
         }
 
         const cashierUser = await tx.user.findUnique({
@@ -716,7 +752,7 @@ export class CashRegisterService {
           `[open][WEB] cashier=${cashierId} businessId=${businessId} deviceId=${cleanDeviceId} deviceName="${webDeviceName}" openingCash=${openingCash}`,
         );
 
-        return tx.cashRegister.create({
+        const created = await tx.cashRegister.create({
           data: {
             businessId,
             cashierId,
@@ -727,18 +763,23 @@ export class CashRegisterService {
             deviceName: webDeviceName,
             registerSource: "WEB",
           },
-          include: {
-            cashier: { select: { id: true, name: true } },
-            discrepancyAuthorizer: { select: { id: true, name: true, role: true } },
-            movements: true,
-            tips: true,
-            sales: { include: { payments: true, returns: { include: { items: true } } } },
-          },
+          include: webOpenInclude,
         });
+
+        return {
+          register: created,
+          alreadyOpen: false,
+          otherOpenWebRegisters: [] as ReturnType<typeof this.formatOtherOpenWebRegisters>,
+        };
       });
 
+      const formattedWeb = {
+        ...this.formatRegister(webResult.register),
+        alreadyOpen: webResult.alreadyOpen,
+        otherOpenWebRegisters: webResult.otherOpenWebRegisters,
+      };
       return this.obfuscateRegister(
-        this.formatRegister(createdWeb),
+        formattedWeb,
         businessId,
         userRole,
         cashierId,
@@ -763,7 +804,7 @@ export class CashRegisterService {
           businessId,
           deviceId: cleanDeviceId,
           status: "OPEN",
-          registerSource: { not: "WEB" },
+          ...NON_WEB_REGISTER_SOURCE_WHERE,
         },
       });
       if (openOnDevice) {
@@ -782,7 +823,7 @@ export class CashRegisterService {
           cashierId,
           deviceId: null,
           status: "OPEN",
-          registerSource: { not: "WEB" },
+          ...NON_WEB_REGISTER_SOURCE_WHERE,
         },
         include: {
           cashier: { select: { id: true, name: true } },
@@ -812,9 +853,14 @@ export class CashRegisterService {
         return this.obfuscateRegister(this.formatRegister(adopted), businessId, userRole, cashierId, cleanDeviceId ?? undefined);
       }
     } else {
-      // Sin X-Device-Id: validación por usuario
+      // Sin X-Device-Id (desktop viejo): validación por usuario excluyendo cajas WEB (incluye NULL)
       const existing = await this.prisma.cashRegister.findFirst({
-        where: { businessId, cashierId, status: "OPEN" },
+        where: {
+          businessId,
+          cashierId,
+          status: "OPEN",
+          ...NON_WEB_REGISTER_SOURCE_WHERE,
+        },
       });
       if (existing) {
         throw new BadRequestException("Ya tienes una caja abierta. Ciérrala antes de abrir una nueva.");
@@ -853,6 +899,7 @@ export class CashRegisterService {
     userRole?: string,
     deviceId?: string,
     clientPlatform?: string,
+    options?: { isForceClose?: boolean; userPermissions?: any },
   ) {
     const cleanDeviceId = (deviceId || dto.deviceId || '').trim() || null;
     const isWeb = this.isWebPlatform(clientPlatform);
@@ -870,49 +917,87 @@ export class CashRegisterService {
     };
 
     if (isExplicitTarget) {
-      if (isWeb) {
-        if (userRole !== UserRole.ENCARGADO && userRole !== UserRole.SUPERADMIN) {
-          throw new ForbiddenException('Solo el encargado puede cerrar un turno desde esta ruta');
-        }
-
-        const hasExplicitCash =
-          (dto.closingCash !== undefined && dto.closingCash !== null) ||
-          (dto.actualAmount !== undefined && dto.actualAmount !== null) ||
-          (dto.amount !== undefined && dto.amount !== null) ||
-          typeof (dto as any).counted === 'number' ||
-          (dto.counted && dto.counted.CASH !== undefined && dto.counted.CASH !== null) ||
-          Boolean(
-            (dto.denominations && dto.denominations.length > 0) ||
-              (dto.counted?.denominations && dto.counted.denominations.length > 0),
-          );
-
-        if (!hasExplicitCash) {
-          throw new BadRequestException({
-            statusCode: 400,
-            code: 'CLOSING_CASH_REQUIRED',
-            message: 'Debés ingresar el efectivo contado para cerrar el turno.',
-            error: 'Bad Request',
-          });
-        }
-
-        const rawReason = (dto.reason || dto.discrepancyNote || dto.notes || '').trim();
-        if (rawReason.length < 5) {
-          throw new BadRequestException({
-            statusCode: 400,
-            code: 'REASON_REQUIRED',
-            message: 'El motivo es obligatorio y debe tener al menos 5 caracteres.',
-            error: 'Bad Request',
-          });
-        }
-        if (!dto.reason) {
-          dto.reason = rawReason;
-        }
-      }
-
       register = await this.prisma.cashRegister.findFirst({
         where: { id: registerId!, businessId, status: "OPEN" },
         include: closeInclude,
       });
+
+      if (!register) {
+        if (userRole !== UserRole.ENCARGADO && userRole !== UserRole.SUPERADMIN) {
+          // Verificar si intentó apuntar a otra caja existente (no propia o no web) o ya cerrada
+          const anyReg = await this.prisma.cashRegister.findFirst({
+            where: { id: registerId!, businessId },
+            select: { cashierId: true, registerSource: true },
+          });
+          if (anyReg && (anyReg.cashierId !== cashierId || anyReg.registerSource !== 'WEB')) {
+            throw new ForbiddenException('Solo el encargado puede cerrar el turno de otra caja');
+          }
+        }
+        throw new NotFoundException("Caja no encontrada o ya cerrada");
+      }
+
+      // 405a (Decisión #3): El propio usuario (incluso CAJERO) puede cerrar SU propia caja web vieja
+      // por POST /:id/close con las mismas reglas que /close (cierre a ciegas, reconteo y descuadre).
+      const isOwnWebRegister = Boolean(
+        cashierId &&
+          register.cashierId === cashierId &&
+          register.registerSource === 'WEB' &&
+          !options?.isForceClose,
+      );
+
+      if (!isOwnWebRegister) {
+        if (userRole !== UserRole.ENCARGADO && userRole !== UserRole.SUPERADMIN) {
+          throw new ForbiddenException('Solo el encargado puede cerrar el turno de otra caja');
+        }
+
+        // Respetar 400b: si un override explícito rebajó cash_register debajo de EDIT, bloquear cierre de otra caja
+        const cashOverride = options?.userPermissions?.enabled
+          ? options.userPermissions.overrides?.modules?.cash_register
+          : undefined;
+        if (cashOverride && cashOverride !== 'EDIT') {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: 'MODULE_PERMISSION_DENIED',
+            message: 'No tenés permiso para cerrar el turno de otra caja.',
+          });
+        }
+
+        if (isWeb) {
+          const hasExplicitCash =
+            (dto.closingCash !== undefined && dto.closingCash !== null) ||
+            (dto.actualAmount !== undefined && dto.actualAmount !== null) ||
+            (dto.amount !== undefined && dto.amount !== null) ||
+            typeof (dto as any).counted === 'number' ||
+            (dto.counted && dto.counted.CASH !== undefined && dto.counted.CASH !== null) ||
+            Boolean(
+              (dto.denominations && dto.denominations.length > 0) ||
+                (dto.counted?.denominations && dto.counted.denominations.length > 0),
+            );
+
+          if (!hasExplicitCash) {
+            throw new BadRequestException({
+              statusCode: 400,
+              code: 'CLOSING_CASH_REQUIRED',
+              message: 'Debés ingresar el efectivo contado para cerrar el turno.',
+              error: 'Bad Request',
+            });
+          }
+
+          const rawReason = (dto.reason || dto.discrepancyNote || dto.notes || '').trim();
+          if (rawReason.length < 5) {
+            throw new BadRequestException({
+              statusCode: 400,
+              code: 'REASON_REQUIRED',
+              message: 'El motivo es obligatorio y debe tener al menos 5 caracteres.',
+              error: 'Bad Request',
+            });
+          }
+          if (!dto.reason) {
+            dto.reason = rawReason;
+          }
+        }
+      }
     } else if (isWeb) {
       if (cashierId) {
         register = await this.prisma.cashRegister.findFirst({
@@ -925,18 +1010,6 @@ export class CashRegisterService {
           include: closeInclude,
           orderBy: { openedAt: "desc" },
         });
-
-        if (register && cleanDeviceId && register.deviceId !== cleanDeviceId) {
-          const newDeviceName = this.buildWebRegisterName(register.cashier?.name);
-          register = await this.prisma.cashRegister.update({
-            where: { id: register.id },
-            data: {
-              deviceId: cleanDeviceId,
-              deviceName: newDeviceName,
-            },
-            include: closeInclude,
-          });
-        }
       }
     } else {
       if (cleanDeviceId) {
@@ -945,7 +1018,7 @@ export class CashRegisterService {
             businessId,
             deviceId: cleanDeviceId,
             status: "OPEN",
-            registerSource: { not: "WEB" },
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
           },
           include: closeInclude,
           orderBy: { openedAt: "desc" },
@@ -959,7 +1032,7 @@ export class CashRegisterService {
               cashierId,
               deviceId: null,
               status: "OPEN",
-              registerSource: { not: "WEB" },
+              ...NON_WEB_REGISTER_SOURCE_WHERE,
             },
             include: closeInclude,
             orderBy: { openedAt: "desc" },
@@ -967,7 +1040,12 @@ export class CashRegisterService {
         }
       } else {
         register = await this.prisma.cashRegister.findFirst({
-          where: { businessId, ...(cashierId ? { cashierId } : {}), status: "OPEN" },
+          where: {
+            businessId,
+            ...(cashierId ? { cashierId } : {}),
+            status: "OPEN",
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
+          },
           include: closeInclude,
           orderBy: { openedAt: "desc" },
         });
@@ -984,7 +1062,13 @@ export class CashRegisterService {
             : 'Solo el encargado puede cerrar el turno de otro usuario',
         );
       }
-      if (!isWeb && cleanDeviceId && register.deviceId && register.deviceId !== cleanDeviceId) {
+      if (
+        !isWeb &&
+        register.registerSource !== 'WEB' &&
+        cleanDeviceId &&
+        register.deviceId &&
+        register.deviceId !== cleanDeviceId
+      ) {
         throw new ForbiddenException('Los cajeros solo pueden cerrar el turno de su propia computadora');
       }
     }
@@ -1493,23 +1577,6 @@ export class CashRegisterService {
         where: { id: registerId, businessId, status: "OPEN" },
         include: { cashier: { select: { id: true, name: true } } },
       });
-      if (
-        isWeb &&
-        register &&
-        register.cashierId === userId &&
-        register.registerSource === 'WEB' &&
-        cleanDeviceId &&
-        register.deviceId !== cleanDeviceId
-      ) {
-        register = await this.prisma.cashRegister.update({
-          where: { id: register.id },
-          data: {
-            deviceId: cleanDeviceId,
-            deviceName: this.buildWebRegisterName(register.cashier?.name),
-          },
-          include: { cashier: { select: { id: true, name: true } } },
-        });
-      }
     } else if (isWeb) {
       register = await this.prisma.cashRegister.findFirst({
         where: {
@@ -1521,16 +1588,6 @@ export class CashRegisterService {
         include: { cashier: { select: { id: true, name: true } } },
         orderBy: { openedAt: "desc" },
       });
-      if (register && cleanDeviceId && register.deviceId !== cleanDeviceId) {
-        register = await this.prisma.cashRegister.update({
-          where: { id: register.id },
-          data: {
-            deviceId: cleanDeviceId,
-            deviceName: this.buildWebRegisterName(register.cashier?.name),
-          },
-          include: { cashier: { select: { id: true, name: true } } },
-        });
-      }
     } else {
       if (cleanDeviceId) {
         register = await this.prisma.cashRegister.findFirst({
@@ -1538,7 +1595,7 @@ export class CashRegisterService {
             businessId,
             deviceId: cleanDeviceId,
             status: "OPEN",
-            registerSource: { not: "WEB" },
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
           },
           orderBy: { openedAt: "desc" },
         });
@@ -1549,16 +1606,26 @@ export class CashRegisterService {
             businessId,
             cashierId: userId,
             status: "OPEN",
-            ...(cleanDeviceId ? { registerSource: { not: "WEB" } } : {}),
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
           },
           orderBy: { openedAt: "desc" },
         });
       }
     }
 
-    if (!register) throw new NotFoundException("No hay una caja abierta para registrar movimientos");
+    if (!register) {
+      if (isWeb) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'NO_OPEN_SHIFT',
+          message: 'No hay una caja web abierta para registrar movimientos.',
+        });
+      }
+      throw new NotFoundException("No hay una caja abierta para registrar movimientos");
+    }
 
-    if (isWeb && isTargetingOther && register.cashierId !== userId) {
+    if (isWeb && isTargetingOther && (register.cashierId !== userId || register.registerSource !== 'WEB')) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',
@@ -1822,7 +1889,7 @@ export class CashRegisterService {
             cashierId: userId,
             deviceId: cleanDeviceId,
             status: 'OPEN',
-            registerSource: { not: 'WEB' },
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
           },
           orderBy: { openedAt: 'desc' },
         });
@@ -1833,6 +1900,7 @@ export class CashRegisterService {
             businessId,
             cashierId: userId,
             status: 'OPEN',
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
           },
           orderBy: { openedAt: 'desc' },
         });
@@ -2106,13 +2174,23 @@ export class CashRegisterService {
       const cleanDeviceId = deviceId?.trim() || null;
       if (cleanDeviceId) {
         register = await this.prisma.cashRegister.findFirst({
-          where: { businessId, deviceId: cleanDeviceId, status: "OPEN" },
+          where: {
+            businessId,
+            deviceId: cleanDeviceId,
+            status: "OPEN",
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
+          },
           orderBy: { openedAt: "desc" },
         });
       }
       if (!register) {
         register = await this.prisma.cashRegister.findFirst({
-          where: { businessId, cashierId: userId, status: "OPEN" },
+          where: {
+            businessId,
+            cashierId: userId,
+            status: "OPEN",
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
+          },
           orderBy: { openedAt: "desc" },
         });
       }

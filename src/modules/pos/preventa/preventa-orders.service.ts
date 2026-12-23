@@ -12,6 +12,10 @@ import { BusinessProductsService } from '../../business-products/business-produc
 import { PushService } from '../push/push.service';
 import { PushCategory } from '../push/push.constants';
 import { SalesService } from '../sales/sales.service';
+import {
+  isWebClientPlatform,
+  NON_WEB_REGISTER_SOURCE_WHERE,
+} from '../cash-register/cash-register-platform.util';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { PreventaCustomersService } from './preventa-customers.service';
 import { formatBreakdownLabel } from './preventa-unit.util';
@@ -2001,6 +2005,7 @@ export class PreventaOrdersService {
     orderId: string,
     dto: DeliverPreorderDto,
     user: JwtPayload,
+    clientInfo?: { deviceId?: string; clientPlatform?: string },
   ) {
     const cleanReqId = dto?.clientRequestId?.trim() || null;
 
@@ -2169,7 +2174,9 @@ export class PreventaOrdersService {
           'CONTADO'
         ).toUpperCase() as 'CONTADO' | 'CREDITO';
 
-        // Verificar turno abierto del usuario que registra la entrega
+        // Verificar turno abierto del usuario que registra la entrega (405a: separar web vs desktop solo si X-Client-Platform empieza con web)
+        const isWeb = isWebClientPlatform(clientInfo?.clientPlatform);
+        const cleanDeviceId = clientInfo?.deviceId?.trim() || null;
         let openShift: { id: string } | null = null;
         if (dto?.cashRegisterId) {
           openShift = await tx.cashRegister.findFirst({
@@ -2178,19 +2185,46 @@ export class PreventaOrdersService {
               businessId,
               cashierId: user.sub,
               status: 'OPEN',
+              ...(isWeb ? { registerSource: 'WEB' } : NON_WEB_REGISTER_SOURCE_WHERE),
             },
             select: { id: true },
           });
-        } else {
+        } else if (isWeb) {
           openShift = await tx.cashRegister.findFirst({
             where: {
               businessId,
               cashierId: user.sub,
               status: 'OPEN',
+              registerSource: 'WEB',
             },
             select: { id: true },
             orderBy: { openedAt: 'desc' },
           });
+        } else {
+          if (cleanDeviceId) {
+            openShift = await tx.cashRegister.findFirst({
+              where: {
+                businessId,
+                deviceId: cleanDeviceId,
+                status: 'OPEN',
+                ...NON_WEB_REGISTER_SOURCE_WHERE,
+              },
+              select: { id: true },
+              orderBy: { openedAt: 'desc' },
+            });
+          }
+          if (!openShift) {
+            openShift = await tx.cashRegister.findFirst({
+              where: {
+                businessId,
+                cashierId: user.sub,
+                status: 'OPEN',
+                ...NON_WEB_REGISTER_SOURCE_WHERE,
+              },
+              select: { id: true },
+              orderBy: { openedAt: 'desc' },
+            });
+          }
         }
 
         if (paymentCondition === 'CONTADO') {
@@ -2347,7 +2381,11 @@ export class PreventaOrdersService {
             businessId,
             user.sub,
             user.role,
-            undefined,
+            {
+              channel: isWeb ? 'WEB' : 'DESKTOP',
+              deviceId: cleanDeviceId,
+              platform: clientInfo?.clientPlatform,
+            },
             tx,
             {
               allowFixedPrices: true,

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, Query, UseGuards, BadRequestException, ForbiddenException, UseInterceptors } from "@nestjs/common";
+import { Body, Controller, Get, Headers, Param, Post, Query, Req, UseGuards, BadRequestException, ForbiddenException, UseInterceptors } from "@nestjs/common";
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard";
 import { IdempotencyInterceptor } from "../idempotency/idempotency.interceptor";
 import { PosGuard } from "../../../common/guards/pos.guard";
@@ -95,6 +95,7 @@ export class CashRegisterController {
       openedAt: current?.openedAt ?? null,
       cashierName: current?.cashier?.name ?? current?.openedBy?.name ?? null,
       shift: current,
+      otherOpenWebRegisters: Array.isArray(current?.otherOpenWebRegisters) ? current.otherOpenWebRegisters : [],
     };
   }
 
@@ -120,7 +121,7 @@ export class CashRegisterController {
   }
 
   @Post("close")
-  @UseGuards(WebBillingGuard)
+  // 405a (Corrección #8): Sin WebBillingGuard — cerrar una caja abierta siempre se permite aunque el negocio ya no tenga cobro web.
   @UseInterceptors(IdempotencyInterceptor)
   @RequirePermission({
     anyOf: [
@@ -141,22 +142,30 @@ export class CashRegisterController {
   }
 
   @Post(":id/close")
+  // 405a (Decisión #3 y Corrección #8): Sin WebBillingGuard. El CAJERO puede cerrar SU propia caja web vieja;
+  // cualquier otra caja exige ENCARGADO/SUPERADMIN (validado en CashRegisterService.close).
   @UseInterceptors(IdempotencyInterceptor)
-  @RequirePermission('cash_register', 'EDIT')
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'EDIT' },
+      { module: 'pos', level: 'EDIT' },
+    ],
+  })
   @RequirePosAction(PosAction.CIERRE_TURNO_OTRO)
   close(
     @Param("id") id: string,
     @Body() dto: CloseCashRegisterDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: any,
     @Query("businessId") qBid?: string,
     @Headers("x-device-id") hDeviceId?: string,
     @Headers("x-client-platform") hPlatform?: string,
   ) {
-    if (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN) {
-      throw new ForbiddenException('Solo el encargado puede cerrar el turno de otra caja');
-    }
     const deviceId = (hDeviceId || dto.deviceId || '').trim() || undefined;
-    return this.service.close(id, dto, resolveBusinessId(user, qBid), user.sub, user.role, deviceId, hPlatform);
+    return this.service.close(id, dto, resolveBusinessId(user, qBid), user.sub, user.role, deviceId, hPlatform, {
+      isForceClose: false,
+      userPermissions: req?.userPermissions,
+    });
   }
 
   @Post(":id/force-close")
@@ -168,6 +177,7 @@ export class CashRegisterController {
     @Param("id") id: string,
     @Body() dto: CloseCashRegisterDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: any,
     @Query("businessId") qBid?: string,
     @Headers("x-device-id") hDeviceId?: string,
     @Headers("x-client-platform") hPlatform?: string,
@@ -183,7 +193,10 @@ export class CashRegisterController {
       });
     }
     const deviceId = (hDeviceId || dto.deviceId || '').trim() || undefined;
-    return this.service.close(id, dto, resolveBusinessId(user, qBid), user.sub, user.role, deviceId, hPlatform);
+    return this.service.close(id, dto, resolveBusinessId(user, qBid), user.sub, user.role, deviceId, hPlatform, {
+      isForceClose: true,
+      userPermissions: req?.userPermissions,
+    });
   }
 
   @Post("movements")

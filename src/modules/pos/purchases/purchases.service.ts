@@ -26,6 +26,10 @@ import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
 import { PreviewPriceSuggestionsDto } from './dto/preview-price-suggestions.dto';
+import {
+  isWebClientPlatform,
+  NON_WEB_REGISTER_SOURCE_WHERE,
+} from '../cash-register/cash-register-platform.util';
 import { PackagingSuggestionDto } from './dto/packaging-suggestion.dto';
 import { PackagingLevelInputDto } from './dto/create-purchase.dto';
 import { normalizePurchaseInvoiceNumber } from './purchase-invoice.util';
@@ -255,7 +259,12 @@ export class PurchasesService {
     private readonly sharedCatalogService: SharedCatalogService,
   ) {}
 
-  async create(dto: CreatePurchaseDto, businessId: string, userId: string) {
+  async create(
+    dto: CreatePurchaseDto,
+    businessId: string,
+    userId: string,
+    clientInfo?: { deviceId?: string; clientPlatform?: string },
+  ) {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException({
         statusCode: 400,
@@ -385,14 +394,49 @@ export class PurchasesService {
     const txOutput = await this.prisma.$transaction(async (tx) => {
       let openShift: any = null;
       if (isCredit && deductFromShift && downPaymentDec.gt(0) && downPaymentMethod === PosPaymentMethod.EFECTIVO) {
-        openShift = await tx.cashRegister.findFirst({
-          where: { businessId, cashierId: userId, status: 'OPEN' },
-        });
+        const isWeb = isWebClientPlatform(clientInfo?.clientPlatform);
+        const cleanDeviceId = clientInfo?.deviceId?.trim() || null;
+
+        if (isWeb) {
+          openShift = await tx.cashRegister.findFirst({
+            where: {
+              businessId,
+              cashierId: userId,
+              status: 'OPEN',
+              registerSource: 'WEB',
+            },
+            orderBy: { openedAt: 'desc' },
+          });
+        } else {
+          if (cleanDeviceId) {
+            openShift = await tx.cashRegister.findFirst({
+              where: {
+                businessId,
+                deviceId: cleanDeviceId,
+                status: 'OPEN',
+                ...NON_WEB_REGISTER_SOURCE_WHERE,
+              },
+              orderBy: { openedAt: 'desc' },
+            });
+          }
+          if (!openShift) {
+            openShift = await tx.cashRegister.findFirst({
+              where: {
+                businessId,
+                cashierId: userId,
+                status: 'OPEN',
+                ...NON_WEB_REGISTER_SOURCE_WHERE,
+              },
+              orderBy: { openedAt: 'desc' },
+            });
+          }
+        }
+
         if (!openShift) {
           throw new ConflictException({
             statusCode: 409,
             error: 'Conflict',
-            code: 'NO_OPEN_CASH_SHIFT',
+            code: isWeb ? 'NO_OPEN_SHIFT' : 'NO_OPEN_CASH_SHIFT',
             message: 'No hay un turno de caja abierto para registrar la salida de efectivo del anticipo.',
           });
         }
