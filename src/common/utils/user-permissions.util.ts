@@ -51,6 +51,7 @@ export interface ResolvedUserPermissions {
   enabled: boolean;
   modules: ModulePermissionsMap;
   flags: SensitiveFlagsMap;
+  overrides: UserPermissionOverrides;
   version: number;
 }
 
@@ -409,6 +410,7 @@ export function resolveUserPermissionsContextFromRow(params: {
         enabled: false,
         modules: { ...template.modules },
         flags: policyAwareFlags,
+        overrides: { modules: {}, flags: {} },
         version: 0,
       },
     };
@@ -426,6 +428,7 @@ export function resolveUserPermissionsContextFromRow(params: {
         enabled: true,
         modules: { ...template.modules },
         flags: policyAwareFlags,
+        overrides: { modules: {}, flags: {} },
         version: 1,
       },
     };
@@ -466,6 +469,10 @@ export function resolveUserPermissionsContextFromRow(params: {
       enabled: true,
       modules,
       flags,
+      overrides: {
+        modules: { ...overrides.modules },
+        flags: { ...overrides.flags },
+      },
       version: Math.max(1, Number(row.permissionsVersion ?? 1)),
     },
   };
