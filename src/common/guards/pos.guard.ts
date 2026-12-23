@@ -271,7 +271,7 @@ export class PosGuard implements CanActivate {
       }
     }
 
-    if (user.role === UserRole.VENDEDOR) {
+    if (user.role === UserRole.VENDEDOR && request.modulePermissionGranted !== true) {
       const rawPath =
         request.path ||
         (request.originalUrl ? request.originalUrl.split('?')[0] : (request.url ? request.url.split('?')[0] : ''));

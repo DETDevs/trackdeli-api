@@ -521,6 +521,9 @@ model Business {
   contactNotes                 String?                 @map("contact_notes") @db.Text
   // 383b - lastActivityAt = última conexión autenticada, no última acción del usuario
   lastActivityAt               DateTime?
+  // 400a - Permisos por usuario (opt-in por negocio desde Superadmin, apagado por defecto)
+  userPermissionsEnabled       Boolean                 @default(false)
+  userModulePermissions        UserModulePermission[]
 
   @@index([accountType])
   @@index([lastActivityAt])
@@ -687,6 +690,9 @@ model User {
   resolvedWarrantyDamagedUnits PosWarrantyDamagedUnit[] @relation("WarrantyDamagedResolvedBy")
   receivedTransfers            StockTransfer[]     @relation("TransferReceivedBy")
   cancelledTransfers           StockTransfer[]     @relation("TransferCancelledBy")
+  // 400a - Excepciones de permisos por módulo y sucursal
+  modulePermissions            UserModulePermission[] @relation("UserModulePermissionsTarget")
+  modulePermissionsUpdated     UserModulePermission[] @relation("UserModulePermissionsUpdater")
 
   @@map("users")
 }
@@ -4764,4 +4770,25 @@ model AiInvoiceScan {
   @@index([businessId, createdAt])
   @@index([businessId, status, createdAt])
   @@map("pos_ai_invoice_scans")
+}
+
+// 400a - Excepciones de permisos por usuario y sucursal (el rol sigue siendo la plantilla)
+model UserModulePermission {
+  id                 String   @id @default(uuid())
+  userId             String
+  businessId         String
+  moduleOverrides    Json     @default("{}")
+  flagOverrides      Json     @default("{}")
+  permissionsVersion Int      @default(1)
+  updatedById        String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  user      User     @relation("UserModulePermissionsTarget", fields: [userId], references: [id], onDelete: Cascade)
+  business  Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  updatedBy User?    @relation("UserModulePermissionsUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@unique([userId, businessId])
+  @@index([businessId])
+  @@map("user_module_permissions")
 }

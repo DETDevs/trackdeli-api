@@ -31,7 +31,11 @@ export class BackofficeGuard implements CanActivate {
       });
     }
 
-    if (user.role !== UserRole.ENCARGADO && user.role !== UserRole.SUPERADMIN) {
+    if (
+      user.role !== UserRole.ENCARGADO &&
+      user.role !== UserRole.SUPERADMIN &&
+      request.modulePermissionGranted !== true
+    ) {
       throw new ForbiddenException({
         statusCode: 403,
         error: 'Forbidden',

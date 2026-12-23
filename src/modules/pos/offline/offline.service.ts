@@ -25,7 +25,10 @@ import { BusinessProductsService } from "../../business-products/business-produc
 import { BusinessProductType } from "@prisma/client";
 import { calculateSaleTotals, RawSaleItemCalculationInput } from "../sales/utils/sale-calculation.util";
 import { PosPaymentMethod, Prisma, ProductFieldDataType, UserRole } from "@prisma/client";
-import { isCostHiddenRole } from "../../../common/utils/user-hierarchy.util";
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+} from "../../../common/utils/user-permissions.util";
 import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
 import {
   buildRecipeBreakdown,
@@ -1404,8 +1407,13 @@ export class OfflineService {
     };
   }
 
-  async getCatalogSnapshot(businessId: string, since?: string, userRole?: UserRole | string) {
-    const hideCost = isCostHiddenRole(userRole);
+  async getCatalogSnapshot(
+    businessId: string,
+    since?: string,
+    userRole?: UserRole | string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
+    const hideCost = !canUserViewCosts(userPermissions, userRole);
     const [categories, products, business, activeFieldsWithOptions, presentationAgg, soldAggs] = await Promise.all([
       this.prisma.category.findMany({
         where: { businessId, isActive: true },
@@ -1864,7 +1872,9 @@ export class OfflineService {
           unit: p.unit || 'UND',
           baseUnitName: (p as any).baseUnitName?.trim() || 'Unidad',
           presentations: Array.isArray(rawPresentations)
-            ? rawPresentations.map((pr: any) => formatPresentation(pr, userRole, stockNum))
+            ? rawPresentations.map((pr: any) =>
+                formatPresentation(pr, userRole, stockNum, userPermissions),
+              )
             : [],
           trackInventory: p.trackStock,
           isRecipe,

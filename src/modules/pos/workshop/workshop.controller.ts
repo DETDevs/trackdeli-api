@@ -13,6 +13,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { WorkshopService } from './workshop.service';
@@ -21,6 +22,7 @@ import { UpdateWorkshopCustomerDto } from './dto/update-workshop-customer.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('pos', 'VIEW')
 @Controller('pos/workshop')
 export class WorkshopController {
   constructor(private readonly service: WorkshopService) {}
@@ -79,6 +81,7 @@ export class WorkshopController {
    * Corrige descripción, placa (revalidando unicidad) y cliente. Solo ENCARGADO y SUPERADMIN.
    */
   @Patch('vehicles/:id')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   updateVehicle(
     @Param('id') id: string,
@@ -148,6 +151,7 @@ export class WorkshopController {
    * Corrige nombre y teléfono de un cliente. Solo ENCARGADO y SUPERADMIN.
    */
   @Patch('customers/:id')
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   updateCustomer(
     @Param('id') id: string,

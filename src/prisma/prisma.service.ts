@@ -2504,6 +2504,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePurchasePackagingLevelsSchema();
       await this.ensureSupplierInvoiceTaxMemorySchema();
       await this.ensureUserTokenVersionSchema();
+      await this.ensureUserModulePermissionsSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10519,6 +10520,57 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 398a - Columnas users.tokenVersion y users.passwordChangedAt sincronizadas',
+        );
+      },
+    );
+  }
+
+  /**
+   * 400a — Permisos por usuario (opt-in por negocio) y tabla de excepciones por usuario/sucursal:
+   * DDL idempotente con withAdvisoryLock(340036):
+   * - businesses."userPermissionsEnabled" BOOLEAN NOT NULL DEFAULT false
+   * - user_module_permissions (única por userId + businessId)
+   */
+  private async ensureUserModulePermissionsSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340036,
+      'ensureUserModulePermissionsSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "businesses"
+          ADD COLUMN IF NOT EXISTS "userPermissionsEnabled" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "user_module_permissions" (
+            "id" TEXT NOT NULL,
+            "userId" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "moduleOverrides" JSONB NOT NULL DEFAULT '{}'::jsonb,
+            "flagOverrides" JSONB NOT NULL DEFAULT '{}'::jsonb,
+            "permissionsVersion" INTEGER NOT NULL DEFAULT 1,
+            "updatedById" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT "user_module_permissions_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "user_module_permissions_userId_fkey" FOREIGN KEY ("userId") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "user_module_permissions_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "user_module_permissions_updatedById_fkey" FOREIGN KEY ("updatedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "user_module_permissions_userId_businessId_key"
+          ON "user_module_permissions"("userId", "businessId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "user_module_permissions_businessId_idx"
+          ON "user_module_permissions"("businessId");
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 400a - Columna businesses.userPermissionsEnabled y tabla user_module_permissions sincronizadas',
         );
       },
     );

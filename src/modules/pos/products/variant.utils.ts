@@ -1,5 +1,8 @@
 import { BadRequestException } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+} from '../../../common/utils/user-permissions.util';
 
 /** Mensaje y código estándar al intentar operar con un producto padre de variantes. */
 export function assertNotVariantParent(
@@ -76,17 +79,20 @@ export function canonicalVariantKey(
   );
 }
 
-/** Indica si el rol tiene permiso para ver costos de variantes/productos. */
-export function canViewVariantCost(userRole?: string): boolean {
-  return (
-    userRole !== UserRole.CAJERO &&
-    userRole !== UserRole.WAITER &&
-    userRole !== UserRole.VENDEDOR
-  );
+/** Indica si el usuario tiene permiso para ver costos de variantes/productos. */
+export function canViewVariantCost(
+  userRole?: string,
+  userPermissions?: ResolvedUserPermissionsContext,
+): boolean {
+  return canUserViewCosts(userPermissions, userRole);
 }
 
 /** Resumen de variante incluido en el listado agrupado (?groupVariants=true). */
-export function formatVariantSummary(variant: any, userRole?: string) {
+export function formatVariantSummary(
+  variant: any,
+  userRole?: string,
+  userPermissions?: ResolvedUserPermissionsContext,
+) {
   const variantValues =
     variant.variantValues &&
     typeof variant.variantValues === 'object' &&
@@ -99,7 +105,7 @@ export function formatVariantSummary(variant: any, userRole?: string) {
     name: variant.name,
     variantValues,
     price: Number(variant.price),
-    ...(canViewVariantCost(userRole)
+    ...(canViewVariantCost(userRole, userPermissions)
       ? { cost: variant.cost != null ? Number(variant.cost) : null }
       : {}),
     stock: variant.stock != null ? Number(variant.stock) : 0,
@@ -111,9 +117,13 @@ export function formatVariantSummary(variant: any, userRole?: string) {
 }
 
 /** Detalle completo de variante devuelto por los endpoints /pos/products/:id/variants. */
-export function formatVariantDetail(variant: any, userRole?: string) {
+export function formatVariantDetail(
+  variant: any,
+  userRole?: string,
+  userPermissions?: ResolvedUserPermissionsContext,
+) {
   return {
-    ...formatVariantSummary(variant, userRole),
+    ...formatVariantSummary(variant, userRole, userPermissions),
     parentProductId: variant.parentProductId ?? null,
     unit: variant.unit || 'UND',
     minStock: variant.minStock != null ? Number(variant.minStock) : 0,

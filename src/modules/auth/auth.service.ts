@@ -22,6 +22,7 @@ import {
   resolveBranchAccess as resolveBranchAccessHelper,
   ResolvedBranchAccess,
 } from '../../common/utils/branch-access.util';
+import { resolveUserPermissions } from '../../common/utils/user-permissions.util';
 
 export type { ResolvedBranchAccess };
 
@@ -428,6 +429,7 @@ export class AuthService {
         cobrosVertical,
         cobrosMultiUnitEnabled,
         cobrosUnits,
+        userPermissionsEnabled: Boolean((b as any).userPermissionsEnabled),
         taxId: b.taxId ?? null,
         billing_anchor_day: billing.billing_anchor_day,
         current_period_start: billing.current_period_start,
@@ -611,7 +613,17 @@ export class AuthService {
       }
     }
 
-    const branches = await this.getUserBranches(user);
+    const [branches, permissions] = await Promise.all([
+      this.getUserBranches(user),
+      resolveUserPermissions(this.prisma, {
+        userId: user.id,
+        role: loginAccess.effectiveRole,
+        businessId: activeBusinessId || user.businessId,
+        isOrgOwner: loginAccess.isOrgOwner,
+        businessEnabled:
+          businessData != null ? Boolean(businessData.userPermissionsEnabled) : undefined,
+      }),
+    ]);
 
     return {
       accessToken: tokens.accessToken,
@@ -635,6 +647,7 @@ export class AuthService {
         business: businessData,
         salonProfile,
         salonLabels,
+        permissions,
       },
       branches,
       trial: trialData,
@@ -963,7 +976,17 @@ export class AuthService {
       salonLabels = bRes.salonLabels;
     }
 
-    const branches = await this.getUserBranches(user);
+    const [branches, permissions] = await Promise.all([
+      this.getUserBranches(user),
+      resolveUserPermissions(this.prisma, {
+        userId: user.id,
+        role: pinAccess.effectiveRole,
+        businessId: activeBusinessId,
+        isOrgOwner: pinAccess.isOrgOwner,
+        businessEnabled:
+          businessData != null ? Boolean(businessData.userPermissionsEnabled) : undefined,
+      }),
+    ]);
 
     return {
       accessToken: tokens.accessToken,
@@ -987,6 +1010,7 @@ export class AuthService {
         business: businessData,
         salonProfile,
         salonLabels,
+        permissions,
       },
       branches,
       trial: trialData,
@@ -1132,7 +1156,17 @@ export class AuthService {
       salonLabels = bRes.salonLabels;
     }
 
-    const branches = await this.getUserBranches(user);
+    const [branches, permissions] = await Promise.all([
+      this.getUserBranches(user),
+      resolveUserPermissions(this.prisma, {
+        userId: user.id,
+        role: access.effectiveRole,
+        businessId: targetBusinessId,
+        isOrgOwner: access.isOrgOwner,
+        businessEnabled:
+          businessData != null ? Boolean(businessData.userPermissionsEnabled) : undefined,
+      }),
+    ]);
 
     return {
       accessToken: tokens.accessToken,
@@ -1156,6 +1190,7 @@ export class AuthService {
         business: businessData,
         salonProfile,
         salonLabels,
+        permissions,
       },
       branches,
       trial: trialData,
@@ -1513,7 +1548,17 @@ export class AuthService {
         }
       }
 
-      const branches = await this.getUserBranches(user);
+      const [branches, permissions] = await Promise.all([
+        this.getUserBranches(user),
+        resolveUserPermissions(this.prisma, {
+          userId: user.id,
+          role: refreshAccess.effectiveRole,
+          businessId: activeBusinessId || user.businessId,
+          isOrgOwner: refreshAccess.isOrgOwner,
+          businessEnabled:
+            businessData != null ? Boolean(businessData.userPermissionsEnabled) : undefined,
+        }),
+      ]);
 
       return {
         accessToken: tokens.accessToken,
@@ -1537,6 +1582,7 @@ export class AuthService {
           business: businessData,
           salonProfile,
           salonLabels,
+          permissions,
         },
         branches,
         trial: trialData,
@@ -1712,7 +1758,17 @@ export class AuthService {
       }
     }
 
-    const branches = await this.getUserBranches(updatedUser);
+    const [branches, permissions] = await Promise.all([
+      this.getUserBranches(updatedUser),
+      resolveUserPermissions(this.prisma, {
+        userId: updatedUser.id,
+        role: access.effectiveRole,
+        businessId: activeBusinessId || updatedUser.businessId,
+        isOrgOwner: access.isOrgOwner,
+        businessEnabled:
+          businessData != null ? Boolean(businessData.userPermissionsEnabled) : undefined,
+      }),
+    ]);
 
     this.logger.log(
       `[changePassword] OK userId=${updatedUser.id} tokenVersion=${updatedUser.tokenVersion}`,
@@ -1741,6 +1797,7 @@ export class AuthService {
         business: businessData,
         salonProfile,
         salonLabels,
+        permissions,
       },
       branches,
       trial: trialData,
@@ -1820,7 +1877,17 @@ export class AuthService {
       }
     }
 
-    const branches = await this.getUserBranches(user);
+    const [branches, permissions] = await Promise.all([
+      this.getUserBranches(user),
+      resolveUserPermissions(this.prisma, {
+        userId: user.id,
+        role: profileAccess.effectiveRole,
+        businessId: targetBid || user.businessId,
+        isOrgOwner: profileAccess.isOrgOwner,
+        businessEnabled:
+          businessData != null ? Boolean(businessData.userPermissionsEnabled) : undefined,
+      }),
+    ]);
 
     return {
       ...user,
@@ -1832,6 +1899,7 @@ export class AuthService {
       salonLabels,
       business: businessData,
       branches,
+      permissions,
     };
   }
 

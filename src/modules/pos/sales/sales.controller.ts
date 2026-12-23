@@ -9,6 +9,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from "../../../common/decorators/current-user.decorator";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from "../pos.utils";
 import { SalesService } from "./sales.service";
@@ -35,8 +36,15 @@ export class SalesController {
   constructor(private readonly service: SalesService) {}
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   findAll(
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query("businessId") qBid?: string,
     @Query("from") from?: string,
     @Query("to") to?: string,
@@ -70,11 +78,13 @@ export class SalesController {
         pedidosYaSettlementStatus,
       },
       user.role,
+      req?.userPermissions,
     );
   }
 
   @Post("preview")
   @HttpCode(HttpStatus.OK)
+  @RequirePermission('pos', 'EDIT')
   @RequirePosAction(PosAction.VENDER_COBRAR)
   preview(
     @Body() dto: PreviewSaleDto,
@@ -86,6 +96,7 @@ export class SalesController {
 
   @Post()
   @UseGuards(WebBillingGuard)
+  @RequirePermission('pos', 'EDIT')
   @RequirePosAction(PosAction.VENDER_COBRAR)
   @UseInterceptors(IdempotencyInterceptor)
   create(
@@ -97,19 +108,27 @@ export class SalesController {
     const platform = (req.headers['x-client-platform'] || req.headers['X-Client-Platform'] || '').toString().toLowerCase();
     const channel = platform.startsWith('web') ? 'WEB' : 'DESKTOP';
     const deviceId = (req.headers['x-device-id'] || req.headers['X-Device-Id'] || null)?.toString().trim() || null;
-    return this.service.create(dto, resolveBusinessId(user, qBid), user.sub, user.role, { channel, deviceId });
+    return this.service.create(dto, resolveBusinessId(user, qBid), user.sub, user.role, { channel, deviceId, userPermissions: req?.userPermissions });
   }
 
   @Get(":id")
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   findOne(
     @Param("id") id: string,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query("businessId") qBid?: string,
   ) {
-    return this.service.findOne(id, resolveBusinessId(user, qBid), user.role);
+    return this.service.findOne(id, resolveBusinessId(user, qBid), user.role, req?.userPermissions);
   }
 
   @Post(":id/void")
+  @RequirePermission('pos', 'EDIT')
   @RequirePosAction(PosAction.ANULAR_VENTA_COBRADA)
   @UseGuards(WebBillingGuard)
   @UseInterceptors(IdempotencyInterceptor)
@@ -121,10 +140,11 @@ export class SalesController {
     @Query("businessId") qBid?: string,
   ) {
     const deviceId = (req.headers['x-device-id'] || req.headers['X-Device-Id'] || null)?.toString().trim() || undefined;
-    return this.service.voidSale(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId);
+    return this.service.voidSale(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId, req?.userPermissions);
   }
 
   @Post(":id/cancel")
+  @RequirePermission('pos', 'EDIT')
   @RequirePosAction(PosAction.ANULAR_VENTA_COBRADA)
   @UseGuards(WebBillingGuard)
   @UseInterceptors(IdempotencyInterceptor)
@@ -139,10 +159,11 @@ export class SalesController {
     return this.service.voidSale(id, resolveBusinessId(user, qBid), user.sub, user.role, {
       reason: dto.reason || 'Cancelación de venta',
       approvalToken: dto.approvalToken,
-    }, deviceId);
+    }, deviceId, req?.userPermissions);
   }
 
   @Post(":id/returns")
+  @RequirePermission('pos', 'EDIT')
   @RequirePosAction(PosAction.DEVOLUCION)
   @UseGuards(WebBillingGuard)
   @UseInterceptors(IdempotencyInterceptor)
@@ -154,10 +175,11 @@ export class SalesController {
     @Query("businessId") qBid?: string,
   ) {
     const deviceId = (req.headers['x-device-id'] || req.headers['X-Device-Id'] || null)?.toString().trim() || undefined;
-    return this.service.createReturn(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId);
+    return this.service.createReturn(id, resolveBusinessId(user, qBid), user.sub, user.role, dto, deviceId, req?.userPermissions);
   }
 
   @Patch(":id/tip")
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @HttpCode(HttpStatus.OK)
   updateTip(
@@ -170,6 +192,7 @@ export class SalesController {
   }
 
   @Patch(":id/seller")
+  @RequirePermission('pos', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @HttpCode(HttpStatus.OK)
   updateSeller(
@@ -188,6 +211,12 @@ export class SalesController {
   }
 
   @Get(":id/receipt")
+  @RequirePermission({
+    anyOf: [
+      { module: 'pos', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   receipt(
     @Param("id") id: string,
     @CurrentUser() user: JwtPayload,

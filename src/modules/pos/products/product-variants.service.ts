@@ -15,6 +15,7 @@ import {
   formatVariantDetail,
   normalizeVariantText,
 } from './variant.utils';
+import { ResolvedUserPermissionsContext } from '../../../common/utils/user-permissions.util';
 
 const MAX_VARIANTS_PER_PRODUCT = 100;
 
@@ -42,6 +43,7 @@ export class ProductVariantsService {
     productId: string,
     dto: GenerateVariantsDto,
     userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     const product = await this.prisma.product.findFirst({
       where: { id: productId, businessId },
@@ -427,7 +429,7 @@ export class ProductVariantsService {
         skippedCount: combos.length - missingCombos.length,
         totalVariants: allChildren.length,
         childIds: allChildren.map((v) => v.id),
-        variants: allChildren.map((v) => formatVariantDetail(v, userRole)),
+        variants: allChildren.map((v) => formatVariantDetail(v, userRole, userPermissions)),
       };
     });
 
@@ -442,7 +444,12 @@ export class ProductVariantsService {
     return genResponse;
   }
 
-  async listByParent(businessId: string, parentId: string, userRole?: string) {
+  async listByParent(
+    businessId: string,
+    parentId: string,
+    userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
     const parent = await this.prisma.product.findFirst({
       where: { id: parentId, businessId },
       select: { id: true },
@@ -456,7 +463,7 @@ export class ProductVariantsService {
       orderBy: { name: 'asc' },
     });
 
-    return variants.map((v) => formatVariantDetail(v, userRole));
+    return variants.map((v) => formatVariantDetail(v, userRole, userPermissions));
   }
 
   async updateVariant(
@@ -465,6 +472,7 @@ export class ProductVariantsService {
     variantId: string,
     dto: UpdateVariantDto,
     userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     const variant = await this.prisma.product.findFirst({
       where: { id: variantId, businessId, parentProductId: parentId },
@@ -546,6 +554,6 @@ export class ProductVariantsService {
       await this.sharedCatalogService.replicateProductUpdate(businessId, updated.id);
     }
 
-    return formatVariantDetail(updated, userRole);
+    return formatVariantDetail(updated, userRole, userPermissions);
   }
 }

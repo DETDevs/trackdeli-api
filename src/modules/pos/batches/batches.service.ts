@@ -10,7 +10,10 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { UpdateBatchDto } from './dto/update-batch.dto';
 import { RegularizeBatchDto, RegularizeBatchMode } from './dto/regularize-batch.dto';
-import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+} from '../../../common/utils/user-permissions.util';
 import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
 import { getStockMovementTypeLabel } from '../../../common/utils/stock-movement.util';
 
@@ -1253,8 +1256,13 @@ export class BatchesService {
   /**
    * Lista los lotes de un producto.
    */
-  async getBatchesByProduct(businessId: string, productId: string, userRole?: string) {
-    const hideCost = isCostHiddenRole(userRole);
+  async getBatchesByProduct(
+    businessId: string,
+    productId: string,
+    userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
+    const hideCost = !canUserViewCosts(userPermissions, userRole);
     const product = await this.prisma.product.findFirst({
       where: { id: productId, businessId },
       select: { id: true, name: true, tracksBatches: true, stock: true },
@@ -1311,7 +1319,13 @@ export class BatchesService {
    * Agrupa en VENCIDO, CRITICO (<=30), PROXIMO (31-60), NORMAL (>60 o sin fecha).
    * Calcula valueAtRisk = SUM(quantity * cost).
    */
-  async getExpiringBatches(businessId: string, daysThreshold: number = 30) {
+  async getExpiringBatches(
+    businessId: string,
+    daysThreshold: number = 30,
+    userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
+    const hideCost = !canUserViewCosts(userPermissions, userRole);
     const batches = await this.prisma.productBatch.findMany({
       where: {
         businessId,
@@ -1384,26 +1398,42 @@ export class BatchesService {
       totalUnits = round3(totalUnits + qty);
       totalValueAtRisk = round2(totalValueAtRisk + val);
 
+      const sanitizedProduct =
+        hideCost && b.product
+          ? (() => {
+              const { cost: _c, ...restProd } = b.product as any;
+              return restProd;
+            })()
+          : b.product;
+
       items.push({
         id: b.id,
         batchNumber: b.batchNumber,
         expiryDate: b.expiryDate,
         expiryDateYmd: this.extractDateYmd(b.expiryDate),
         quantity: qty,
-        unitCost,
-        valueAtRisk: val,
+        ...(hideCost ? {} : { unitCost, valueAtRisk: val }),
         daysRemaining,
         status,
-        product: b.product,
+        product: sanitizedProduct,
       });
     }
 
+    const finalSummary = hideCost
+      ? {
+          vencidos: { count: summary.vencidos.count, units: summary.vencidos.units },
+          criticos: { count: summary.criticos.count, units: summary.criticos.units },
+          proximos: { count: summary.proximos.count, units: summary.proximos.units },
+          normales: { count: summary.normales.count, units: summary.normales.units },
+        }
+      : summary;
+
     return {
       thresholdDays: daysThreshold,
-      summary,
+      summary: finalSummary,
       totalBatches: items.length,
       totalUnits,
-      totalValueAtRisk,
+      ...(hideCost ? {} : { totalValueAtRisk }),
       items,
     };
   }

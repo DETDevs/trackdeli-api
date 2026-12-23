@@ -14,6 +14,7 @@ import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { SkipWebAdminAccess } from '../../../common/decorators/skip-web-admin-access.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -26,11 +27,13 @@ import { ReorderSalonZonesDto } from './dto/reorder-salon-zones.dto';
 @SkipMembershipCheck()
 @SkipWebAdminAccess()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('pos', 'EDIT')
 @Controller('pos/salon/zones')
 export class SalonZonesController {
   constructor(private readonly service: SalonZonesService) {}
 
   @Get()
+  @RequirePermission('pos', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.WAITER)
   findAll(
     @CurrentUser() user: JwtPayload,

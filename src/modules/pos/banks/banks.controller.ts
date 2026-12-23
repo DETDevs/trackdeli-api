@@ -16,6 +16,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { BanksService } from './banks.service';
@@ -24,12 +25,20 @@ import { UpdateBankDto } from './dto/update-bank.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, RolesGuard)
+@RequirePermission('expenses_finances', 'EDIT')
 @Controller(['pos/banks', 'businesses/me/banks'])
 export class BanksController {
   constructor(private readonly service: BanksService) {}
 
   @Get()
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
+  @RequirePermission({
+    anyOf: [
+      { module: 'expenses_finances', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'settings', level: 'VIEW' },
+    ],
+  })
   findAll(
     @CurrentUser() user: JwtPayload,
     @Query('includeInactive') includeInactive?: string | boolean,
@@ -44,6 +53,13 @@ export class BanksController {
 
   @Get(':id')
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
+  @RequirePermission({
+    anyOf: [
+      { module: 'expenses_finances', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'settings', level: 'VIEW' },
+    ],
+  })
   findOne(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,

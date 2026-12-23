@@ -10,16 +10,31 @@ import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { CreatePresentationDto } from './dto/create-presentation.dto';
 import { UpdatePresentationDto } from './dto/update-presentation.dto';
 import { round3 } from './product-unit.util';
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+} from '../../../common/utils/user-permissions.util';
 
 export const MAX_ACTIVE_PRESENTATIONS_PER_PRODUCT = 5;
 export const MAX_SELLABLE_PRESENTATIONS_PER_PRODUCT = 5;
 export const MAX_TOTAL_PRESENTATIONS_PER_PRODUCT = 8;
 
-export function canSeePresentationCost(userRole?: string): boolean {
+export function canSeePresentationCost(
+  userRole?: string,
+  userPermissions?: ResolvedUserPermissionsContext,
+): boolean {
+  if (userPermissions?.enabled && userPermissions.overrides.flags.viewCosts !== undefined) {
+    return canUserViewCosts(userPermissions, userRole);
+  }
   return !userRole || userRole === UserRole.ENCARGADO || userRole === UserRole.SUPERADMIN;
 }
 
-export function formatPresentation(p: any, userRole?: string, productStock?: number | null) {
+export function formatPresentation(
+  p: any,
+  userRole?: string,
+  productStock?: number | null,
+  userPermissions?: ResolvedUserPermissionsContext,
+) {
   if (!p) return null;
   const factorNum = p.factor != null ? Number(p.factor) : 1;
   const formatted: Record<string, any> = {
@@ -55,7 +70,7 @@ export function formatPresentation(p: any, userRole?: string, productStock?: num
         : 0;
   }
 
-  if (canSeePresentationCost(userRole)) {
+  if (canSeePresentationCost(userRole, userPermissions)) {
     formatted.cost = p.cost != null ? Number(p.cost) : null;
   }
 
@@ -157,6 +172,7 @@ export class ProductPresentationsService {
     includeInactive = false,
     userRole?: string,
     includePurchaseOnly = false,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     const product = await this.prisma.product.findFirst({
       where: { id: productId, businessId },
@@ -182,7 +198,7 @@ export class ProductPresentationsService {
     });
 
     const productStock = Number(product.stock ?? 0);
-    return rows.map((p) => formatPresentation(p, userRole, productStock));
+    return rows.map((p) => formatPresentation(p, userRole, productStock, userPermissions));
   }
 
   async create(businessId: string, productId: string, dto: CreatePresentationDto) {

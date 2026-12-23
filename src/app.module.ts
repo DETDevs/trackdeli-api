@@ -31,7 +31,9 @@ import { CobrosModule } from './modules/cobros/cobros.module';
 import { ClientVersionGuard } from './modules/client-version/client-version.guard';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
+import { ModulePermissionsGuard } from './common/guards/module-permissions.guard';
 import { RolesGuard } from './common/guards/roles.guard';
+import { UserPermissionsCacheModule } from './common/permissions/user-permissions-cache.module';
 import { MembershipGuard } from './common/guards/membership.guard';
 import { HealthController } from './health.controller';
 
@@ -168,6 +170,7 @@ if (isRedisOn) {
       },
     ]),
     PrismaModule,
+    UserPermissionsCacheModule,
     AuthModule,
     UsersModule,
     BusinessesModule,
@@ -204,6 +207,10 @@ if (isRedisOn) {
     {
       provide: APP_GUARD,
       useClass: JwtAuthGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: ModulePermissionsGuard,
     },
     {
       provide: APP_GUARD,

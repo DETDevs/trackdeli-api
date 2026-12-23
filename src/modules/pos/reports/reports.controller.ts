@@ -1,4 +1,4 @@
-import { BadRequestException, Controller, Get, Query, Res, UseGuards } from "@nestjs/common";
+import { BadRequestException, Controller, Get, Query, Req, Res, UseGuards } from "@nestjs/common";
 import { Response } from "express";
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard";
 import { PosGuard } from "../../../common/guards/pos.guard";
@@ -8,6 +8,8 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from "../../../common/decorators/current-user.decorator";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
 import { Roles } from "../../../common/decorators/roles.decorator";
+import { RequirePermission } from "../../../common/decorators/require-permission.decorator";
+import { canUserViewCosts } from "../../../common/utils/user-permissions.util";
 import { UserRole } from "@prisma/client";
 import { resolveBusinessId } from "../pos.utils";
 import { ReportsService } from "./reports.service";
@@ -15,6 +17,7 @@ import { BatchesService } from "../batches/batches.service";
 
 @SkipMembershipCheck()
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+@RequirePermission("reports", "VIEW")
 @UseGuards(JwtAuthGuard, PosGuard, RolesGuard)
 @Controller(["pos/reports", "reports"])
 export class ReportsController {
@@ -67,8 +70,17 @@ export class ReportsController {
     @Query("limit") limit?: string,
     @Query("channel") channel?: string,
     @Query("businessId") qBid?: string,
+    @Req() req?: any,
   ) {
-    return this.service.getTopProducts(resolveBusinessId(user, qBid), period, from, to, limit ? +limit : 10, channel);
+    return this.service.getTopProducts(
+      resolveBusinessId(user, qBid),
+      period,
+      from,
+      to,
+      limit ? +limit : 10,
+      channel,
+      !canUserViewCosts(req?.userPermissions, user.role),
+    );
   }
 
   /**
@@ -91,6 +103,7 @@ export class ReportsController {
     @Query("groupBy") groupBy?: string,
     @Query("format") format?: string,
     @Query("businessId") qBid?: string,
+    @Req() req?: any,
   ) {
     const baseBusinessId = resolveBusinessId(user, qBid);
     const targetBusinessId = await this.service.resolveProductsSoldBusinessId(
@@ -109,7 +122,8 @@ export class ReportsController {
       });
     }
 
-    const queryParams = { period, from, to, categoryId, sellerId, sortBy, groupBy };
+    const hideCosts = !canUserViewCosts(req?.userPermissions, user.role);
+    const queryParams = { period, from, to, categoryId, sellerId, sortBy, groupBy, hideCosts };
 
     const buildContentDisposition = (fname: string) => {
       const ascii = fname
@@ -165,6 +179,10 @@ export class ReportsController {
    */
   @Get("inventory-value")
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission({
+    anyOf: [{ module: "reports", level: "VIEW" }],
+    requireFlag: "viewCosts",
+  })
   async inventoryValue(
     @CurrentUser() user: JwtPayload,
     @Res() res: Response,
@@ -274,6 +292,10 @@ export class ReportsController {
   }
 
   @Get("profit/summary")
+  @RequirePermission({
+    anyOf: [{ module: "reports", level: "VIEW" }],
+    requireFlag: "viewCosts",
+  })
   profitSummary(
     @CurrentUser() user: JwtPayload,
     @Query("period") period?: string,
@@ -292,6 +314,10 @@ export class ReportsController {
   }
 
   @Get("profit/products")
+  @RequirePermission({
+    anyOf: [{ module: "reports", level: "VIEW" }],
+    requireFlag: "viewCosts",
+  })
   profitProducts(
     @CurrentUser() user: JwtPayload,
     @Query("period") period?: string,
@@ -323,6 +349,10 @@ export class ReportsController {
   }
 
   @Get("profit")
+  @RequirePermission({
+    anyOf: [{ module: "reports", level: "VIEW" }],
+    requireFlag: "viewCosts",
+  })
   profit(
     @CurrentUser() user: JwtPayload,
     @Query("period") period?: string,
@@ -342,6 +372,10 @@ export class ReportsController {
 
   @UseGuards(CarteraCobroGuard)
   @Get("income-statement")
+  @RequirePermission({
+    anyOf: [{ module: "reports", level: "VIEW" }],
+    requireFlag: "viewCosts",
+  })
   incomeStatement(
     @CurrentUser() user: JwtPayload,
     @Query("period") period?: string,
@@ -456,6 +490,10 @@ export class ReportsController {
    * Mermas por vencimiento del periodo con cálculo de pérdida.
    */
   @Get("expired-loss")
+  @RequirePermission({
+    anyOf: [{ module: "reports", level: "VIEW" }],
+    requireFlag: "viewCosts",
+  })
   expiredLoss(
     @CurrentUser() user: JwtPayload,
     @Query("from") from?: string,
@@ -467,6 +505,12 @@ export class ReportsController {
 
   @Get("sales-by-seller")
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
+  @RequirePermission({
+    anyOf: [
+      { module: "reports", level: "VIEW" },
+      { module: "pos", level: "VIEW", allowRoles: [UserRole.VENDEDOR] },
+    ],
+  })
   async salesBySeller(
     @CurrentUser() user: JwtPayload,
     @Query("period") period?: string,

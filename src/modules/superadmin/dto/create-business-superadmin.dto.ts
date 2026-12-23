@@ -359,6 +359,10 @@ export class CreateBusinessSuperAdminDto {
   warrantiesEnabled?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  userPermissionsEnabled?: boolean;
+
+  @IsOptional()
   @IsIn(['CONTINUE_ORIGINAL', 'RESTART', 'NONE'], {
     message:
       'La política de reemplazo de garantía debe ser CONTINUE_ORIGINAL, RESTART o NONE.',

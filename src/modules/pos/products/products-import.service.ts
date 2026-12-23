@@ -29,7 +29,10 @@ import {
   toCents,
 } from '../../../common/utils/service-combo.util';
 import { roundUpSuggestedPrice } from '../../../common/utils/suggested-price.util';
-import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+} from '../../../common/utils/user-permissions.util';
 
 export interface ImportTarget {
   id: string;
@@ -1637,10 +1640,15 @@ export class ProductsImportService {
     return workbook;
   }
 
-  async exportProducts(businessId: string, filters?: any, userRole?: string): Promise<exceljs.Workbook> {
+  async exportProducts(
+    businessId: string,
+    filters?: any,
+    userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ): Promise<exceljs.Workbook> {
     const workbook = new exceljs.Workbook();
     const ws = workbook.addWorksheet('Productos');
-    const hideCosts = isCostHiddenRole(userRole);
+    const hideCosts = !canUserViewCosts(userPermissions, userRole);
     const allTargets = await this.getTargets(businessId);
     const targets = hideCosts
       ? allTargets.filter((t) => t.id !== 'cost' && t.id !== 'markupPct')
@@ -1656,7 +1664,12 @@ export class ProductsImportService {
     let products: any[];
     if (this.productsService?.findAll && filters && Object.keys(filters).length > 0) {
       const { businessId: _, ...restFilters } = filters;
-      products = await this.productsService.findAll(businessId, restFilters, userRole);
+      products = await this.productsService.findAll(
+        businessId,
+        restFilters,
+        userRole,
+        userPermissions,
+      );
     } else {
       products = await this.prisma.product.findMany({
         where: { businessId, isActive: true },

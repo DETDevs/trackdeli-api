@@ -8,6 +8,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from "../../../common/decorators/current-user.decorator";
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from "../pos.utils";
 import { CashRegisterService } from "./cash-register.service";
@@ -27,16 +28,29 @@ export class CashRegisterController {
   constructor(private readonly service: CashRegisterService) {}
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   findAll(@CurrentUser() user: JwtPayload, @Query("businessId") qBid?: string) {
     return this.service.findAll(resolveBusinessId(user, qBid), user.role, user.sub);
   }
 
   @Get("history")
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   getHistory(@CurrentUser() user: JwtPayload, @Query("businessId") qBid?: string) {
     return this.service.findAll(resolveBusinessId(user, qBid), user.role, user.sub);
   }
 
   @Get("open-list")
+  @RequirePermission('cash_register', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getOpenList(
     @CurrentUser() user: JwtPayload,
@@ -46,6 +60,12 @@ export class CashRegisterController {
   }
 
   @Get("current")
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   getCurrent(
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
@@ -56,6 +76,12 @@ export class CashRegisterController {
   }
 
   @Get("status")
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   async getStatus(
     @CurrentUser() user: JwtPayload,
     @Query("businessId") qBid?: string,
@@ -74,6 +100,12 @@ export class CashRegisterController {
 
   @Post("open")
   @UseGuards(WebBillingGuard)
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'EDIT' },
+      { module: 'pos', level: 'EDIT' },
+    ],
+  })
   open(
     @Body() dto: OpenCashRegisterDto,
     @CurrentUser() user: JwtPayload,
@@ -90,6 +122,12 @@ export class CashRegisterController {
   @Post("close")
   @UseGuards(WebBillingGuard)
   @UseInterceptors(IdempotencyInterceptor)
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'EDIT' },
+      { module: 'pos', level: 'EDIT' },
+    ],
+  })
   @RequirePosAction(PosAction.CIERRE_TURNO_PROPIO)
   closeCurrent(
     @Body() dto: CloseCashRegisterDto,
@@ -104,6 +142,7 @@ export class CashRegisterController {
 
   @Post(":id/close")
   @UseInterceptors(IdempotencyInterceptor)
+  @RequirePermission('cash_register', 'EDIT')
   @RequirePosAction(PosAction.CIERRE_TURNO_OTRO)
   close(
     @Param("id") id: string,
@@ -121,6 +160,7 @@ export class CashRegisterController {
   }
 
   @Post(":id/force-close")
+  @RequirePermission('cash_register', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @UseInterceptors(IdempotencyInterceptor)
   @RequirePosAction(PosAction.CIERRE_TURNO_OTRO)
@@ -149,6 +189,7 @@ export class CashRegisterController {
   @Post("movements")
   @UseGuards(WebBillingGuard)
   @UseInterceptors(IdempotencyInterceptor)
+  @RequirePermission('cash_register', 'EDIT')
   @RequirePosAction(PosAction.MOVIMIENTO_CAJA)
   addMovementCurrent(
     @Body() dto: CashMovementDto,
@@ -163,6 +204,7 @@ export class CashRegisterController {
   @Post(":id/movements")
   @UseGuards(WebBillingGuard)
   @UseInterceptors(IdempotencyInterceptor)
+  @RequirePermission('cash_register', 'EDIT')
   @RequirePosAction(PosAction.MOVIMIENTO_CAJA)
   addMovementPlural(
     @Param("id") id: string,
@@ -177,6 +219,7 @@ export class CashRegisterController {
 
   @Post("tip-payouts")
   @UseGuards(WebBillingGuard)
+  @RequirePermission('cash_register', 'EDIT')
   createTipPayout(
     @Body() dto: CreateTipPayoutDto,
     @CurrentUser() user: JwtPayload,
@@ -195,6 +238,12 @@ export class CashRegisterController {
   }
 
   @Get(":id/summary")
+  @RequirePermission({
+    anyOf: [
+      { module: 'cash_register', level: 'VIEW' },
+      { module: 'reports', level: 'VIEW' },
+    ],
+  })
   getSummary(
     @Param("id") id: string,
     @CurrentUser() user: JwtPayload,
@@ -206,6 +255,7 @@ export class CashRegisterController {
 
   @Post(":id/drawer-open")
   @UseGuards(NoWebPlatformGuard)
+  @RequirePermission('cash_register', 'EDIT')
   @RequirePosAction(PosAction.ABRIR_CAJON_SIN_VENTA)
   drawerOpen(
     @Param("id") id: string,
@@ -218,6 +268,7 @@ export class CashRegisterController {
 
   @Post("drawer-open")
   @UseGuards(NoWebPlatformGuard)
+  @RequirePermission('cash_register', 'EDIT')
   @RequirePosAction(PosAction.ABRIR_CAJON_SIN_VENTA)
   drawerOpenCurrent(
     @Body() dto: { reason: string },

@@ -1,6 +1,6 @@
 import {
   Controller, Post, Get, UseGuards, UseInterceptors, UploadedFile,
-  Body, Query, Res, BadRequestException, Param, ParseBoolPipe
+  Body, Query, Req, Res, BadRequestException, Param, ParseBoolPipe
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
@@ -8,6 +8,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
@@ -17,21 +18,24 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, RolesGuard, PosGuard)
+@RequirePermission('catalog', 'EDIT')
 @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
 @Controller('pos/products')
 export class ProductsImportController {
   constructor(private readonly importService: ProductsImportService) {}
 
   @Get('export')
+  @RequirePermission('catalog', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.CAJERO)
   async exportProducts(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid: string,
     @Query() query: any,
-    @Res() res: Response
+    @Res() res: Response,
+    @Req() req: any,
   ) {
     const bId = resolveBusinessId(user, qBid);
-    const wb = await this.importService.exportProducts(bId, query, user.role);
+    const wb = await this.importService.exportProducts(bId, query, user.role, req?.userPermissions);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename=productos.xlsx');
     await wb.xlsx.write(res);
@@ -39,6 +43,7 @@ export class ProductsImportController {
   }
 
   @Get('import-template')
+  @RequirePermission('catalog', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async getTemplate(
     @CurrentUser() user: JwtPayload,

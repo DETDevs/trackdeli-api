@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { SkipMembershipCheck } from '../../common/decorators/skip-membership.decorator';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
@@ -25,6 +26,7 @@ export class AdminUsersController {
   constructor(private readonly service: AdminUsersService) {}
 
   @Post()
+  @RequirePermission('users', 'EDIT')
   createUser(
     @CurrentUser() user: JwtPayload,
     @Body() dto: AdminCreateUserDto,
@@ -33,6 +35,7 @@ export class AdminUsersController {
   }
 
   @Get()
+  @RequirePermission('users', 'VIEW')
   listUsers(
     @CurrentUser() user: JwtPayload,
     @Query() query: AdminListUsersQueryDto,
@@ -41,6 +44,7 @@ export class AdminUsersController {
   }
 
   @Patch(':id/password')
+  @RequirePermission('users', 'EDIT')
   resetPassword(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
@@ -50,6 +54,7 @@ export class AdminUsersController {
   }
 
   @Patch(':id/status')
+  @RequirePermission('users', 'EDIT')
   updateStatus(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,

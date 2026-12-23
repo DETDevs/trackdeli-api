@@ -15,6 +15,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { ProductFieldsService } from './product-fields.service';
@@ -27,11 +28,18 @@ import { MergeFieldOptionDto } from './dto/merge-field-option.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('catalog', 'EDIT')
 @Controller('pos/product-fields')
 export class ProductFieldsController {
   constructor(private readonly service: ProductFieldsService) {}
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.WAITER, UserRole.VENDEDOR, UserRole.SUPERADMIN)
   findAll(
     @CurrentUser() user: JwtPayload,
@@ -48,6 +56,12 @@ export class ProductFieldsController {
   }
 
   @Get(':id')
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.WAITER, UserRole.VENDEDOR, UserRole.SUPERADMIN)
   findOne(
     @Param('id') id: string,
@@ -113,6 +127,12 @@ export class ProductFieldsController {
   // ========================================================
 
   @Get(':fieldId/options')
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+    ],
+  })
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.WAITER, UserRole.SUPERADMIN)
   findOptions(
     @Param('fieldId') fieldId: string,

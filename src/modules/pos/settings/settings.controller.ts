@@ -5,6 +5,7 @@ import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.
 import { CurrentUser } from "../../../common/decorators/current-user.decorator";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
 import { Roles } from "../../../common/decorators/roles.decorator";
+import { RequirePermission } from "../../../common/decorators/require-permission.decorator";
 import { UserRole } from "@prisma/client";
 import { resolveBusinessId } from "../pos.utils";
 import { SettingsService } from "./settings.service";
@@ -12,12 +13,14 @@ import { UpdatePosSettingsDto } from "./dto/update-pos-settings.dto";
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission("settings", "EDIT")
 @Controller("pos/settings")
 export class SettingsController {
   constructor(private readonly service: SettingsService) {}
 
   @Get()
   @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN, UserRole.VENDEDOR)
+  @RequirePermission({ bypass: "BOOTSTRAP" })
   getSettings(@CurrentUser() user: JwtPayload, @Query("businessId") qBid?: string) {
     return this.service.getSettings(resolveBusinessId(user, qBid));
   }
@@ -44,6 +47,7 @@ export class SettingsController {
 
   @Get("kitchen")
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission("settings", "VIEW")
   getKitchenSettings(@CurrentUser() user: JwtPayload, @Query("businessId") qBid?: string) {
     return this.service.getKitchenSettings(resolveBusinessId(user, qBid));
   }
@@ -60,6 +64,7 @@ export class SettingsController {
 
   @Get("wholesale")
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission("settings", "VIEW")
   getWholesaleSettings(@CurrentUser() user: JwtPayload, @Query("businessId") qBid?: string) {
     return this.service.getWholesaleSettings(resolveBusinessId(user, qBid));
   }

@@ -4,6 +4,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { UsersService } from './users.service';
 import { Public } from '../../common/decorators/public.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { UserRole } from '@prisma/client';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
@@ -19,6 +20,7 @@ export class UsersController {
 
   @Post('me/join-business')
   @Roles(UserRole.REPARTIDOR)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   joinBusiness(
     @CurrentUser() user: JwtPayload,
@@ -29,6 +31,7 @@ export class UsersController {
 
   @Patch('me')
   @Roles(UserRole.REPARTIDOR)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   updateProfile(
     @Body() dto: UpdateRiderProfileDto,
     @CurrentUser() user: JwtPayload,
@@ -38,6 +41,7 @@ export class UsersController {
 
   @Patch('me/vehicle')
   @Roles(UserRole.REPARTIDOR)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   completeVehicleProfile(
     @Body() dto: CompleteVehicleProfileDto,
     @CurrentUser() user: JwtPayload,
@@ -47,6 +51,7 @@ export class UsersController {
 
   @Post('me/vehicle-photo')
   @Roles(UserRole.REPARTIDOR)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   @UseInterceptors(FileInterceptor('photo'))
   uploadVehiclePhoto(
     @UploadedFile() file: Express.Multer.File,
@@ -57,6 +62,7 @@ export class UsersController {
 
   @Post('me/profile-photo')
   @Roles(UserRole.REPARTIDOR)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   @UseInterceptors(FileInterceptor('photo'))
   uploadProfilePhoto(
     @UploadedFile() file: Express.Multer.File,
@@ -66,6 +72,7 @@ export class UsersController {
   }
 
   @Get()
+  @RequirePermission('users', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findAll(@CurrentUser() user: JwtPayload) {
 
@@ -73,12 +80,14 @@ export class UsersController {
   }
 
   @Get(':id')
+  @RequirePermission('users', 'VIEW')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   findOne(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     return this.service.findOne(id, user.businessId);
   }
 
   @Post()
+  @RequirePermission('users', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   create(@Body() dto: CreateUserDto, @CurrentUser() user: JwtPayload) {
@@ -86,6 +95,7 @@ export class UsersController {
   }
 
   @Patch(':id')
+  @RequirePermission('users', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   update(
     @Param('id') id: string,
@@ -96,6 +106,7 @@ export class UsersController {
   }
 
   @Delete(':id')
+  @RequirePermission('users', 'EDIT')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   deactivate(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     return this.service.deactivate(id, user.businessId, user);

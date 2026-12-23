@@ -28,7 +28,10 @@ import { UnitsService } from '../units/units.service';
 import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import { buildBusinessDateRangeFromToNow, formatDateInTimezone } from '../../../common/utils/date.util';
 import { normalizeOptionLabel } from '../../../common/utils/field-key.util';
-import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+} from '../../../common/utils/user-permissions.util';
 import { parseAndValidateExpiryDate } from '../../../common/utils/expiry-date.util';
 import { computeMaxMakeable } from '../../../common/utils/recipe.util';
 import { getStockMovementTypeLabel } from '../../../common/utils/stock-movement.util';
@@ -204,6 +207,7 @@ export class ProductsService {
     twoStepSaleEnabled?: boolean,
     businessChannelConfig?: any,
     subtractReservedForCombo?: boolean,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     if (!product) return product;
     const rawAttrs =
@@ -235,7 +239,7 @@ export class ProductsService {
       ? Boolean(product.business.twoStepSaleEnabled)
       : false;
 
-    const hideCost = isCostHiddenRole(userRole);
+    const hideCost = !canUserViewCosts(userPermissions, userRole);
     const mapped = {
       ...this.mapProductWithInventory(
         product,
@@ -246,7 +250,12 @@ export class ProductsService {
       attributes: filteredAttrs,
       presentations: Array.isArray(product.presentations)
         ? product.presentations.map((pr: any) =>
-            formatPresentation(pr, userRole, product.stock != null ? Number(product.stock) : 0),
+            formatPresentation(
+              pr,
+              userRole,
+              product.stock != null ? Number(product.stock) : 0,
+              userPermissions,
+            ),
           )
         : [],
       wholesalePrice: wholesale_price,
@@ -276,7 +285,7 @@ export class ProductsService {
       mapped.channelPrice = null;
     }
 
-    if (isCostHiddenRole(userRole)) {
+    if (hideCost) {
       delete mapped.cost;
       delete mapped.markupPct;
       delete mapped.markup_pct;
@@ -555,6 +564,7 @@ export class ProductsService {
       includePurchaseOnly?: boolean;
     },
     userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     const canSeePurchaseOnly =
       Boolean(filters?.includePurchaseOnly) &&
@@ -785,12 +795,13 @@ export class ProductsService {
         business?.twoStepSaleEnabled,
         business,
         subtractReservedForCombo,
+        userPermissions,
       );
       if (filters?.groupVariants) {
         item.variants =
           p.isVariantParent && Array.isArray((p as any).variants)
             ? (p as any).variants.map((v: any) => ({
-                ...formatVariantSummary(v, userRole),
+                ...formatVariantSummary(v, userRole, userPermissions),
                 soldQty30d: soldMap.get(v.id) ?? 0,
               }))
             : [];
@@ -891,6 +902,7 @@ export class ProductsService {
     businessId: string,
     userRole?: string,
     includePurchaseOnly = false,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     const canSeePurchaseOnly =
       includePurchaseOnly &&
@@ -965,6 +977,7 @@ export class ProductsService {
       business?.twoStepSaleEnabled,
       business,
       subtractReservedForCombo,
+      userPermissions,
     );
 
     if (business?.tracksBatches) {
@@ -989,7 +1002,12 @@ export class ProductsService {
     return item;
   }
 
-  async findByBarcode(businessId: string, barcode: string, userRole?: string) {
+  async findByBarcode(
+    businessId: string,
+    barcode: string,
+    userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
     this.logger.log(`[findByBarcode] barcode=${barcode} businessId=${businessId}`);
     const trimmedBarcode = (barcode || '').trim();
     const product = await this.prisma.product.findFirst({
@@ -1074,6 +1092,8 @@ export class ProductsService {
       business?.wholesaleEnabled,
       business?.twoStepSaleEnabled,
       business,
+      undefined,
+      userPermissions,
     );
 
     if (matchedPresentation) {
@@ -1083,6 +1103,7 @@ export class ProductsService {
           matchedPresentation,
           userRole,
           resolvedProduct.stock != null ? Number(resolvedProduct.stock) : 0,
+          userPermissions,
         ),
       };
     }

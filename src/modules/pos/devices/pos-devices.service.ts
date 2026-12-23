@@ -31,6 +31,7 @@ import {
   canAccessBranch,
   getBranchAuthorizedUsers,
 } from '../../../common/utils/branch-access.util';
+import { resolveUsersPermissionsForBusiness } from '../../../common/utils/user-permissions.util';
 import {
   deriveDevicePinVerifier,
   generateDeviceSecret,
@@ -1851,7 +1852,13 @@ export class PosDevicesService {
 
     const businessInfo = await this.prisma.business.findUnique({
       where: { id: businessId },
-      select: { id: true, name: true, isActive: true, organizationId: true },
+      select: {
+        id: true,
+        name: true,
+        isActive: true,
+        organizationId: true,
+        userPermissionsEnabled: true,
+      },
     });
 
     if (!businessInfo || !(await this.canActorAccessBusiness(actor, businessInfo))) {
@@ -2029,10 +2036,24 @@ export class PosDevicesService {
         name: u.name,
         email: u.email,
         role: u.effectiveRole,
+        isOrgOwner: u.isOrgOwner,
         pinHash: u.pinHash,
       }))
       .sort((a, b) =>
         a.role === b.role ? a.name.localeCompare(b.name) : a.role.localeCompare(b.role),
+      );
+
+    const { enabled: userPermissionsEnabled, byUserId: modulePermissionsByUserId } =
+      await resolveUsersPermissionsForBusiness(
+        this.prisma,
+        businessId,
+        sortedUsers.map((u) => ({
+          id: u.id,
+          role: u.role,
+          isOrgOwner: u.isOrgOwner,
+        })),
+        Boolean(businessInfo.userPermissionsEnabled),
+        policies,
       );
 
     const allActions = Object.values(PosAction);
@@ -2065,6 +2086,7 @@ export class PosDevicesService {
           pinVerifier,
           allowedActions,
           permissions,
+          modulePermissions: modulePermissionsByUserId.get(u.id),
         };
       }),
     );
@@ -2103,6 +2125,7 @@ export class PosDevicesService {
       issuedAt,
       expiresAt,
       maxOfflineDays,
+      userPermissionsEnabled,
       users: credentialUsers,
     };
 

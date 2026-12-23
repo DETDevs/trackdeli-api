@@ -16,6 +16,7 @@ import {
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import {
@@ -28,6 +29,7 @@ import { UpdatePushPreferencesDto } from './dto/update-push-preferences.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard, MobileDeviceGuard)
+@RequirePermission({ bypass: 'BOOTSTRAP' })
 @Controller('pos/push')
 export class PushController {
   constructor(private readonly pushService: PushService) {}
@@ -57,8 +59,14 @@ export class PushController {
   }
 
   @Get('preferences')
-  getPreferences(@CurrentUser() user: JwtPayload) {
-    return this.pushService.getPreferences(user.sub, user.role);
+  getPreferences(@CurrentUser() user: JwtPayload, @Req() req?: any) {
+    const mobileDevice: MobileDeviceContext | undefined = req?.mobileDevice;
+    return this.pushService.getPreferences(
+      user.sub,
+      user.role,
+      mobileDevice?.businessId,
+      req?.userPermissions,
+    );
   }
 
   @Put('preferences')
@@ -66,8 +74,16 @@ export class PushController {
   updatePreferences(
     @Body() dto: UpdatePushPreferencesDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
   ) {
-    return this.pushService.updatePreferences(user.sub, user.role, dto);
+    const mobileDevice: MobileDeviceContext | undefined = req?.mobileDevice;
+    return this.pushService.updatePreferences(
+      user.sub,
+      user.role,
+      dto,
+      mobileDevice?.businessId,
+      req?.userPermissions,
+    );
   }
 
   @Post('test')

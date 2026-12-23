@@ -10,6 +10,7 @@ import { TokenResponseDto } from './dto/token-response.dto';
 import { SwitchBranchDto } from './dto/switch-branch.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { Public } from '../../common/decorators/public.decorator';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { SkipMembership } from '../../common/decorators/skip-membership.decorator';
@@ -65,6 +66,7 @@ export class AuthController {
 
   @Post('change-password')
   @HttpCode(HttpStatus.OK)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   @Roles(
     UserRole.SUPERADMIN,
@@ -84,6 +86,7 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.OK)
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   @Roles(
     UserRole.SUPERADMIN,
     UserRole.ENCARGADO,
@@ -98,6 +101,7 @@ export class AuthController {
   }
 
   @Get('me')
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   @Roles(
     UserRole.SUPERADMIN,
     UserRole.ENCARGADO,
@@ -112,11 +116,13 @@ export class AuthController {
   }
 
   @Get('branches')
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   async getBranches(@CurrentUser() user: JwtPayload) {
     return this.authService.getUserBranchesByUserId(user.sub);
   }
 
   @Post('switch-branch')
+  @RequirePermission({ bypass: 'BOOTSTRAP' })
   async switchBranch(
     @Body() dto: SwitchBranchDto,
     @CurrentUser() user: JwtPayload,

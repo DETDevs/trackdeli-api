@@ -3,6 +3,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { PosPolicies, Prisma } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { PosAction } from '../permissions/permissions.service';
+import { UserPermissionsCacheService } from '../../../common/permissions/user-permissions-cache.service';
 
 @Injectable()
 export class PoliciesService {
@@ -16,7 +17,8 @@ export class PoliciesService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly auditService: AuditService
+    private readonly auditService: AuditService,
+    private readonly permissionsCache: UserPermissionsCacheService,
   ) {}
 
   async get(businessId: string, tx?: Prisma.TransactionClient): Promise<PosPolicies> {
@@ -92,6 +94,7 @@ export class PoliciesService {
 
     // Invalida cache
     this.cache.set(businessId, { data: updated, expiresAt: Date.now() + this.TTL_MS });
+    this.permissionsCache.invalidatePolicies(businessId);
     return updated;
   }
 }

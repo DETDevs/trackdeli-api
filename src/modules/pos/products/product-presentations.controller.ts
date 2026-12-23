@@ -7,6 +7,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
@@ -14,6 +15,7 @@ import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PosGuard } from '../../../common/guards/pos.guard';
 import { SkipMembershipCheck } from '../../../common/decorators/skip-membership.decorator';
 import { Roles } from '../../../common/decorators/roles.decorator';
+import { RequirePermission } from '../../../common/decorators/require-permission.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
@@ -23,11 +25,19 @@ import { UpdatePresentationDto } from './dto/update-presentation.dto';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
+@RequirePermission('catalog', 'EDIT')
 @Controller('pos/products/:id/presentations')
 export class ProductPresentationsController {
   constructor(private readonly service: ProductPresentationsService) {}
 
   @Get()
+  @RequirePermission({
+    anyOf: [
+      { module: 'catalog', level: 'VIEW' },
+      { module: 'pos', level: 'VIEW' },
+      { module: 'purchases', level: 'VIEW' },
+    ],
+  })
   @Roles(
     UserRole.ENCARGADO,
     UserRole.CAJERO,
@@ -38,6 +48,7 @@ export class ProductPresentationsController {
   findByProduct(
     @Param('id') productId: string,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query('includeInactive') includeInactive?: string,
     @Query('includePurchaseOnly') includePurchaseOnly?: string,
     @Query('businessId') qBid?: string,
@@ -51,6 +62,7 @@ export class ProductPresentationsController {
       wantInactive,
       user.role,
       wantPurchaseOnly,
+      req?.userPermissions,
     );
   }
 

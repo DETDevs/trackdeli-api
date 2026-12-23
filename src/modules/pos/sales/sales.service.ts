@@ -33,7 +33,10 @@ import {
   PromotionRule,
 } from '../promotions/promotions-engine.util';
 import { PushService } from '../push/push.service';
-import { isCostHiddenRole } from '../../../common/utils/user-hierarchy.util';
+import {
+  canUserViewCosts,
+  ResolvedUserPermissionsContext,
+} from '../../../common/utils/user-permissions.util';
 import { PushCategory } from '../push/push.constants';
 import { buildRecipeBreakdown, RecipeBreakdownEntry } from '../../../common/utils/recipe.util';
 import { formatWarrantySummary, WarrantiesService, WarrantySaleItemInput } from '../warranties/warranties.service';
@@ -56,8 +59,13 @@ export class SalesService {
     private readonly warrantiesService: WarrantiesService,
   ) { }
 
-  private formatSale(sale: any, userRole?: string) {
+  private formatSale(
+    sale: any,
+    userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
     if (!sale) return null;
+    const hideCost = !canUserViewCosts(userPermissions, userRole);
     const totalNum =
       sale.total != null
         ? Number(new Prisma.Decimal(sale.total.toString()).toDecimalPlaces(2))
@@ -103,13 +111,13 @@ export class SalesService {
         recipeBreakdown: Array.isArray(i.recipeBreakdown) ? i.recipeBreakdown : null,
       };
       if (itemCopy.product) {
-        if (isCostHiddenRole(userRole)) {
+        if (hideCost) {
           delete itemCopy.product.cost;
           delete itemCopy.product.costAtTime;
           delete itemCopy.product.markupPct;
         }
       }
-      if (isCostHiddenRole(userRole)) {
+      if (hideCost) {
         delete itemCopy.cost;
         delete itemCopy.costAtTime;
         delete itemCopy.unitCost;
@@ -888,7 +896,12 @@ export class SalesService {
     businessId: string,
     cashierId: string,
     userRole?: string,
-    clientInfo?: { channel?: string; deviceId?: string; platform?: string },
+    clientInfo?: {
+      channel?: string;
+      deviceId?: string;
+      platform?: string;
+      userPermissions?: ResolvedUserPermissionsContext;
+    },
     externalTx?: Prisma.TransactionClient,
     internalOptions?: {
       allowFixedPrices?: boolean;
@@ -1653,7 +1666,28 @@ export class SalesService {
             message: 'Los descuentos están deshabilitados en este negocio',
           });
         }
-        if (userRole === UserRole.CAJERO) {
+        const discountOverride = clientInfo?.userPermissions?.enabled
+          ? clientInfo.userPermissions.overrides.flags.applyDiscounts
+          : undefined;
+        if (discountOverride === false) {
+          const discountToken = dto.discountApprovalToken || dto.approvalToken;
+          if (discountToken) {
+            await this.approvalsService.consumeToken(
+              businessId,
+              PosAction.APLICAR_DESCUENTO,
+              discountToken,
+              tx,
+            );
+          } else {
+            throw new ForbiddenException({
+              statusCode: 403,
+              code: 'MODULE_PERMISSION_DENIED',
+              message: 'No tenés permiso para hacer esto.',
+            });
+          }
+        } else if (discountOverride === true) {
+          // Excepción explícita applyDiscounts=true: puede aplicar descuentos sin tope de rol.
+        } else if (userRole === UserRole.CAJERO) {
           const grossBase = calcResult.lines.reduce(
             (sum, l) => sum + Number(l.unitPrice || 0) * Number(l.quantity || 0),
             0,
@@ -3084,6 +3118,7 @@ export class SalesService {
       pedidosYaSettlementStatus?: string;
     },
     userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     const where: any = { businessId };
     if (filters?.status) {
@@ -3155,7 +3190,7 @@ export class SalesService {
       skip,
     });
     return sales.map(s => {
-      const formatted = this.formatSale(s, userRole);
+      const formatted = this.formatSale(s, userRole, userPermissions);
       return {
         ...formatted,
         linesCount: s.items ? s.items.length : 0,
@@ -3163,7 +3198,12 @@ export class SalesService {
     });
   }
 
-  async findOne(id: string, businessId: string, userRole?: string) {
+  async findOne(
+    id: string,
+    businessId: string,
+    userRole?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
+  ) {
     const sale = await this.prisma.sale.findFirst({
       where: { id, businessId },
       include: {
@@ -3214,7 +3254,7 @@ export class SalesService {
       },
     });
     if (!sale) throw new NotFoundException("Venta no encontrada");
-    return this.formatSale(sale, userRole);
+    return this.formatSale(sale, userRole, userPermissions);
   }
 
   private async findOpenShiftForRefund(
@@ -3559,6 +3599,7 @@ export class SalesService {
     userRole: string,
     dto: { reason: string; approvalToken?: string },
     deviceId?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     if (!dto.reason || !dto.reason.trim()) {
       throw new BadRequestException({
@@ -3587,7 +3628,33 @@ export class SalesService {
       await tx.$queryRaw`SELECT id FROM pos_sales WHERE id = ${id} FOR UPDATE`;
 
       let approvedById: string | null = null;
-      if (policies.voidsRequireApproval) {
+      const voidOverride = userPermissions?.enabled
+        ? userPermissions.overrides.flags.voidOrReturn
+        : undefined;
+      if (voidOverride === false) {
+        if (!dto.approvalToken) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            code: 'MODULE_PERMISSION_DENIED',
+            message: 'No tenés permiso para hacer esto.',
+          });
+        }
+        approvedById = await this.approvalsService.consumeToken(
+          businessId,
+          PosAction.ANULAR_VENTA_COBRADA,
+          dto.approvalToken,
+          tx,
+        );
+      } else if (voidOverride === true) {
+        approvedById = dto.approvalToken
+          ? await this.approvalsService.consumeToken(
+              businessId,
+              PosAction.ANULAR_VENTA_COBRADA,
+              dto.approvalToken,
+              tx,
+            )
+          : userId;
+      } else if (policies.voidsRequireApproval) {
         if (userRole === UserRole.CAJERO) {
           approvedById = await this.approvalsService.consumeToken(
             businessId,
@@ -4127,6 +4194,7 @@ export class SalesService {
     userRole: string,
     dto: CreateReturnDto,
     deviceId?: string,
+    userPermissions?: ResolvedUserPermissionsContext,
   ) {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException({
@@ -4250,7 +4318,33 @@ export class SalesService {
 
       // Approval validation
       let approvedById: string | null = null;
-      if (policies.returnsRequireApproval || isExpiredWindow) {
+      const returnOverride = userPermissions?.enabled
+        ? userPermissions.overrides.flags.voidOrReturn
+        : undefined;
+      if (returnOverride === false) {
+        if (!dto.approvalToken) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            code: 'MODULE_PERMISSION_DENIED',
+            message: 'No tenés permiso para hacer esto.',
+          });
+        }
+        approvedById = await this.approvalsService.consumeToken(
+          businessId,
+          PosAction.DEVOLUCION,
+          dto.approvalToken,
+          tx,
+        );
+      } else if (returnOverride === true && !isExpiredWindow) {
+        approvedById = dto.approvalToken
+          ? await this.approvalsService.consumeToken(
+              businessId,
+              PosAction.DEVOLUCION,
+              dto.approvalToken,
+              tx,
+            )
+          : userId;
+      } else if (policies.returnsRequireApproval || isExpiredWindow) {
         if (userRole === UserRole.CAJERO || isExpiredWindow) {
           approvedById = await this.approvalsService.consumeToken(
             businessId,

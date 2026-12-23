@@ -52,7 +52,7 @@ export class BackofficeService {
    * Ampliado (204a) con caja abierta, ganancia de hoy, últimas 5 ventas, alertas del negocio,
    * agregación en base de datos para paymentMethods y zona horaria de Managua.
    */
-  async getDashboard(businessId: string, branchId?: string) {
+  async getDashboard(businessId: string, branchId?: string, hideCosts = false) {
     // Rangos en zona horaria del negocio (por defecto 'America/Managua')
     const todayRange = resolveBusinessDateRange({ period: 'today' });
     const weekRange = resolveBusinessDateRange({ period: 'last7days' });
@@ -362,11 +362,15 @@ export class BackofficeService {
           const batchExp = await this.batchesService.getExpiringBatches(businessId, 30);
           alerts.expiringBatches = {
             count: Number(batchExp.summary?.criticos?.count || 0),
-            amount: this.round2(Number(batchExp.summary?.criticos?.valueAtRisk || 0)),
+            amount: hideCosts
+              ? 0
+              : this.round2(Number((batchExp.summary?.criticos as any)?.valueAtRisk || 0)),
           };
           alerts.expiredBatches = {
             count: Number(batchExp.summary?.vencidos?.count || 0),
-            amount: this.round2(Number(batchExp.summary?.vencidos?.valueAtRisk || 0)),
+            amount: hideCosts
+              ? 0
+              : this.round2(Number((batchExp.summary?.vencidos as any)?.valueAtRisk || 0)),
           };
         } catch (err) {
           this.logger.warn(`Could not compute batch alerts: ${err.message}`);
@@ -466,7 +470,7 @@ export class BackofficeService {
       computePeriodMetrics(prevMonthStart, prevMonthEnd),
       computePaymentMethods(),
       computeOpenRegisters(),
-      computeTodayProfit(),
+      hideCosts ? Promise.resolve(null) : computeTodayProfit(),
       computeLastSales(),
       computeAlerts(!!business?.tracksBatches),
     ]);
