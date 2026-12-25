@@ -120,6 +120,8 @@ export interface SendPushInput {
     category?: string;
     screen?: string;
     id?: string;
+    occurredAt?: string;
+    syncedOffline?: string;
   };
   dedupeKey?: string;
   dedupeWindowMinutes?: number;
@@ -1163,6 +1165,8 @@ export class PushService implements OnModuleInit {
       id: String(input.data?.id || ''),
       businessId: String(input.businessId),
       businessName,
+      ...(input.data?.occurredAt ? { occurredAt: String(input.data.occurredAt) } : {}),
+      ...(input.data?.syncedOffline ? { syncedOffline: String(input.data.syncedOffline) } : {}),
     };
 
     // 300f: guardar en el historial por destinatario ANTES de intentar Firebase y aunque Firebase falle

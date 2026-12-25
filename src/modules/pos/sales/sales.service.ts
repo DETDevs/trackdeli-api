@@ -910,6 +910,7 @@ export class SalesService {
     internalOptions?: {
       allowFixedPrices?: boolean;
       skipOpenShiftCheck?: boolean;
+      postCommitHooks?: Array<() => void>;
     },
   ) {
     const stockChanges = new Map<string, { before: number; after: number; minStock: number }>();
@@ -3074,26 +3075,35 @@ export class SalesService {
       };
     };
 
+    const dispatchLowStockPush = () => {
+      // 300b (#1 STOCK_BAJO) + 424a (Etapa 1 #3 y #5): efecto secundario después del commit, sin bloquear la venta.
+      // Productos sin mínimo (minStock <= 0) no avisan en el momento; entran al recordatorio de las 8:00.
+      try {
+        const crossedIds: string[] = [];
+        for (const [prodId, info] of stockChanges.entries()) {
+          if (info.minStock > 0 && info.before > info.minStock && info.after <= info.minStock) {
+            crossedIds.push(prodId);
+          }
+        }
+        if (crossedIds.length > 0) {
+          void Promise.resolve(
+            this.pushService.notifyLowStockCrossed(businessId, crossedIds),
+          ).catch(() => {});
+        }
+      } catch {}
+    };
+
     if (externalTx) {
-      return runInTx(externalTx);
+      const txResult = await runInTx(externalTx);
+      if (internalOptions?.postCommitHooks) {
+        internalOptions.postCommitHooks.push(dispatchLowStockPush);
+      }
+      return txResult;
     }
 
     const result = await this.prisma.$transaction((tx) => runInTx(tx));
 
-    // 300b (#1 STOCK_BAJO): efecto secundario después del commit, sin bloquear la venta
-    try {
-      const crossedIds: string[] = [];
-      for (const [prodId, info] of stockChanges.entries()) {
-        if (info.minStock > 0 && info.before > info.minStock && info.after <= info.minStock) {
-          crossedIds.push(prodId);
-        }
-      }
-      if (crossedIds.length > 0) {
-        void Promise.resolve(
-          this.pushService.notifyLowStockCrossed(businessId, crossedIds),
-        ).catch(() => {});
-      }
-    } catch {}
+    dispatchLowStockPush();
 
     return result;
   }
@@ -3667,7 +3677,12 @@ export class SalesService {
       });
     }
 
-    let voidPushInfo: { invoiceNumber: string; total: number; saleId: string } | null = null;
+    let voidPushInfo: {
+      invoiceNumber: string;
+      total: number;
+      saleId: string;
+      approvedById: string | null;
+    } | null = null;
 
     const result = await this.prisma.$transaction(async (tx) => {
       // 1. Lock sale row
@@ -4188,18 +4203,28 @@ export class SalesService {
         invoiceNumber: sale.invoiceNumber,
         total: Number(sale.total || 0),
         saleId: sale.id,
+        approvedById,
       };
       return formatted;
     });
 
-    // 300b (#4 VENTA_ANULADA): después del commit, solo si no la hizo ENCARGADO/SUPERADMIN, nunca al actor
-    if (
-      voidPushInfo &&
-      userRole !== UserRole.ENCARGADO &&
-      userRole !== UserRole.SUPERADMIN
-    ) {
+    // 300b (#4 VENTA_ANULADA) + 424a (Etapa 1 #1-#2): después del commit, también si la hizo un encargado;
+    // nunca avisar ni a quien la hizo ni a quien la autorizó con su PIN.
+    if (voidPushInfo) {
       try {
-        const info: { invoiceNumber: string; total: number; saleId: string } = voidPushInfo;
+        const info: {
+          invoiceNumber: string;
+          total: number;
+          saleId: string;
+          approvedById: string | null;
+        } = voidPushInfo;
+        const excludeUserIds = Array.from(
+          new Set(
+            [userId, info.approvedById].filter(
+              (uid): uid is string => Boolean(uid && uid !== 'system'),
+            ),
+          ),
+        );
         const amtFormatted = info.total.toLocaleString('en-US', {
           minimumFractionDigits: 2,
           maximumFractionDigits: 2,
@@ -4208,7 +4233,7 @@ export class SalesService {
           this.pushService.sendFireAndForget({
             businessId,
             roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
-            excludeUserIds: userId ? [userId] : undefined,
+            excludeUserIds: excludeUserIds.length > 0 ? excludeUserIds : undefined,
             category: PushCategory.VENTA_ANULADA,
             title: 'Venta anulada',
             body: `Se anuló el comprobante ${info.invoiceNumber} (C$ ${amtFormatted})`,
@@ -4263,7 +4288,13 @@ export class SalesService {
       });
     }
 
-    let returnPushInfo: { invoiceNumber: string; refundAmount: number; returnId: string; saleId: string } | null = null;
+    let returnPushInfo: {
+      invoiceNumber: string;
+      refundAmount: number;
+      returnId: string;
+      saleId: string;
+      approvedById: string | null;
+    } | null = null;
 
     const result = await this.prisma.$transaction(async (tx) => {
       // 1. Lock sale row and items
@@ -5017,6 +5048,7 @@ export class SalesService {
         refundAmount: Number(totalReturnRefundDec),
         returnId: returnRecord.id,
         saleId: sale.id,
+        approvedById,
       };
       return {
         ...returnRecord,
@@ -5043,14 +5075,24 @@ export class SalesService {
       };
     });
 
-    // 300b (#4 VENTA_ANULADA): después del commit, solo si no la hizo ENCARGADO/SUPERADMIN, nunca al actor
-    if (
-      returnPushInfo &&
-      userRole !== UserRole.ENCARGADO &&
-      userRole !== UserRole.SUPERADMIN
-    ) {
+    // 300b (#4 VENTA_ANULADA) + 424a (Etapa 1 #1-#2): después del commit, también si la hizo un encargado;
+    // nunca avisar ni a quien la hizo ni a quien la autorizó con su PIN.
+    if (returnPushInfo) {
       try {
-        const info: { invoiceNumber: string; refundAmount: number; returnId: string; saleId: string } = returnPushInfo;
+        const info: {
+          invoiceNumber: string;
+          refundAmount: number;
+          returnId: string;
+          saleId: string;
+          approvedById: string | null;
+        } = returnPushInfo;
+        const excludeUserIds = Array.from(
+          new Set(
+            [userId, info.approvedById].filter(
+              (uid): uid is string => Boolean(uid && uid !== 'system'),
+            ),
+          ),
+        );
         const amtFormatted = info.refundAmount.toLocaleString('en-US', {
           minimumFractionDigits: 2,
           maximumFractionDigits: 2,
@@ -5059,7 +5101,7 @@ export class SalesService {
           this.pushService.sendFireAndForget({
             businessId,
             roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
-            excludeUserIds: userId ? [userId] : undefined,
+            excludeUserIds: excludeUserIds.length > 0 ? excludeUserIds : undefined,
             category: PushCategory.VENTA_ANULADA,
             title: 'Devolución registrada',
             body: `Se registró devolución en ${info.invoiceNumber} (C$ ${amtFormatted})`,

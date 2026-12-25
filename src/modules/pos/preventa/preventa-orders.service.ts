@@ -799,7 +799,7 @@ export class PreventaOrdersService {
           roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
           category: PushCategory.PEDIDO_PREVENTA_NUEVO,
           title: 'Nuevo pedido de preventa',
-          body: `Nuevo pedido ${createdOrder.orderNumber} de ${customer.name} por C$${totalFormatted}`,
+          body: `Nuevo pedido ${createdOrder.orderNumber} por C$${totalFormatted}`,
           data: {
             category: PushCategory.PEDIDO_PREVENTA_NUEVO,
             screen: 'preventa_order_detail',
@@ -2050,6 +2050,7 @@ export class PreventaOrdersService {
     });
     const actorName = actorUser?.name || user.name || 'Usuario';
 
+    const postCommitHooks: Array<() => void> = [];
     try {
       const txResult = await this.prisma.$transaction(async (tx) => {
         await tx.$queryRaw`
@@ -2392,6 +2393,7 @@ export class PreventaOrdersService {
               skipOpenShiftCheck:
                 paymentCondition === 'CREDITO' &&
                 Boolean(settings.allowCreditDeliveryWithoutShift),
+              postCommitHooks,
             },
           );
         } catch (saleErr: any) {
@@ -2470,6 +2472,13 @@ export class PreventaOrdersService {
 
       if (txResult.replay) {
         return this.buildIdempotentDeliveryResponse(businessId, txResult.order, user.role);
+      }
+
+      // 424a (Etapa 1 #3): efectos secundarios de push solo después del commit externo
+      for (const hook of postCommitHooks) {
+        try {
+          hook();
+        } catch {}
       }
 
       return {
