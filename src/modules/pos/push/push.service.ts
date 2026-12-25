@@ -26,15 +26,21 @@ import {
   formatDateInTimezone,
 } from '../../../common/utils/date.util';
 import {
+  ALL_DAYS_OF_WEEK,
   ALL_PUSH_CATEGORIES,
   DEFAULT_DEDUPE_WINDOW_MINUTES,
   DEFAULT_DISABLED_CATEGORIES,
+  DEFAULT_REMINDER_FREQUENCY,
+  DEFAULT_SCHEDULED_ALERT_MAP,
+  DEFAULT_SCHEDULED_ALERTS,
   FCM_MULTICAST_BATCH_SIZE,
   HIGH_PRIORITY_CATEGORIES,
   INVALID_FCM_TOKEN_ERRORS,
   MANDATORY_PUSH_CATEGORIES,
+  MORNING_REMINDER_SCHEDULE_KEYS,
   PUSH_BATCH_BUSINESSES_SIZE,
   PUSH_BROADCAST_COOLDOWN_MS,
+  PUSH_CHANNEL_VERSION_V2,
   PUSH_DEDUPE_LOCK_NAMESPACE,
   PUSH_FIREBASE_APP_NAME,
   PUSH_INBOX_DEFAULT_TAKE,
@@ -44,6 +50,12 @@ import {
   PUSH_MANAGEMENT_ROLES,
   PUSH_TEST_COOLDOWN_MS,
   PushCategory,
+  REMINDER_FREQUENCIES,
+  ReminderFrequency,
+  resolveAndroidChannelId,
+  SCHEDULED_ALERT_FREQUENCIES,
+  ScheduledAlertFrequency,
+  ScheduledAlertKey,
 } from './push.constants';
 import { RegisterPushTokenDto } from './dto/register-push-token.dto';
 import { UpdatePushPreferencesDto } from './dto/update-push-preferences.dto';
@@ -69,6 +81,7 @@ const PUSH_CATEGORY_REQUIRED_MODULE: Partial<Record<PushCategory, UserPermission
   [PushCategory.ABONO_RECIBIDO]: 'customers_credit',
   [PushCategory.PAGO_PROVEEDOR_POR_VENCER]: 'purchases',
   [PushCategory.PEDIDO_PREVENTA_NUEVO]: 'pos',
+  [PushCategory.VENTA_GRANDE]: 'pos',
 };
 
 export interface FcmMulticastMessage {
@@ -122,11 +135,22 @@ export interface SendPushInput {
     id?: string;
     occurredAt?: string;
     syncedOffline?: string;
+    scope?: string;
   };
   dedupeKey?: string;
   dedupeWindowMinutes?: number;
   /** Si es true (ej. /pos/push/test), no se guarda en el historial de avisos. */
   skipInbox?: boolean;
+  /** 424a: Si es true, no agrega prefijo de sucursal al título (ej. resumen matutino consolidado). */
+  skipBranchTitlePrefix?: boolean;
+  /** 424a: Fuerza envío solo a tokens con channelVersion >= este valor (ej. aviso multi-sucursal). */
+  minChannelVersion?: number;
+  /** 424a: Si es true, evita el filtro de preferencia por categoría (cuando ya fue filtrado por el llamador, ej. digest 8 AM). */
+  skipCategoryPreferenceCheck?: boolean;
+  /** 430a (#2): Si es true, suena aunque caiga dentro del horario silencioso (quietStart..quietEnd). */
+  ignoreQuietHours?: boolean;
+  /** 430a: Fecha de referencia opcional para evaluar quietHours en pruebas con fecha simulada. */
+  referenceDate?: Date;
 }
 
 export interface SendPushResult {
@@ -143,6 +167,32 @@ interface ActiveTokenRow {
   deviceId: string;
   token: string;
   platform: string;
+  channelVersion: number | null;
+}
+
+interface UserPushSettingsRow {
+  userId: string;
+  reminderFrequency: string;
+  largeSaleThreshold: any;
+}
+
+interface UserScheduleRow {
+  userId: string;
+  scheduleKey: string;
+  frequency: string;
+  daysOfWeek: number[];
+  timeOfDay: string;
+  updatedAt: Date;
+}
+
+export interface ResolvedScheduledAlertPreference {
+  key: ScheduledAlertKey;
+  category: PushCategory;
+  frequency: ScheduledAlertFrequency;
+  daysOfWeek: number[];
+  timeOfDay: string;
+  usesMilestones: boolean;
+  isCustom: boolean;
 }
 
 interface PreferenceRow {
@@ -328,6 +378,10 @@ export class PushService implements OnModuleInit {
     const cleanToken = dto.token.trim();
     const cleanDeviceId = deviceId.trim();
     const cleanAppVersion = dto.appVersion ? dto.appVersion.trim() : null;
+    const resolvedChannelVersion =
+      dto.channelVersion !== undefined && dto.channelVersion !== null
+        ? Math.floor(Number(dto.channelVersion))
+        : null;
     const resolvedPlatform =
       dto.platform ||
       (headerPlatform && headerPlatform.toLowerCase().includes('ios') ? 'ios' : 'android');
@@ -347,11 +401,11 @@ export class PushService implements OnModuleInit {
       await tx.$executeRaw`
         INSERT INTO "pos_push_tokens" (
           "id", "businessId", "userId", "deviceId", "token",
-          "platform", "appVersion", "isActive",
+          "platform", "appVersion", "channelVersion", "isActive",
           "createdAt", "updatedAt", "lastSeenAt", "lastErrorAt", "lastErrorCode"
         ) VALUES (
           ${newId}, ${businessId}, ${userId}, ${cleanDeviceId}, ${cleanToken},
-          ${resolvedPlatform}, ${cleanAppVersion}, true,
+          ${resolvedPlatform}, ${cleanAppVersion}, ${resolvedChannelVersion}, true,
           ${now}, ${now}, ${now}, NULL, NULL
         )
         ON CONFLICT ("deviceId") DO UPDATE SET
@@ -360,6 +414,7 @@ export class PushService implements OnModuleInit {
           "token" = EXCLUDED."token",
           "platform" = EXCLUDED."platform",
           "appVersion" = EXCLUDED."appVersion",
+          "channelVersion" = EXCLUDED."channelVersion",
           "isActive" = true,
           "updatedAt" = ${now},
           "lastSeenAt" = ${now},
@@ -373,6 +428,7 @@ export class PushService implements OnModuleInit {
       deviceId: cleanDeviceId,
       platform: resolvedPlatform,
       appVersion: cleanAppVersion,
+      channelVersion: resolvedChannelVersion,
       isActive: true,
       updatedAt: now.toISOString(),
     };
@@ -488,6 +544,7 @@ export class PushService implements OnModuleInit {
     businessId: string,
     category: PushCategory,
     userIds: string[],
+    orgOwnerUserIds?: ReadonlySet<string>,
   ): Promise<string[]> {
     if (userIds.length === 0 || MANDATORY_PUSH_CATEGORIES.has(category)) {
       return userIds;
@@ -518,6 +575,7 @@ export class PushService implements OnModuleInit {
 
     const deniedUsers = new Set<string>();
     for (const row of rows) {
+      if (orgOwnerUserIds?.has(row.userId)) continue;
       const overrides = sanitizeStoredOverrides(row.moduleOverrides, null);
       if (overrides.modules[requiredModule] === 'NONE') {
         deniedUsers.add(row.userId);
@@ -528,11 +586,130 @@ export class PushService implements OnModuleInit {
     return userIds.filter((uid) => !deniedUsers.has(uid));
   }
 
+  private async getUserPushSettings(userId: string): Promise<{
+    reminderFrequency: ReminderFrequency;
+    largeSaleThreshold: number | null;
+  }> {
+    const rows = await this.prisma.$queryRaw<UserPushSettingsRow[]>`
+      SELECT "userId", "reminderFrequency", "largeSaleThreshold"
+      FROM "pos_push_user_settings"
+      WHERE "userId" = ${userId}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    const freqRaw = row?.reminderFrequency;
+    const reminderFrequency: ReminderFrequency =
+      freqRaw && (REMINDER_FREQUENCIES as readonly string[]).includes(freqRaw)
+        ? (freqRaw as ReminderFrequency)
+        : DEFAULT_REMINDER_FREQUENCY;
+    const largeSaleThreshold =
+      row?.largeSaleThreshold != null && Number.isFinite(Number(row.largeSaleThreshold))
+        ? Number(row.largeSaleThreshold)
+        : null;
+    return { reminderFrequency, largeSaleThreshold };
+  }
+
   private getDefaultEnabled(category: PushCategory): boolean {
     if (MANDATORY_PUSH_CATEGORIES.has(category)) {
       return true;
     }
     return !DEFAULT_DISABLED_CATEGORIES.has(category);
+  }
+
+  private normalizeDaysOfWeek(raw?: number[] | null): number[] {
+    if (!Array.isArray(raw)) return [...ALL_DAYS_OF_WEEK];
+    const clean = Array.from(
+      new Set(
+        raw
+          .map((d) => Math.floor(Number(d)))
+          .filter((d) => Number.isInteger(d) && d >= 1 && d <= 7),
+      ),
+    ).sort((a, b) => a - b);
+    return clean;
+  }
+
+  /**
+   * 430a (#5): deriva el horario efectivo de cada aviso programado para un usuario.
+   * - Si existe fila explícita en pos_push_user_schedules, se respeta (isCustom = true).
+   * - Si NO existe fila explícita y el aviso depende de reminderFrequency (los 7 matutinos),
+   *   migra en caliente WEEKLY_MONDAY -> DAILY [1] 08:00 y NONE -> NONE, sin tocar DAILY_SUMMARY.
+   */
+  resolveScheduledAlertsForUserFromRows(
+    allowedCategories: ReadonlySet<PushCategory>,
+    legacyReminderFrequency: ReminderFrequency,
+    savedRows: UserScheduleRow[],
+  ): ResolvedScheduledAlertPreference[] {
+    const morningSet = new Set<ScheduledAlertKey>(MORNING_REMINDER_SCHEDULE_KEYS);
+    const savedMap = new Map<string, UserScheduleRow>();
+    for (const r of savedRows) {
+      savedMap.set(r.scheduleKey, r);
+    }
+
+    const result: ResolvedScheduledAlertPreference[] = [];
+    for (const def of DEFAULT_SCHEDULED_ALERTS) {
+      if (!allowedCategories.has(def.category)) continue;
+
+      const saved = savedMap.get(def.key);
+      if (saved) {
+        const freq: ScheduledAlertFrequency = (
+          SCHEDULED_ALERT_FREQUENCIES as readonly string[]
+        ).includes(saved.frequency)
+          ? (saved.frequency as ScheduledAlertFrequency)
+          : def.frequency;
+        const normalizedDays = this.normalizeDaysOfWeek(saved.daysOfWeek);
+        result.push({
+          key: def.key,
+          category: def.category,
+          frequency: freq,
+          daysOfWeek:
+            normalizedDays.length > 0 ? normalizedDays : [...def.daysOfWeek],
+          timeOfDay: saved.timeOfDay || def.timeOfDay,
+          usesMilestones: def.usesMilestones,
+          isCustom: true,
+        });
+        continue;
+      }
+
+      // Sin fila explícita: derivar desde reminderFrequency solo para los 7 avisos matutinos
+      if (morningSet.has(def.key)) {
+        if (legacyReminderFrequency === 'NONE') {
+          result.push({
+            key: def.key,
+            category: def.category,
+            frequency: 'NONE',
+            daysOfWeek: [...def.daysOfWeek],
+            timeOfDay: def.timeOfDay,
+            usesMilestones: def.usesMilestones,
+            isCustom: false,
+          });
+          continue;
+        }
+        if (legacyReminderFrequency === 'WEEKLY_MONDAY') {
+          result.push({
+            key: def.key,
+            category: def.category,
+            frequency: 'DAILY',
+            daysOfWeek: [1],
+            timeOfDay: def.timeOfDay,
+            usesMilestones: def.usesMilestones,
+            isCustom: false,
+          });
+          continue;
+        }
+      }
+
+      result.push({
+        key: def.key,
+        category: def.category,
+        frequency: def.frequency,
+        daysOfWeek: [...def.daysOfWeek],
+        timeOfDay: def.timeOfDay,
+        usesMilestones: def.usesMilestones,
+        isCustom: false,
+      });
+    }
+
+    return result;
   }
 
   async getPreferences(
@@ -547,12 +724,21 @@ export class PushService implements OnModuleInit {
       businessId,
       userPermissions,
     );
+    const allowedSet = new Set(allowedCategories);
 
-    const rows = await this.prisma.$queryRaw<PreferenceRow[]>`
-      SELECT "userId", "category", "enabled", "quietStart", "quietEnd"
-      FROM "pos_push_preferences"
-      WHERE "userId" = ${userId}
-    `;
+    const [rows, userSettings, scheduleRows] = await Promise.all([
+      this.prisma.$queryRaw<PreferenceRow[]>`
+        SELECT "userId", "category", "enabled", "quietStart", "quietEnd"
+        FROM "pos_push_preferences"
+        WHERE "userId" = ${userId}
+      `,
+      this.getUserPushSettings(userId),
+      this.prisma.$queryRaw<UserScheduleRow[]>`
+        SELECT "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+        FROM "pos_push_user_schedules"
+        WHERE "userId" = ${userId}
+      `,
+    ]);
 
     const rowMap = new Map<string, PreferenceRow>();
     for (const r of rows) {
@@ -588,10 +774,28 @@ export class PushService implements OnModuleInit {
       };
     });
 
+    const resolvedSchedules = this.resolveScheduledAlertsForUserFromRows(
+      allowedSet,
+      userSettings.reminderFrequency,
+      scheduleRows,
+    );
+
     return {
       quietStart: firstQuietStart,
       quietEnd: firstQuietEnd,
+      reminderFrequency: userSettings.reminderFrequency,
+      largeSaleThreshold: userSettings.largeSaleThreshold,
       preferences,
+      scheduledAlerts: resolvedSchedules.map(
+        ({ key, category, frequency, daysOfWeek, timeOfDay, usesMilestones }) => ({
+          key,
+          category,
+          frequency,
+          daysOfWeek,
+          timeOfDay,
+          usesMilestones,
+        }),
+      ),
     };
   }
 
@@ -669,9 +873,153 @@ export class PushService implements OnModuleInit {
       }
     }
 
+    const scheduledItems = dto.scheduledAlerts || [];
+    for (const sItem of scheduledItems) {
+      const def = DEFAULT_SCHEDULED_ALERT_MAP.get(sItem.key);
+      if (!def || !allowedSet.has(def.category)) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'CATEGORY_FORBIDDEN_FOR_ROLE',
+          message:
+            'No tenés permiso para configurar este aviso programado.',
+        });
+      }
+      if (sItem.frequency !== 'NONE' && sItem.daysOfWeek !== undefined) {
+        const cleanDays = this.normalizeDaysOfWeek(sItem.daysOfWeek);
+        if (cleanDays.length === 0) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'INVALID_SCHEDULE_DAYS',
+            message: 'Elegí al menos un día de la semana para este aviso.',
+          });
+        }
+      }
+    }
+
     const now = new Date();
+    const hasUserSettingsUpdate =
+      dto.reminderFrequency !== undefined || dto.largeSaleThreshold !== undefined;
 
     await this.prisma.$transaction(async (tx) => {
+      let previousReminderFrequency: ReminderFrequency = DEFAULT_REMINDER_FREQUENCY;
+
+      if (hasUserSettingsUpdate) {
+        const existingSettingsRows = await tx.$queryRaw<UserPushSettingsRow[]>`
+          SELECT "userId", "reminderFrequency", "largeSaleThreshold"
+          FROM "pos_push_user_settings"
+          WHERE "userId" = ${userId}
+          LIMIT 1
+        `;
+        const current = existingSettingsRows[0];
+        previousReminderFrequency =
+          current?.reminderFrequency &&
+          (REMINDER_FREQUENCIES as readonly string[]).includes(current.reminderFrequency)
+            ? (current.reminderFrequency as ReminderFrequency)
+            : DEFAULT_REMINDER_FREQUENCY;
+        const nextFrequency =
+          dto.reminderFrequency !== undefined
+            ? dto.reminderFrequency
+            : previousReminderFrequency;
+        const nextThreshold =
+          dto.largeSaleThreshold !== undefined
+            ? dto.largeSaleThreshold === null
+              ? null
+              : Number(Number(dto.largeSaleThreshold).toFixed(2))
+            : current?.largeSaleThreshold != null
+              ? Number(current.largeSaleThreshold)
+              : null;
+
+        await tx.$executeRaw`
+          INSERT INTO "pos_push_user_settings" (
+            "userId", "reminderFrequency", "largeSaleThreshold", "updatedAt"
+          ) VALUES (
+            ${userId}, ${nextFrequency}, ${nextThreshold}, ${now}
+          )
+          ON CONFLICT ("userId") DO UPDATE SET
+            "reminderFrequency" = EXCLUDED."reminderFrequency",
+            "largeSaleThreshold" = EXCLUDED."largeSaleThreshold",
+            "updatedAt" = ${now}
+        `;
+      }
+
+      // 430a: Guardar horarios individuales por aviso programado
+      if (scheduledItems.length > 0) {
+        const existingSchedRows = await tx.$queryRaw<UserScheduleRow[]>`
+          SELECT "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+          FROM "pos_push_user_schedules"
+          WHERE "userId" = ${userId}
+        `;
+        const existingSchedMap = new Map(
+          existingSchedRows.map((r) => [r.scheduleKey, r]),
+        );
+
+        for (const sItem of scheduledItems) {
+          const def = DEFAULT_SCHEDULED_ALERT_MAP.get(sItem.key)!;
+          const prev = existingSchedMap.get(sItem.key);
+          const resolvedDays =
+            sItem.daysOfWeek !== undefined
+              ? this.normalizeDaysOfWeek(sItem.daysOfWeek)
+              : prev?.daysOfWeek?.length
+                ? this.normalizeDaysOfWeek(prev.daysOfWeek)
+                : [...def.daysOfWeek];
+          const finalDays =
+            resolvedDays.length > 0 ? resolvedDays : [...def.daysOfWeek];
+          const finalTime =
+            sItem.timeOfDay || prev?.timeOfDay || def.timeOfDay;
+          const id = crypto.randomUUID();
+
+          await tx.$executeRaw`
+            INSERT INTO "pos_push_user_schedules" (
+              "id", "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+            ) VALUES (
+              ${id}, ${userId}, ${sItem.key}, ${sItem.frequency},
+              ${finalDays}::int[], ${finalTime}, ${now}
+            )
+            ON CONFLICT ("userId", "scheduleKey") DO UPDATE SET
+              "frequency" = EXCLUDED."frequency",
+              "daysOfWeek" = EXCLUDED."daysOfWeek",
+              "timeOfDay" = EXCLUDED."timeOfDay",
+              "updatedAt" = ${now}
+          `;
+        }
+      } else if (
+        dto.reminderFrequency !== undefined &&
+        dto.reminderFrequency !== previousReminderFrequency
+      ) {
+        // 430a (#5 y #6): App vieja cambió reminderFrequency a un valor DISTINTO al guardado.
+        // Sincronizar SOLO los 7 avisos matutinos que dependen de reminderFrequency (nunca DAILY_SUMMARY).
+        for (const key of MORNING_REMINDER_SCHEDULE_KEYS) {
+          const def = DEFAULT_SCHEDULED_ALERT_MAP.get(key)!;
+          let nextFreq: ScheduledAlertFrequency = def.frequency;
+          let nextDays: number[] = [...def.daysOfWeek];
+          const nextTime = def.timeOfDay;
+
+          if (dto.reminderFrequency === 'NONE') {
+            nextFreq = 'NONE';
+          } else if (dto.reminderFrequency === 'WEEKLY_MONDAY') {
+            nextFreq = 'DAILY';
+            nextDays = [1];
+          }
+
+          const id = crypto.randomUUID();
+          await tx.$executeRaw`
+            INSERT INTO "pos_push_user_schedules" (
+              "id", "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+            ) VALUES (
+              ${id}, ${userId}, ${key}, ${nextFreq},
+              ${nextDays}::int[], ${nextTime}, ${now}
+            )
+            ON CONFLICT ("userId", "scheduleKey") DO UPDATE SET
+              "frequency" = EXCLUDED."frequency",
+              "daysOfWeek" = EXCLUDED."daysOfWeek",
+              "timeOfDay" = EXCLUDED."timeOfDay",
+              "updatedAt" = ${now}
+          `;
+        }
+      }
+
       // Si enviaron quietStart/quietEnd globales sin lista de preferencias, aplicar a todas las categorías permitidas
       if (items.length === 0 && (hasGlobalQuietStart || hasGlobalQuietEnd)) {
         for (const category of allowedSet) {
@@ -852,10 +1200,25 @@ export class PushService implements OnModuleInit {
     }
   }
 
+  private formatQuantity(val: number): string {
+    const n = Number(val || 0);
+    if (Number.isInteger(n)) return String(n);
+    return Number(n.toFixed(3)).toString();
+  }
+
+  private formatProductList(names: string[]): string {
+    const clean = names.map((n) => (n || '').trim()).filter(Boolean);
+    if (clean.length === 0) return 'Revisá tu inventario.';
+    if (clean.length === 1) return `${clean[0]}.`;
+    if (clean.length === 2) return `${clean[0]} y ${clean[1]}.`;
+    const rest = clean.length - 2;
+    return `${clean[0]}, ${clean[1]} y ${rest} más.`;
+  }
+
   /**
-   * 300b (#1 STOCK_BAJO): agrupa productos que acaban de cruzar minStock en la misma operación
-   * en un solo aviso, con dedupe diario (hora Managua) por producto. Fire-and-forget.
-   * Toda la lógica asíncrona corre dentro de try/catch interno: la promesa nunca se rechaza.
+   * 300b + 424a (#1 STOCK_BAJO): agrupa productos que acaban de cruzar minStock en la misma operación
+   * en un solo aviso con nombres y cantidades reales, dedupe diario (hora Managua) por producto
+   * y registro de detección inicial en pos_push_reminder_state (lastMilestone = 0). Fire-and-forget.
    */
   notifyLowStockCrossed(businessId: string, productIds: string[]): Promise<void> {
     try {
@@ -868,7 +1231,8 @@ export class PushService implements OnModuleInit {
       return Promise.resolve()
         .then(async () => {
           try {
-            const todayManagua = formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE);
+            const now = new Date();
+            const todayManagua = formatDateInTimezone(now, DEFAULT_BUSINESS_TIMEZONE);
             const candidateKeys = uniqueIds.map((pid) => `stock_bajo:${todayManagua}:${pid}`);
 
             const alreadySentRows = await this.prisma.$queryRaw<{ dedupeKey: string }[]>`
@@ -886,37 +1250,88 @@ export class PushService implements OnModuleInit {
 
             if (freshIds.length === 0) return;
 
-            const count = freshIds.length;
-            const body =
-              count === 1
-                ? '1 producto quedó con stock bajo. Revisá tu inventario.'
-                : `${count} productos con stock bajo. Revisá tu inventario.`;
+            const products = await this.prisma.product.findMany({
+              where: {
+                businessId,
+                id: { in: freshIds },
+                isActive: true,
+                trackStock: true,
+              },
+              select: { id: true, name: true, stock: true, minStock: true },
+            });
+            if (products.length === 0) return;
 
-            const primaryDedupeKey = `stock_bajo:${todayManagua}:${freshIds[0]}`;
+            // Registrar detección en pos_push_reminder_state (lastMilestone = 0 indica que ya salió aviso del momento)
+            try {
+              const stateIds = products.map(() => crypto.randomUUID());
+              const stateTypes = products.map((p) =>
+                Number(p.stock || 0) <= 0 ? 'OUT_OF_STOCK' : 'LOW_STOCK',
+              );
+              const entityIds = products.map((p) => p.id);
+              await this.prisma.$executeRaw`
+                INSERT INTO "pos_push_reminder_state" (
+                  "id", "businessId", "itemType", "entityId", "firstDetectedAt", "lastMilestone", "resolvedAt", "updatedAt"
+                )
+                SELECT t.id, ${businessId}, t.item_type, t.entity_id, ${now}, 0, NULL, ${now}
+                FROM UNNEST(${stateIds}::text[], ${stateTypes}::text[], ${entityIds}::text[]) AS t(id, item_type, entity_id)
+                ON CONFLICT ("businessId", "itemType", "entityId") DO UPDATE SET
+                  "firstDetectedAt" = CASE
+                    WHEN "pos_push_reminder_state"."resolvedAt" IS NOT NULL THEN EXCLUDED."firstDetectedAt"
+                    ELSE "pos_push_reminder_state"."firstDetectedAt"
+                  END,
+                  "lastMilestone" = COALESCE("pos_push_reminder_state"."lastMilestone", 0),
+                  "resolvedAt" = NULL,
+                  "updatedAt" = ${now}
+              `;
+            } catch {}
+
+            let title: string;
+            let body: string;
+
+            if (products.length === 1) {
+              const p = products[0];
+              const stockVal = Math.max(0, Number(p.stock || 0));
+              const minVal = Number(p.minStock || 0);
+              if (stockVal <= 0) {
+                title = `Se acabó ${p.name}`;
+                body = 'Se vendió la última unidad.';
+              } else {
+                title = `Se está acabando ${p.name}`;
+                body = `Quedan ${this.formatQuantity(stockVal)}. Tu mínimo es ${this.formatQuantity(minVal)}.`;
+              }
+            } else {
+              const allZero = products.every((p) => Number(p.stock || 0) <= 0);
+              title = allZero
+                ? `Se acabaron ${products.length} productos`
+                : `${products.length} productos por acabarse`;
+              body = this.formatProductList(products.map((p) => p.name));
+            }
+
+            const primaryDedupeKey = `stock_bajo:${todayManagua}:${products[0].id}`;
             const res = await this.send({
               businessId,
               roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
               category: PushCategory.STOCK_BAJO,
-              title: 'Stock bajo',
+              title,
               body,
               data: {
                 category: PushCategory.STOCK_BAJO,
                 screen: 'inventory_alerts',
-                id: freshIds[0],
+                id: products[0].id,
               },
               dedupeKey: primaryDedupeKey,
               dedupeWindowMinutes: 1440,
             });
 
             // Si hubo más de 1 producto en el lote y se envió, registrar clave dedupe por cada producto restante
-            if (res.sent > 0 && freshIds.length > 1) {
-              for (const pid of freshIds.slice(1)) {
+            if (res.sent > 0 && products.length > 1) {
+              for (const p of products.slice(1)) {
                 await this.writePushLog({
                   businessId,
                   userId: null,
                   deviceId: null,
                   category: PushCategory.STOCK_BAJO,
-                  dedupeKey: `stock_bajo:${todayManagua}:${pid}`,
+                  dedupeKey: `stock_bajo:${todayManagua}:${p.id}`,
                   status: 'SENT',
                   errorCode: null,
                 }).catch(() => {});
@@ -926,6 +1341,122 @@ export class PushService implements OnModuleInit {
             try {
               this.logger.warn(
                 `[PushService.notifyLowStockCrossed] Error silencioso: ${err?.message || 'desconocido'}`,
+              );
+            } catch {}
+          }
+        })
+        .catch(() => {});
+    } catch {
+      return Promise.resolve();
+    }
+  }
+
+  /**
+   * 424a (#2 VENTA_GRANDE): apagado por defecto. Avisa solo a usuarios de gestión
+   * distintos al actor que tengan VENTA_GRANDE encendida y un umbral <= total.
+   * Fire-and-forget: nunca retrasa ni rompe una venta.
+   */
+  notifyLargeSale(params: {
+    businessId: string;
+    saleId: string;
+    invoiceNumber: string;
+    total: number;
+    actorId?: string | null;
+    actorName?: string | null;
+    occurredAt?: Date;
+    syncedOffline?: boolean;
+    salesCount?: number;
+    dedupeKey?: string;
+  }): Promise<void> {
+    try {
+      const totalNum = Number(params.total || 0);
+      if (!params.businessId || !params.saleId || totalNum <= 0) {
+        return Promise.resolve();
+      }
+
+      return Promise.resolve()
+        .then(async () => {
+          try {
+            const bizCtx = await this.resolveBusinessContext(params.businessId);
+            const excludeIds =
+              params.actorId && params.actorId !== 'system' ? [params.actorId] : [];
+            const { allUserIds, orgOwnerUserIds } =
+              await this.resolveEligibleUserIdsForBusinessRoles(
+                params.businessId,
+                bizCtx.organizationId,
+                [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+                excludeIds,
+              );
+            if (allUserIds.length === 0) return;
+
+            const permittedIds = await this.filterUserIdsByCategoryPermission(
+              params.businessId,
+              PushCategory.VENTA_GRANDE,
+              allUserIds,
+              orgOwnerUserIds,
+            );
+            if (permittedIds.length === 0) return;
+
+            const matchedRows = await this.prisma.$queryRaw<{ userId: string }[]>`
+              SELECT p."userId"
+              FROM "pos_push_preferences" p
+              INNER JOIN "pos_push_user_settings" s ON s."userId" = p."userId"
+              WHERE p."category" = ${PushCategory.VENTA_GRANDE}
+                AND p."enabled" = true
+                AND p."userId" = ANY(${permittedIds}::text[])
+                AND s."largeSaleThreshold" IS NOT NULL
+                AND s."largeSaleThreshold" > 0
+                AND s."largeSaleThreshold" <= ${totalNum}
+            `;
+            const matchingUserIds = matchedRows.map((r) => r.userId);
+            if (matchingUserIds.length === 0) return;
+
+            let resolvedActorName = (params.actorName || '').trim();
+            if (!resolvedActorName && params.actorId && params.actorId !== 'system') {
+              const u = await this.prisma.user.findUnique({
+                where: { id: params.actorId },
+                select: { name: true },
+              });
+              resolvedActorName = (u?.name || '').trim();
+            }
+            if (!resolvedActorName) resolvedActorName = 'Un cajero';
+
+            const amtFormatted = totalNum.toLocaleString('en-US', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            });
+            const count = params.salesCount && params.salesCount > 1 ? params.salesCount : 1;
+            const title =
+              count > 1
+                ? `${count} ventas grandes sincronizadas`
+                : `Venta grande de C$ ${amtFormatted}`;
+            const body =
+              count > 1
+                ? `Mayor: C$ ${amtFormatted} (${params.invoiceNumber}).`
+                : `${resolvedActorName} · Comprobante ${params.invoiceNumber}.`;
+
+            await this.send({
+              businessId: params.businessId,
+              userIds: matchingUserIds,
+              category: PushCategory.VENTA_GRANDE,
+              title,
+              body,
+              data: {
+                category: PushCategory.VENTA_GRANDE,
+                screen: 'sales_detail',
+                id: params.saleId,
+                ...(params.occurredAt
+                  ? { occurredAt: params.occurredAt.toISOString() }
+                  : {}),
+                ...(params.syncedOffline ? { syncedOffline: 'true' } : {}),
+              },
+              dedupeKey: params.dedupeKey || `venta_grande:${params.saleId}`,
+              dedupeWindowMinutes: 1440,
+            });
+          } catch (err: any) {
+            try {
+              this.logger.warn(
+                `[PushService.notifyLargeSale] Error silencioso: ${err?.message || 'desconocido'}`,
               );
             } catch {}
           }
@@ -1147,18 +1678,103 @@ export class PushService implements OnModuleInit {
     }
   }
 
+  private async resolveBusinessContext(businessId: string): Promise<{
+    businessName: string;
+    organizationId: string | null;
+    isMultiBranchOrg: boolean;
+  }> {
+    const businessRow = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: { name: true, organizationId: true },
+    });
+    const businessName = (businessRow?.name || '').trim();
+    const organizationId = businessRow?.organizationId || null;
+    let isMultiBranchOrg = false;
+    if (organizationId) {
+      const activeBranches = await this.prisma.business.count({
+        where: { organizationId, isActive: true },
+      });
+      isMultiBranchOrg = activeBranches > 1;
+    }
+    return { businessName, organizationId, isMultiBranchOrg };
+  }
+
+  private async resolveEligibleUserIdsForBusinessRoles(
+    businessId: string,
+    organizationId: string | null,
+    roles: UserRole[],
+    excludeUserIds?: string[],
+  ): Promise<{ allUserIds: string[]; orgOwnerUserIds: Set<string> }> {
+    const roleStrings = roles.map((r) => String(r));
+    const includesManagementRole =
+      roles.includes(UserRole.ENCARGADO) || roles.includes(UserRole.SUPERADMIN);
+
+    const [localRows, assignedRows, ownerRows] = await Promise.all([
+      this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT "id"
+        FROM "users"
+        WHERE "businessId" = ${businessId}
+          AND "isActive" = true
+          AND "role"::text = ANY(${roleStrings}::text[])
+      `,
+      this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT u."id"
+        FROM "user_business_access" uba
+        INNER JOIN "users" u ON u."id" = uba."user_id" AND u."isActive" = true
+        WHERE uba."business_id" = ${businessId}
+          AND COALESCE(uba."role", u."role")::text = ANY(${roleStrings}::text[])
+      `,
+      organizationId && includesManagementRole
+        ? this.prisma.$queryRaw<{ id: string }[]>`
+            SELECT u."id"
+            FROM "organization_owners" oo
+            INNER JOIN "users" u ON u."id" = oo."user_id" AND u."isActive" = true
+            WHERE oo."organization_id" = ${organizationId}
+          `
+        : Promise.resolve([] as { id: string }[]),
+    ]);
+
+    const excluded = new Set(excludeUserIds || []);
+    const orgOwnerUserIds = new Set<string>();
+    const allSet = new Set<string>();
+
+    for (const r of ownerRows) {
+      if (!excluded.has(r.id)) {
+        orgOwnerUserIds.add(r.id);
+        allSet.add(r.id);
+      }
+    }
+    for (const r of localRows) {
+      if (!excluded.has(r.id)) allSet.add(r.id);
+    }
+    for (const r of assignedRows) {
+      if (!excluded.has(r.id)) allSet.add(r.id);
+    }
+
+    return {
+      allUserIds: Array.from(allSet),
+      orgOwnerUserIds,
+    };
+  }
+
   private async executeSend(
     input: SendPushInput,
     dedupeKey: string | null,
   ): Promise<SendPushResult> {
-    // 413c: Contenido corto sin PII; data incluye { category, screen, id, businessId, businessName }
-    const safeTitle = String(input.title || '').trim().slice(0, 100);
+    // 413c + 424a: Contenido corto sin PII; data incluye { category, screen, id, businessId, businessName, ... }
+    const bizCtx = await this.resolveBusinessContext(input.businessId);
+    const businessName = bizCtx.businessName;
+    const rawTitle = String(input.title || '').trim();
+    const shouldPrefixBranch =
+      bizCtx.isMultiBranchOrg &&
+      Boolean(businessName) &&
+      !input.skipBranchTitlePrefix &&
+      !input.deviceId &&
+      !rawTitle.toLowerCase().startsWith(businessName.toLowerCase());
+    const safeTitle = (
+      shouldPrefixBranch ? `${businessName} · ${rawTitle}` : rawTitle
+    ).slice(0, 100);
     const safeBody = String(input.body || '').trim().slice(0, 200);
-    const businessRow = await this.prisma.business.findUnique({
-      where: { id: input.businessId },
-      select: { name: true },
-    });
-    const businessName = (businessRow?.name || '').trim();
     const safeData: Record<string, string> = {
       category: String(input.data?.category || input.category),
       screen: String(input.data?.screen || ''),
@@ -1167,18 +1783,19 @@ export class PushService implements OnModuleInit {
       businessName,
       ...(input.data?.occurredAt ? { occurredAt: String(input.data.occurredAt) } : {}),
       ...(input.data?.syncedOffline ? { syncedOffline: String(input.data.syncedOffline) } : {}),
+      ...(input.data?.scope ? { scope: String(input.data.scope) } : {}),
     };
 
     // 300f: guardar en el historial por destinatario ANTES de intentar Firebase y aunque Firebase falle
     if (!input.skipInbox) {
-      await this.recordUserNotifications(input, safeTitle, safeBody, safeData);
+      await this.recordUserNotifications(input, bizCtx, safeTitle, safeBody, safeData);
     }
 
     if (!this.isEnabled() || !this.messagingClient) {
       return { sent: 0, failed: 0, skipped: 'PUSH_DISABLED' };
     }
 
-    const targets = await this.resolveTargets(input);
+    const targets = await this.resolveTargets(input, bizCtx);
 
     if (targets.length === 0) {
       return { sent: 0, failed: 0, skipped: 0 };
@@ -1201,16 +1818,43 @@ export class PushService implements OnModuleInit {
       prefMap.set(p.userId, p);
     }
 
-    const isMandatory = MANDATORY_PUSH_CATEGORIES.has(input.category);
-    const managuaNow = getManaguaDateParts(new Date());
+    const bypassCategoryEnabled =
+      MANDATORY_PUSH_CATEGORIES.has(input.category) ||
+      Boolean(input.skipCategoryPreferenceCheck);
+    const bypassQuietHours =
+      MANDATORY_PUSH_CATEGORIES.has(input.category) ||
+      Boolean(input.ignoreQuietHours);
+
+    // Si se requiere evaluar horario silencioso, cargar también quietStart/quietEnd global de respaldo por usuario
+    const fallbackQuietMap = new Map<string, { quietStart: string; quietEnd: string }>();
+    if (!bypassQuietHours && distinctUserIds.length > 0) {
+      const qRows = await this.prisma.$queryRaw<
+        { userId: string; quietStart: string; quietEnd: string }[]
+      >`
+        SELECT DISTINCT ON ("userId") "userId", "quietStart", "quietEnd"
+        FROM "pos_push_preferences"
+        WHERE "userId" = ANY(${distinctUserIds}::text[])
+          AND "quietStart" IS NOT NULL
+          AND "quietEnd" IS NOT NULL
+        ORDER BY "userId", "updatedAt" DESC
+      `;
+      for (const q of qRows) {
+        fallbackQuietMap.set(q.userId, {
+          quietStart: q.quietStart,
+          quietEnd: q.quietEnd,
+        });
+      }
+    }
+
+    const managuaNow = getManaguaDateParts(input.referenceDate || new Date());
     const currentMinutes = managuaNow.hour * 60 + managuaNow.minute;
 
     const eligibleTargets: ActiveTokenRow[] = [];
     let skippedCount = 0;
 
     for (const target of targets) {
-      if (!isMandatory) {
-        const pref = prefMap.get(target.userId);
+      const pref = prefMap.get(target.userId);
+      if (!bypassCategoryEnabled) {
         const isEnabled = pref
           ? Boolean(pref.enabled)
           : this.getDefaultEnabled(input.category);
@@ -1228,11 +1872,15 @@ export class PushService implements OnModuleInit {
           });
           continue;
         }
+      }
 
+      if (!bypassQuietHours) {
+        const qStart = pref?.quietStart || fallbackQuietMap.get(target.userId)?.quietStart;
+        const qEnd = pref?.quietEnd || fallbackQuietMap.get(target.userId)?.quietEnd;
         if (
-          pref?.quietStart &&
-          pref?.quietEnd &&
-          this.isWithinQuietHours(currentMinutes, pref.quietStart, pref.quietEnd)
+          qStart &&
+          qEnd &&
+          this.isWithinQuietHours(currentMinutes, qStart, qEnd)
         ) {
           skippedCount++;
           await this.writePushLog({
@@ -1258,65 +1906,81 @@ export class PushService implements OnModuleInit {
     const priority: 'high' | 'normal' = HIGH_PRIORITY_CATEGORIES.has(input.category)
       ? 'high'
       : 'normal';
-    const channelId = input.category.toLowerCase();
+
+    // 424a (#6): agrupar destinatarios por canal Android (v1 para apps viejas, v2 con sonido para apps nuevas)
+    const targetsByChannel = new Map<string, ActiveTokenRow[]>();
+    for (const target of eligibleTargets) {
+      const resolvedChannel = resolveAndroidChannelId(
+        input.category,
+        target.channelVersion,
+      );
+      const list = targetsByChannel.get(resolvedChannel);
+      if (list) {
+        list.push(target);
+      } else {
+        targetsByChannel.set(resolvedChannel, [target]);
+      }
+    }
 
     let sentCount = 0;
     let failedCount = 0;
 
-    // Envío en lotes de hasta 500 tokens (límite de FCM HTTP v1 multicast)
-    for (let i = 0; i < eligibleTargets.length; i += FCM_MULTICAST_BATCH_SIZE) {
-      const batch = eligibleTargets.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
-      const batchTokens = batch.map((b) => b.token);
+    for (const [channelId, channelTargets] of targetsByChannel.entries()) {
+      // Envío en lotes de hasta 500 tokens (límite de FCM HTTP v1 multicast)
+      for (let i = 0; i < channelTargets.length; i += FCM_MULTICAST_BATCH_SIZE) {
+        const batch = channelTargets.slice(i, i + FCM_MULTICAST_BATCH_SIZE);
+        const batchTokens = batch.map((b) => b.token);
 
-      const batchResponse = await this.messagingClient!.sendEachForMulticast({
-        tokens: batchTokens,
-        notification: {
-          title: safeTitle,
-          body: safeBody,
-        },
-        data: safeData,
-        android: {
-          priority,
+        const batchResponse = await this.messagingClient!.sendEachForMulticast({
+          tokens: batchTokens,
           notification: {
-            channelId,
-            sound: 'default',
+            title: safeTitle,
+            body: safeBody,
           },
-        },
-      });
+          data: safeData,
+          android: {
+            priority,
+            notification: {
+              channelId,
+              sound: 'default',
+            },
+          },
+        });
 
-      for (let j = 0; j < batch.length; j++) {
-        const target = batch[j];
-        const res = batchResponse.responses[j];
+        for (let j = 0; j < batch.length; j++) {
+          const target = batch[j];
+          const res = batchResponse.responses[j];
 
-        if (res?.success) {
-          sentCount++;
-          await this.writePushLog({
-            businessId: input.businessId,
-            userId: target.userId,
-            deviceId: target.deviceId,
-            category: input.category,
-            dedupeKey,
-            status: 'SENT',
-            errorCode: null,
-          });
-        } else {
-          failedCount++;
-          const errorCode = this.extractErrorCode(res?.error);
-          const tokenTail = target.token ? target.token.slice(-6) : '??????';
-          const willDeactivate = this.isInvalidTokenError(errorCode);
-          this.logger.warn(
-            `[PushService] Fallo FCM (category=${input.category}, deviceId=${target.deviceId}, token=...${tokenTail}, code=${errorCode}, deactivated=${willDeactivate})`,
-          );
-          await this.handleTokenSendError(target.id, errorCode);
-          await this.writePushLog({
-            businessId: input.businessId,
-            userId: target.userId,
-            deviceId: target.deviceId,
-            category: input.category,
-            dedupeKey,
-            status: 'FAILED',
-            errorCode,
-          });
+          if (res?.success) {
+            sentCount++;
+            await this.writePushLog({
+              businessId: input.businessId,
+              userId: target.userId,
+              deviceId: target.deviceId,
+              category: input.category,
+              dedupeKey,
+              status: 'SENT',
+              errorCode: null,
+            });
+          } else {
+            failedCount++;
+            const errorCode = this.extractErrorCode(res?.error);
+            const tokenTail = target.token ? target.token.slice(-6) : '??????';
+            const willDeactivate = this.isInvalidTokenError(errorCode);
+            this.logger.warn(
+              `[PushService] Fallo FCM (category=${input.category}, deviceId=${target.deviceId}, token=...${tokenTail}, code=${errorCode}, deactivated=${willDeactivate})`,
+            );
+            await this.handleTokenSendError(target.id, errorCode);
+            await this.writePushLog({
+              businessId: input.businessId,
+              userId: target.userId,
+              deviceId: target.deviceId,
+              category: input.category,
+              dedupeKey,
+              status: 'FAILED',
+              errorCode,
+            });
+          }
         }
       }
     }
@@ -1328,13 +1992,33 @@ export class PushService implements OnModuleInit {
     };
   }
 
-  private async resolveTargets(input: SendPushInput): Promise<ActiveTokenRow[]> {
+  private deduplicateTokenRows(
+    rows: ActiveTokenRow[],
+    preferredBusinessId: string,
+  ): ActiveTokenRow[] {
+    const byToken = new Map<string, ActiveTokenRow>();
+    for (const r of rows) {
+      const existing = byToken.get(r.token);
+      if (
+        !existing ||
+        (existing.businessId !== preferredBusinessId && r.businessId === preferredBusinessId)
+      ) {
+        byToken.set(r.token, r);
+      }
+    }
+    return Array.from(byToken.values());
+  }
+
+  private async resolveTargets(
+    input: SendPushInput,
+    bizCtx: { organizationId: string | null },
+  ): Promise<ActiveTokenRow[]> {
     let rows: ActiveTokenRow[] = [];
 
     if (input.deviceId) {
       if (input.allowRevokedDevice) {
         rows = await this.prisma.$queryRaw<ActiveTokenRow[]>`
-          SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform"
+          SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform", t."channelVersion"
           FROM "pos_push_tokens" t
           INNER JOIN "pos_devices" d
             ON d."businessId" = t."businessId"
@@ -1346,7 +2030,7 @@ export class PushService implements OnModuleInit {
         `;
       } else {
         rows = await this.prisma.$queryRaw<ActiveTokenRow[]>`
-          SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform"
+          SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform", t."channelVersion"
           FROM "pos_push_tokens" t
           INNER JOIN "users" u ON u."id" = t."userId" AND u."isActive" = true
           INNER JOIN "pos_devices" d
@@ -1360,36 +2044,64 @@ export class PushService implements OnModuleInit {
         `;
       }
     } else if (input.userIds && input.userIds.length > 0) {
-      rows = await this.prisma.$queryRaw<ActiveTokenRow[]>`
-        SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform"
-        FROM "pos_push_tokens" t
-        INNER JOIN "users" u ON u."id" = t."userId" AND u."isActive" = true
-        INNER JOIN "pos_devices" d
-          ON d."businessId" = t."businessId"
-         AND d."deviceId" = t."deviceId"
-         AND d."category" = 'MOBILE'
-         AND d."status" = 'ACTIVE'
-        WHERE t."businessId" = ${input.businessId}
-          AND t."userId" = ANY(${input.userIds}::text[])
-          AND t."isActive" = true
-      `;
+      const excluded = new Set(input.excludeUserIds || []);
+      const cleanUserIds = Array.from(
+        new Set(input.userIds.filter((uid) => uid && !excluded.has(uid))),
+      );
+      if (cleanUserIds.length > 0) {
+        // 424a (#8): tokens de la misma sucursal (v1 y v2) + tokens de otras sucursales solo si channelVersion >= 2
+        rows = await this.prisma.$queryRaw<ActiveTokenRow[]>`
+          SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform", t."channelVersion"
+          FROM "pos_push_tokens" t
+          INNER JOIN "users" u ON u."id" = t."userId" AND u."isActive" = true
+          INNER JOIN "pos_devices" d
+            ON d."businessId" = t."businessId"
+           AND d."deviceId" = t."deviceId"
+           AND d."category" = 'MOBILE'
+           AND d."status" = 'ACTIVE'
+          WHERE t."userId" = ANY(${cleanUserIds}::text[])
+            AND t."isActive" = true
+            AND (
+              t."businessId" = ${input.businessId}
+              OR COALESCE(t."channelVersion", 1) >= ${PUSH_CHANNEL_VERSION_V2}
+            )
+        `;
+      }
     } else if (input.roles && input.roles.length > 0) {
-      const roleStrings = input.roles.map((r) => String(r));
-      rows = await this.prisma.$queryRaw<ActiveTokenRow[]>`
-        SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform"
-        FROM "pos_push_tokens" t
-        INNER JOIN "users" u
-          ON u."id" = t."userId"
-         AND u."isActive" = true
-         AND u."role"::text = ANY(${roleStrings}::text[])
-        INNER JOIN "pos_devices" d
-          ON d."businessId" = t."businessId"
-         AND d."deviceId" = t."deviceId"
-         AND d."category" = 'MOBILE'
-         AND d."status" = 'ACTIVE'
-        WHERE t."businessId" = ${input.businessId}
-          AND t."isActive" = true
-      `;
+      const { allUserIds, orgOwnerUserIds } =
+        await this.resolveEligibleUserIdsForBusinessRoles(
+          input.businessId,
+          bizCtx.organizationId,
+          input.roles,
+          input.excludeUserIds,
+        );
+      if (allUserIds.length > 0) {
+        const permittedUserIds = await this.filterUserIdsByCategoryPermission(
+          input.businessId,
+          input.category,
+          allUserIds,
+          orgOwnerUserIds,
+        );
+        if (permittedUserIds.length > 0) {
+          // 424a (#5 y #8): misma sucursal para v1/v2; otras sucursales solo si channelVersion >= 2
+          rows = await this.prisma.$queryRaw<ActiveTokenRow[]>`
+            SELECT t."id", t."businessId", t."userId", t."deviceId", t."token", t."platform", t."channelVersion"
+            FROM "pos_push_tokens" t
+            INNER JOIN "users" u ON u."id" = t."userId" AND u."isActive" = true
+            INNER JOIN "pos_devices" d
+              ON d."businessId" = t."businessId"
+             AND d."deviceId" = t."deviceId"
+             AND d."category" = 'MOBILE'
+             AND d."status" = 'ACTIVE'
+            WHERE t."userId" = ANY(${permittedUserIds}::text[])
+              AND t."isActive" = true
+              AND (
+                t."businessId" = ${input.businessId}
+                OR COALESCE(t."channelVersion", 1) >= ${PUSH_CHANNEL_VERSION_V2}
+              )
+          `;
+        }
+      }
     }
 
     if (input.excludeUserIds && input.excludeUserIds.length > 0 && rows.length > 0) {
@@ -1397,7 +2109,12 @@ export class PushService implements OnModuleInit {
       rows = rows.filter((r) => !excluded.has(r.userId));
     }
 
-    if (rows.length > 0) {
+    if (input.minChannelVersion != null && rows.length > 0) {
+      const minV = input.minChannelVersion;
+      rows = rows.filter((r) => (r.channelVersion ?? 1) >= minV);
+    }
+
+    if (input.deviceId && rows.length > 0) {
       const allowedUserIds = new Set(
         await this.filterUserIdsByCategoryPermission(
           input.businessId,
@@ -1408,7 +2125,7 @@ export class PushService implements OnModuleInit {
       rows = rows.filter((r) => allowedUserIds.has(r.userId));
     }
 
-    return rows;
+    return this.deduplicateTokenRows(rows, input.businessId);
   }
 
   private async hasRecentDedupeSent(
@@ -1520,29 +2237,46 @@ export class PushService implements OnModuleInit {
   // HISTORIAL DE AVISOS POR USUARIO (300f — pos_user_notifications)
   // ═══════════════════════════════════════════════════════════════
 
-  private async resolveInboxRecipientUserIds(input: SendPushInput): Promise<string[]> {
-    let userIds: string[] = [];
-
+  private async resolveInboxRecipientUserIds(
+    input: SendPushInput,
+    bizCtx: { organizationId: string | null },
+  ): Promise<string[]> {
     if (input.userIds && input.userIds.length > 0) {
+      const excluded = new Set(input.excludeUserIds || []);
       const rows = await this.prisma.$queryRaw<{ id: string }[]>`
         SELECT "id"
         FROM "users"
-        WHERE "businessId" = ${input.businessId}
-          AND "isActive" = true
+        WHERE "isActive" = true
           AND "id" = ANY(${input.userIds}::text[])
       `;
-      userIds = rows.map((r) => r.id);
-    } else if (input.roles && input.roles.length > 0) {
-      const roleStrings = input.roles.map((r) => String(r));
-      const rows = await this.prisma.$queryRaw<{ id: string }[]>`
-        SELECT "id"
-        FROM "users"
-        WHERE "businessId" = ${input.businessId}
-          AND "isActive" = true
-          AND "role"::text = ANY(${roleStrings}::text[])
-      `;
-      userIds = rows.map((r) => r.id);
-    } else if (input.deviceId) {
+      const unique = Array.from(
+        new Set(rows.map((r) => r.id).filter((id) => !excluded.has(id))),
+      );
+      if (input.skipCategoryPreferenceCheck) return unique;
+      return this.filterUserIdsByCategoryPermission(
+        input.businessId,
+        input.category,
+        unique,
+      );
+    }
+
+    if (input.roles && input.roles.length > 0) {
+      const { allUserIds, orgOwnerUserIds } =
+        await this.resolveEligibleUserIdsForBusinessRoles(
+          input.businessId,
+          bizCtx.organizationId,
+          input.roles,
+          input.excludeUserIds,
+        );
+      return this.filterUserIdsByCategoryPermission(
+        input.businessId,
+        input.category,
+        allUserIds,
+        orgOwnerUserIds,
+      );
+    }
+
+    if (input.deviceId) {
       const rows = await this.prisma.$queryRaw<{ userId: string }[]>`
         SELECT DISTINCT t."userId"
         FROM "pos_push_tokens" t
@@ -1550,33 +2284,34 @@ export class PushService implements OnModuleInit {
         WHERE t."businessId" = ${input.businessId}
           AND t."deviceId" = ${input.deviceId}
       `;
-      userIds = rows.map((r) => r.userId);
+      const excluded = new Set(input.excludeUserIds || []);
+      const unique = Array.from(
+        new Set(rows.map((r) => r.userId).filter((id) => !excluded.has(id))),
+      );
+      return this.filterUserIdsByCategoryPermission(
+        input.businessId,
+        input.category,
+        unique,
+      );
     }
 
-    const unique = Array.from(new Set(userIds));
-    const afterExclude =
-      input.excludeUserIds && input.excludeUserIds.length > 0
-        ? unique.filter((id) => !new Set(input.excludeUserIds).has(id))
-        : unique;
-
-    return this.filterUserIdsByCategoryPermission(
-      input.businessId,
-      input.category,
-      afterExclude,
-    );
+    return [];
   }
 
   private async recordUserNotifications(
     input: SendPushInput,
+    bizCtx: { organizationId: string | null },
     safeTitle: string,
     safeBody: string,
     safeData: Record<string, string>,
   ): Promise<void> {
     try {
-      const recipientUserIds = await this.resolveInboxRecipientUserIds(input);
+      const recipientUserIds = await this.resolveInboxRecipientUserIds(input, bizCtx);
       if (recipientUserIds.length === 0) return;
 
-      const isMandatory = MANDATORY_PUSH_CATEGORIES.has(input.category);
+      const isMandatory =
+        MANDATORY_PUSH_CATEGORIES.has(input.category) ||
+        Boolean(input.skipCategoryPreferenceCheck);
       let eligibleUserIds = recipientUserIds;
 
       if (!isMandatory) {
@@ -1655,11 +2390,46 @@ export class PushService implements OnModuleInit {
     }
   }
 
+  private async resolveUserAuthorizedBusinessIds(
+    activeBusinessId: string,
+    userId: string,
+  ): Promise<string[]> {
+    const [ownerBranches, accessBranches, primaryRow] = await Promise.all([
+      this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT b."id"
+        FROM "organization_owners" oo
+        INNER JOIN "businesses" b
+          ON b."organization_id" = oo."organization_id"
+         AND b."isActive" = true
+        WHERE oo."user_id" = ${userId}
+      `,
+      this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT b."id"
+        FROM "user_business_access" uba
+        INNER JOIN "businesses" b
+          ON b."id" = uba."business_id"
+         AND b."isActive" = true
+        WHERE uba."user_id" = ${userId}
+      `,
+      this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { businessId: true },
+      }),
+    ]);
+
+    const ids = new Set<string>([activeBusinessId]);
+    if (primaryRow?.businessId) ids.add(primaryRow.businessId);
+    for (const b of ownerBranches) ids.add(b.id);
+    for (const b of accessBranches) ids.add(b.id);
+    return Array.from(ids);
+  }
+
   async listInbox(
     businessId: string,
     userId: string,
     cursor?: string,
     takeRaw?: number,
+    allBranches: boolean = false,
   ) {
     const safeTake = Number.isFinite(takeRaw)
       ? Math.min(PUSH_INBOX_MAX_TAKE, Math.max(1, Math.floor(takeRaw!)))
@@ -1668,6 +2438,8 @@ export class PushService implements OnModuleInit {
 
     type InboxRow = {
       id: string;
+      businessId: string;
+      businessName: string | null;
       category: string;
       title: string;
       body: string;
@@ -1676,37 +2448,40 @@ export class PushService implements OnModuleInit {
       readAt: Date | null;
     };
 
+    const allowedBusinessIds = allBranches
+      ? await this.resolveUserAuthorizedBusinessIds(businessId, userId)
+      : [businessId];
+
     const cursorIso = decoded ? decoded.createdAt.toISOString() : null;
-    const [rows, unreadRes, businessRow] = await Promise.all([
+    const [rows, unreadRes] = await Promise.all([
       decoded && cursorIso
         ? this.prisma.$queryRaw<InboxRow[]>`
-            SELECT "id", "category", "title", "body", "data", "createdAt", "readAt"
-            FROM "pos_user_notifications"
-            WHERE "businessId" = ${businessId}
-              AND "userId" = ${userId}
+            SELECT n."id", n."businessId", b."name" AS "businessName",
+                   n."category", n."title", n."body", n."data", n."createdAt", n."readAt"
+            FROM "pos_user_notifications" n
+            LEFT JOIN "businesses" b ON b."id" = n."businessId"
+            WHERE n."businessId" = ANY(${allowedBusinessIds}::text[])
+              AND n."userId" = ${userId}
               AND (
-                "createdAt" < ${cursorIso}::timestamp(3)
-                OR ("createdAt" = ${cursorIso}::timestamp(3) AND "id" < ${decoded.id})
+                n."createdAt" < ${cursorIso}::timestamp(3)
+                OR (n."createdAt" = ${cursorIso}::timestamp(3) AND n."id" < ${decoded.id})
               )
-            ORDER BY "createdAt" DESC, "id" DESC
+            ORDER BY n."createdAt" DESC, n."id" DESC
             LIMIT ${safeTake + 1}
           `
         : this.prisma.$queryRaw<InboxRow[]>`
-            SELECT "id", "category", "title", "body", "data", "createdAt", "readAt"
-            FROM "pos_user_notifications"
-            WHERE "businessId" = ${businessId}
-              AND "userId" = ${userId}
-            ORDER BY "createdAt" DESC, "id" DESC
+            SELECT n."id", n."businessId", b."name" AS "businessName",
+                   n."category", n."title", n."body", n."data", n."createdAt", n."readAt"
+            FROM "pos_user_notifications" n
+            LEFT JOIN "businesses" b ON b."id" = n."businessId"
+            WHERE n."businessId" = ANY(${allowedBusinessIds}::text[])
+              AND n."userId" = ${userId}
+            ORDER BY n."createdAt" DESC, n."id" DESC
             LIMIT ${safeTake + 1}
           `,
-      this.getInboxUnreadCount(businessId, userId),
-      this.prisma.business.findUnique({
-        where: { id: businessId },
-        select: { name: true },
-      }),
+      this.getInboxUnreadCount(businessId, userId, allBranches),
     ]);
 
-    const resolvedBusinessName = (businessRow?.name || '').trim();
     const hasMore = rows.length > safeTake;
     const pageRows = hasMore ? rows.slice(0, safeTake) : rows;
     const lastRow = pageRows[pageRows.length - 1];
@@ -1717,8 +2492,8 @@ export class PushService implements OnModuleInit {
       items: pageRows.map((r) => {
         const rawData =
           r.data && typeof r.data === 'object' ? (r.data as Record<string, string>) : {};
-        const itemBusinessId = rawData.businessId || businessId;
-        const itemBusinessName = rawData.businessName || resolvedBusinessName;
+        const itemBusinessId = r.businessId || rawData.businessId || businessId;
+        const itemBusinessName = (r.businessName || rawData.businessName || '').trim();
         return {
           id: r.id,
           businessId: itemBusinessId,
@@ -1743,11 +2518,15 @@ export class PushService implements OnModuleInit {
   async getInboxUnreadCount(
     businessId: string,
     userId: string,
+    allBranches: boolean = false,
   ): Promise<{ unreadCount: number }> {
+    const allowedBusinessIds = allBranches
+      ? await this.resolveUserAuthorizedBusinessIds(businessId, userId)
+      : [businessId];
     const rows = await this.prisma.$queryRaw<{ cnt: number }[]>`
       SELECT COUNT(*)::int AS cnt
       FROM "pos_user_notifications"
-      WHERE "businessId" = ${businessId}
+      WHERE "businessId" = ANY(${allowedBusinessIds}::text[])
         AND "userId" = ${userId}
         AND "readAt" IS NULL
     `;
@@ -1758,13 +2537,18 @@ export class PushService implements OnModuleInit {
     businessId: string,
     userId: string,
     notificationId: string,
+    allBranches: boolean = false,
   ) {
     const now = new Date();
+    const allowedBusinessIds = await this.resolveUserAuthorizedBusinessIds(
+      businessId,
+      userId,
+    );
     const updated = await this.prisma.$queryRaw<{ id: string; readAt: Date }[]>`
       UPDATE "pos_user_notifications"
       SET "readAt" = COALESCE("readAt", ${now})
       WHERE "id" = ${notificationId}
-        AND "businessId" = ${businessId}
+        AND "businessId" = ANY(${allowedBusinessIds}::text[])
         AND "userId" = ${userId}
       RETURNING "id", "readAt"
     `;
@@ -1778,7 +2562,11 @@ export class PushService implements OnModuleInit {
       });
     }
 
-    const { unreadCount } = await this.getInboxUnreadCount(businessId, userId);
+    const { unreadCount } = await this.getInboxUnreadCount(
+      businessId,
+      userId,
+      allBranches,
+    );
     return {
       success: true,
       id: updated[0].id,
@@ -1787,12 +2575,19 @@ export class PushService implements OnModuleInit {
     };
   }
 
-  async markAllInboxRead(businessId: string, userId: string) {
+  async markAllInboxRead(
+    businessId: string,
+    userId: string,
+    allBranches: boolean = false,
+  ) {
     const now = new Date();
+    const allowedBusinessIds = allBranches
+      ? await this.resolveUserAuthorizedBusinessIds(businessId, userId)
+      : [businessId];
     const marked = await this.prisma.$executeRaw`
       UPDATE "pos_user_notifications"
       SET "readAt" = ${now}
-      WHERE "businessId" = ${businessId}
+      WHERE "businessId" = ANY(${allowedBusinessIds}::text[])
         AND "userId" = ${userId}
         AND "readAt" IS NULL
     `;

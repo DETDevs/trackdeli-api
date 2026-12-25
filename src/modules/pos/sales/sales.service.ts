@@ -914,6 +914,7 @@ export class SalesService {
     },
   ) {
     const stockChanges = new Map<string, { before: number; after: number; minStock: number }>();
+    let salePushMeta: { saleId: string; invoiceNumber: string; total: number } | null = null;
     const trackStockChange = (productId: string, before: number, after: number, minStock: number) => {
       const existing = stockChanges.get(productId);
       if (!existing) {
@@ -3063,6 +3064,11 @@ export class SalesService {
       }
 
       this.logger.log(`[create] Venta: ${invoiceNumber} total=${total.toFixed(2)} metodo=${mainMethod} negocio=${businessId}`);
+      salePushMeta = {
+        saleId: sale.id,
+        invoiceNumber,
+        total: Number(Number(total || 0).toFixed(2)),
+      };
       return {
         ...this.formatSale(sale, userRole),
         business: {
@@ -3076,7 +3082,8 @@ export class SalesService {
     };
 
     const dispatchLowStockPush = () => {
-      // 300b (#1 STOCK_BAJO) + 424a (Etapa 1 #3 y #5): efecto secundario después del commit, sin bloquear la venta.
+      // 300b (#1 STOCK_BAJO) + 424a (Etapa 1 #3/#5 + Etapa 2 #2 VENTA_GRANDE):
+      // efecto secundario después del commit, sin bloquear la venta.
       // Productos sin mínimo (minStock <= 0) no avisan en el momento; entran al recordatorio de las 8:00.
       try {
         const crossedIds: string[] = [];
@@ -3088,6 +3095,17 @@ export class SalesService {
         if (crossedIds.length > 0) {
           void Promise.resolve(
             this.pushService.notifyLowStockCrossed(businessId, crossedIds),
+          ).catch(() => {});
+        }
+        if (salePushMeta && salePushMeta.total > 0) {
+          void Promise.resolve(
+            this.pushService.notifyLargeSale({
+              businessId,
+              saleId: salePushMeta.saleId,
+              invoiceNumber: salePushMeta.invoiceNumber,
+              total: salePushMeta.total,
+              actorId: cashierId,
+            }),
           ).catch(() => {});
         }
       } catch {}
@@ -3682,6 +3700,8 @@ export class SalesService {
       total: number;
       saleId: string;
       approvedById: string | null;
+      actorName: string;
+      reason: string;
     } | null = null;
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -4199,16 +4219,28 @@ export class SalesService {
           concept: creditRefundMovement.concept,
         };
       }
+      let voidActorName = 'Un usuario';
+      if (userId && userId !== 'system') {
+        const actorUser = await tx.user.findUnique({
+          where: { id: userId },
+          select: { name: true },
+        });
+        if (actorUser?.name?.trim()) {
+          voidActorName = actorUser.name.trim();
+        }
+      }
       voidPushInfo = {
         invoiceNumber: sale.invoiceNumber,
         total: Number(sale.total || 0),
         saleId: sale.id,
         approvedById,
+        actorName: voidActorName,
+        reason: (dto.reason || '').trim(),
       };
       return formatted;
     });
 
-    // 300b (#4 VENTA_ANULADA) + 424a (Etapa 1 #1-#2): después del commit, también si la hizo un encargado;
+    // 300b (#4 VENTA_ANULADA) + 424a (Etapa 1 #1-#2 + Etapa 2 #1): después del commit,
     // nunca avisar ni a quien la hizo ni a quien la autorizó con su PIN.
     if (voidPushInfo) {
       try {
@@ -4217,6 +4249,8 @@ export class SalesService {
           total: number;
           saleId: string;
           approvedById: string | null;
+          actorName: string;
+          reason: string;
         } = voidPushInfo;
         const excludeUserIds = Array.from(
           new Set(
@@ -4229,14 +4263,18 @@ export class SalesService {
           minimumFractionDigits: 2,
           maximumFractionDigits: 2,
         });
+        const cleanReason = info.reason.replace(/\.+$/, '').slice(0, 80);
+        const body = cleanReason
+          ? `${info.invoiceNumber} por C$ ${amtFormatted}. Motivo: ${cleanReason}.`
+          : `${info.invoiceNumber} por C$ ${amtFormatted}.`;
         void Promise.resolve(
           this.pushService.sendFireAndForget({
             businessId,
             roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
             excludeUserIds: excludeUserIds.length > 0 ? excludeUserIds : undefined,
             category: PushCategory.VENTA_ANULADA,
-            title: 'Venta anulada',
-            body: `Se anuló el comprobante ${info.invoiceNumber} (C$ ${amtFormatted})`,
+            title: `${info.actorName} anuló un comprobante`,
+            body,
             data: {
               category: PushCategory.VENTA_ANULADA,
               screen: 'sales_detail',
@@ -4294,6 +4332,8 @@ export class SalesService {
       returnId: string;
       saleId: string;
       approvedById: string | null;
+      actorName: string;
+      reason: string;
     } | null = null;
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -5043,12 +5083,24 @@ export class SalesService {
       );
 
       this.logger.log(`[createReturn] Devolución ${returnNumber} registrada para venta ${sale.invoiceNumber} (monto: ${totalReturnRefundDec.toFixed(2)})`);
+      let returnActorName = 'Un usuario';
+      if (userId && userId !== 'system') {
+        const actorUser = await tx.user.findUnique({
+          where: { id: userId },
+          select: { name: true },
+        });
+        if (actorUser?.name?.trim()) {
+          returnActorName = actorUser.name.trim();
+        }
+      }
       returnPushInfo = {
         invoiceNumber: sale.invoiceNumber,
         refundAmount: Number(totalReturnRefundDec),
         returnId: returnRecord.id,
         saleId: sale.id,
         approvedById,
+        actorName: returnActorName,
+        reason: (dto.reason || '').trim(),
       };
       return {
         ...returnRecord,
@@ -5075,7 +5127,7 @@ export class SalesService {
       };
     });
 
-    // 300b (#4 VENTA_ANULADA) + 424a (Etapa 1 #1-#2): después del commit, también si la hizo un encargado;
+    // 300b (#4 VENTA_ANULADA) + 424a (Etapa 1 #1-#2 + Etapa 2 #1): después del commit,
     // nunca avisar ni a quien la hizo ni a quien la autorizó con su PIN.
     if (returnPushInfo) {
       try {
@@ -5085,6 +5137,8 @@ export class SalesService {
           returnId: string;
           saleId: string;
           approvedById: string | null;
+          actorName: string;
+          reason: string;
         } = returnPushInfo;
         const excludeUserIds = Array.from(
           new Set(
@@ -5097,14 +5151,18 @@ export class SalesService {
           minimumFractionDigits: 2,
           maximumFractionDigits: 2,
         });
+        const cleanReason = info.reason.replace(/\.+$/, '').slice(0, 80);
+        const body = cleanReason
+          ? `C$ ${amtFormatted} del comprobante ${info.invoiceNumber}. Motivo: ${cleanReason}.`
+          : `C$ ${amtFormatted} del comprobante ${info.invoiceNumber}.`;
         void Promise.resolve(
           this.pushService.sendFireAndForget({
             businessId,
             roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
             excludeUserIds: excludeUserIds.length > 0 ? excludeUserIds : undefined,
             category: PushCategory.VENTA_ANULADA,
-            title: 'Devolución registrada',
-            body: `Se registró devolución en ${info.invoiceNumber} (C$ ${amtFormatted})`,
+            title: `${info.actorName} hizo una devolución`,
+            body,
             data: {
               category: PushCategory.VENTA_ANULADA,
               screen: 'sales_detail',

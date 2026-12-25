@@ -1,4 +1,14 @@
-import { IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  IsIn,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 export class RegisterPushTokenDto {
   @IsNotEmpty({ message: 'El token FCM es requerido.' })
@@ -16,4 +26,11 @@ export class RegisterPushTokenDto {
     message: 'La plataforma debe ser android o ios.',
   })
   platform?: 'android' | 'ios';
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'channelVersion debe ser un número entero.' })
+  @Min(1, { message: 'channelVersion debe ser al menos 1.' })
+  @Max(99, { message: 'channelVersion no es válido.' })
+  channelVersion?: number;
 }
