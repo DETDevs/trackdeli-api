@@ -1545,7 +1545,8 @@ export class TablesService {
       userPermissions?: ResolvedUserPermissionsContext;
     },
   ) {
-    return this.prisma.$transaction(
+    const postCommitHooks: Array<() => void> = [];
+    const result = await this.prisma.$transaction(
       async (tx) => {
         // Bloqueo de fila para evitar doble cobro concurrente
         const lockedOrders = await tx.$queryRaw<Array<{ id: string; status: TableOrderStatus; saleId: string | null }>>`
@@ -1770,7 +1771,7 @@ export class TablesService {
             };
           }
 
-          const sale = await this.salesService.create(saleDto, businessId, cashierId, userRole, clientInfo, tx);
+          const sale = await this.salesService.create(saleDto, businessId, cashierId, userRole, clientInfo, tx, { postCommitHooks });
 
           await tx.orderSubAccount.update({
             where: { id: subAccount.id },
@@ -1918,7 +1919,7 @@ export class TablesService {
           items: this.buildSaleDtoItems(order.items, business),
         };
 
-        const sale = await this.salesService.create(saleDto, businessId, cashierId, userRole, clientInfo, tx);
+        const sale = await this.salesService.create(saleDto, businessId, cashierId, userRole, clientInfo, tx, { postCommitHooks });
 
         await tx.tableOrderBill.updateMany({
           where: { tableOrderId: order.id, status: 'ACTIVE' },
@@ -1968,6 +1969,15 @@ export class TablesService {
         timeout: 15000,
       },
     );
+
+    // 424a (Etapa 1 #3): efectos secundarios de push solo después del commit externo
+    for (const hook of postCommitHooks) {
+      try {
+        hook();
+      } catch {}
+    }
+
+    return result;
   }
 
   async cancelTableOrder(

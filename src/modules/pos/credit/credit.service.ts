@@ -1771,7 +1771,7 @@ export class CreditService {
   ) {
     await this.ensureCarteraActive(businessId);
 
-    return this.prisma.$transaction(async (tx) => {
+    const txResult = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM pos_credit_statements WHERE id = ${statementId} FOR UPDATE`;
 
       const statement = await tx.creditStatement.findFirst({
@@ -1943,6 +1943,38 @@ export class CreditService {
         },
       };
     });
+
+    // 424a (Etapa 1 #1): aviso ABONO_RECIBIDO después del commit al liquidar un corte, sin PII y sin avisar al actor
+    try {
+      const settledAmt = Number(txResult.settlement.amountSettledInThisTx || 0);
+      if (settledAmt > 0) {
+        const amtFormatted = settledAmt.toLocaleString('en-US', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+        const firstPaymentId =
+          txResult.settlement.appliedPayments?.[0]?.paymentId ||
+          `${statementId}:${txResult.settlement.totalSettled}`;
+        void Promise.resolve(
+          this.pushService.sendFireAndForget({
+            businessId,
+            roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+            excludeUserIds: userId ? [userId] : undefined,
+            category: PushCategory.ABONO_RECIBIDO,
+            title: 'Abono recibido',
+            body: `Abono de C$ ${amtFormatted} registrado`,
+            data: {
+              category: PushCategory.ABONO_RECIBIDO,
+              screen: 'credit_statement',
+              id: statementId,
+            },
+            dedupeKey: `abono_corte:${statementId}:${firstPaymentId}`,
+          }),
+        ).catch(() => {});
+      }
+    } catch {}
+
+    return txResult;
   }
 
   async cancelStatement(

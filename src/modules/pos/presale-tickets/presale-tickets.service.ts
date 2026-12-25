@@ -1148,7 +1148,8 @@ export class PresaleTicketsService {
     clientInfo: { channel?: string; deviceId?: string; platform?: string },
     dto: ChargePresaleTicketDto,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    const postCommitHooks: Array<() => void> = [];
+    const chargedSale = await this.prisma.$transaction(async (tx) => {
       // 1. SELECT FOR UPDATE del ticket
       const [ticket]: any[] = await tx.$queryRaw`
         SELECT * FROM pos_presale_tickets
@@ -1283,6 +1284,7 @@ export class PresaleTicketsService {
         cashier.role,
         clientInfo,
         tx,
+        { postCommitHooks },
       );
 
       // 5. Liberar reservas de stock de este ticket (productos simples y componentes de combos)
@@ -1318,6 +1320,15 @@ export class PresaleTicketsService {
 
       return sale;
     });
+
+    // 424a (Etapa 1 #3): efectos secundarios de push solo después del commit externo
+    for (const hook of postCommitHooks) {
+      try {
+        hook();
+      } catch {}
+    }
+
+    return chargedSale;
   }
 
   /**

@@ -6,6 +6,7 @@ import {
   Post,
   Query,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
@@ -17,6 +18,7 @@ import { RequirePermission } from '../../../common/decorators/require-permission
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
+import { IdempotencyInterceptor } from '../idempotency/idempotency.interceptor';
 import { TransfersService } from './transfers.service';
 import { CreateTransferDto } from './dto/create-transfer.dto';
 import { ReceiveTransferDto } from './dto/receive-transfer.dto';
@@ -81,6 +83,7 @@ export class TransfersController {
   }
 
   @Post()
+  @UseInterceptors(IdempotencyInterceptor)
   create(
     @Body() dto: CreateTransferDto,
     @CurrentUser() user: JwtPayload,

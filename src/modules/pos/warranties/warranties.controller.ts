@@ -140,10 +140,12 @@ export class WarrantiesController {
   findAllDamagedUnits(
     @CurrentUser() user: JwtPayload,
     @Query() query: ListDamagedUnitsQueryDto,
+    @Req() req?: any,
   ) {
     return this.claimsService.findAllDamagedUnits(
       resolveBusinessId(user, query.businessId),
       query,
+      !canUserViewCosts(req?.userPermissions, user.role),
     );
   }
 
@@ -154,11 +156,13 @@ export class WarrantiesController {
     @CurrentUser() user: JwtPayload,
     @Body() dto: SendDamagedUnitsDto,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
     return this.claimsService.sendDamagedUnitsToSupplier(
       resolveBusinessId(user, qBid),
       dto,
       user,
+      !canUserViewCosts(req?.userPermissions, user.role),
     );
   }
 
@@ -169,11 +173,13 @@ export class WarrantiesController {
     @CurrentUser() user: JwtPayload,
     @Body() dto: ResolveDamagedUnitsDto,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
     return this.claimsService.resolveDamagedUnits(
       resolveBusinessId(user, qBid),
       dto,
       user,
+      !canUserViewCosts(req?.userPermissions, user.role),
     );
   }
 
@@ -245,8 +251,15 @@ export class WarrantiesController {
     @Param('id') id: string,
     @Body() dto: ApproveWarrantyClaimDto,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
-    return this.claimsService.approveClaim(resolveBusinessId(user, qBid), id, dto, user);
+    return this.claimsService.approveClaim(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      !canUserViewCosts(req?.userPermissions, user.role),
+    );
   }
 
   @Post('claims/:id/reject')
@@ -257,8 +270,15 @@ export class WarrantiesController {
     @Param('id') id: string,
     @Body() dto: RejectWarrantyClaimDto,
     @Query('businessId') qBid?: string,
+    @Req() req?: any,
   ) {
-    return this.claimsService.rejectClaim(resolveBusinessId(user, qBid), id, dto, user);
+    return this.claimsService.rejectClaim(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      !canUserViewCosts(req?.userPermissions, user.role),
+    );
   }
 
   // ── 358a + 358b: Garantías individuales ──

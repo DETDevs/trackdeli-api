@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import {
   BadRequestException,
   ForbiddenException,
@@ -49,6 +50,9 @@ import {
 import { assertNotVariantParent } from "../products/variant.utils";
 import { buildRecipeBreakdown } from "../../../common/utils/recipe.util";
 import { WarrantiesService, WarrantySaleItemInput } from "../warranties/warranties.service";
+import { PushService } from "../push/push.service";
+import { PushCategory } from "../push/push.constants";
+import { DEFAULT_BUSINESS_TIMEZONE } from "../../../common/utils/date.util";
 import {
   formatOfflineInvoiceNumber,
   normalizeOfflineCapabilities,
@@ -98,6 +102,63 @@ interface ResolvedOpUser {
   isActive: boolean;
 }
 
+const OFFLINE_PUSH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+type OfflinePushEvent =
+  | {
+      type: "SALE";
+      stockChanges: Array<{ productId: string; stockBefore: number }>;
+    }
+  | {
+      type: "VOID" | "RETURN";
+      entityId: string;
+      saleId: string;
+      invoiceNumber: string;
+      amount: number;
+      actorId: string;
+      approvedById: string | null;
+    }
+  | {
+      type: "SHIFT_CLOSE";
+      registerId: string;
+      cashierName: string;
+      differenceNio: number;
+      differenceUsd: number | null;
+    }
+  | {
+      type: "CREDIT_PAYMENT";
+      paymentId: string;
+      amount: number;
+      actorId: string;
+    };
+
+interface OfflineBatchPushCollector {
+  saleStockTouched: Map<string, { firstBefore: number; latestOccurredAt: Date }>;
+  voidsAndReturns: Array<{
+    kind: "VOID" | "RETURN";
+    entityId: string;
+    saleId: string;
+    invoiceNumber: string;
+    amount: number;
+    occurredAt: Date;
+    actorId: string;
+    approvedById: string | null;
+  }>;
+  shiftCloses: Array<{
+    registerId: string;
+    cashierName: string;
+    differenceNio: number;
+    differenceUsd: number | null;
+    occurredAt: Date;
+  }>;
+  creditPayments: Array<{
+    paymentId: string;
+    amount: number;
+    occurredAt: Date;
+    actorId: string;
+  }>;
+}
+
 interface HandlerOutcome {
   status: "APPLIED" | "ALREADY_APPLIED" | "NEEDS_REVIEW";
   serverId?: string;
@@ -117,6 +178,7 @@ interface HandlerOutcome {
     | "CREDIT_PAYMENT"
     | "EXPENSE";
   reviewReason?: string;
+  pushEvent?: OfflinePushEvent;
 }
 
 @Injectable()
@@ -133,6 +195,7 @@ export class OfflineBatchService {
     private readonly businessProductsService: BusinessProductsService,
     private readonly sharedCatalogService: SharedCatalogService,
     private readonly warrantiesService: WarrantiesService,
+    private readonly pushService: PushService,
   ) {}
 
   async syncBatch(
@@ -223,6 +286,13 @@ export class OfflineBatchService {
     const batchLocalIdToServerId = new Map<string, string>();
     const rejectedLocalIds = new Set<string>();
     const opUserPermissionsCache = new Map<string, ResolvedUserPermissionsContext>();
+    const batchNowMs = Date.now();
+    const pushCollector: OfflineBatchPushCollector = {
+      saleStockTouched: new Map(),
+      voidsAndReturns: [],
+      shiftCloses: [],
+      creditPayments: [],
+    };
     const results: OfflineBatchOperationResult[] = [];
 
     for (const op of dto.operations) {
@@ -244,9 +314,14 @@ export class OfflineBatchService {
         batchLocalIdToServerId,
         rejectedLocalIds,
         opUserPermissionsCache,
+        batchNowMs,
+        pushCollector,
       });
       results.push(result);
     }
+
+    // 424a (Etapa 1 #4): un aviso agrupado por tipo y por sincronización, solo eventos aplicados < 24 h
+    void this.dispatchOfflineBatchPushes(businessId, policies, pushCollector).catch(() => {});
 
     const refreshedSeries = visitorBranchSeriesId
       ? await this.prisma.posDeviceBranchSeries.findUnique({
@@ -558,6 +633,8 @@ export class OfflineBatchService {
     batchLocalIdToServerId: Map<string, string>;
     rejectedLocalIds: Set<string>;
     opUserPermissionsCache: Map<string, ResolvedUserPermissionsContext>;
+    batchNowMs: number;
+    pushCollector: OfflineBatchPushCollector;
   }): Promise<OfflineBatchOperationResult> {
     const {
       businessId,
@@ -571,6 +648,8 @@ export class OfflineBatchService {
       batchLocalIdToServerId,
       rejectedLocalIds,
       opUserPermissionsCache,
+      batchNowMs,
+      pushCollector,
     } = ctx;
 
     const cleanClientReqId = op.clientRequestId.trim();
@@ -637,9 +716,9 @@ export class OfflineBatchService {
     }
 
     try {
+      const occurredAt = this.parseLocalDate(op.createdAtLocal);
       const outcome = await this.prisma.$transaction(
         async (tx) => {
-          const occurredAt = this.parseLocalDate(op.createdAtLocal);
           const { user: opUser, inactiveWarning } =
             await this.resolveOperationUser(
               tx,
@@ -960,6 +1039,15 @@ export class OfflineBatchService {
 
       if (cleanLocalId && outcome.serverId) {
         batchLocalIdToServerId.set(cleanLocalId, outcome.serverId);
+      }
+
+      // 424a (Etapa 1 #4): registrar evento para aviso agrupado post-sincronización solo si se aplicó ahora y ocurrió hace <= 24 h
+      if (
+        outcome.pushEvent &&
+        (outcome.status === "APPLIED" || outcome.status === "NEEDS_REVIEW") &&
+        batchNowMs - occurredAt.getTime() <= OFFLINE_PUSH_MAX_AGE_MS
+      ) {
+        this.recordOfflinePushEvent(pushCollector, outcome.pushEvent, occurredAt);
       }
 
       // 342a: Replicar creaciones y ediciones offline de productos cuando el grupo tiene catálogo compartido activo
@@ -2067,6 +2155,7 @@ export class OfflineBatchService {
     }
 
     // ── Descuento de inventario + StockMovement + InventoryDiscrepancy ──
+    const saleStockChanges = new Map<string, number>();
     for (let idx = 0; idx < preparedLines.length; idx++) {
       const line = preparedLines[idx];
       const saleItem = sale.items[idx];
@@ -2086,6 +2175,9 @@ export class OfflineBatchService {
             select: { stock: true, name: true },
           });
           const stockBefore = freshComp ? round3(Number(freshComp.stock)) : 0;
+          if (!saleStockChanges.has(compProd.id)) {
+            saleStockChanges.set(compProd.id, stockBefore);
+          }
           let stockAfter = round3(stockBefore - compQty);
 
           const isCompTracked = this.batchesService.isTracked(business, compProd);
@@ -2188,6 +2280,9 @@ export class OfflineBatchService {
           select: { stock: true },
         });
         const stockBefore = freshProd ? round3(Number(freshProd.stock)) : 0;
+        if (!saleStockChanges.has(line.product.id)) {
+          saleStockChanges.set(line.product.id, stockBefore);
+        }
         let stockAfter = round3(stockBefore - baseQty);
         const baseConcept = line.presentation
           ? `Venta offline ${finalInvoiceNumber} (${line.quantity} × ${line.presentation.name})`
@@ -2448,6 +2543,16 @@ export class OfflineBatchService {
       });
     }
 
+    const salePushEvent: OfflinePushEvent | undefined =
+      saleStockChanges.size > 0
+        ? {
+            type: "SALE",
+            stockChanges: Array.from(saleStockChanges.entries()).map(
+              ([productId, stockBefore]) => ({ productId, stockBefore }),
+            ),
+          }
+        : undefined;
+
     if (creditLimitExceeded && creditLimitConflictData) {
       const creditConflictFull = {
         saleId: sale.id,
@@ -2481,6 +2586,7 @@ export class OfflineBatchService {
         message: creditReviewReason,
         conflictData: creditConflictFull,
         reviewEntityType: "CREDIT_SALE",
+        pushEvent: salePushEvent,
       };
     }
 
@@ -2493,6 +2599,7 @@ export class OfflineBatchService {
         message: invoiceReviewReason,
         conflictData: invoiceConflictData,
         reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
+        pushEvent: salePushEvent,
       };
     }
 
@@ -2513,6 +2620,7 @@ export class OfflineBatchService {
           issues: warrantyReviewIssues,
         },
         reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
+        pushEvent: salePushEvent,
       };
     }
 
@@ -2521,6 +2629,7 @@ export class OfflineBatchService {
       serverId: sale.id,
       invoiceNumber: finalInvoiceNumber,
       reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
+      pushEvent: salePushEvent,
     };
   }
 
@@ -2962,6 +3071,15 @@ export class OfflineBatchService {
       serverId: sale.id,
       invoiceNumber: sale.invoiceNumber,
       reviewEntityType: "VOID",
+      pushEvent: {
+        type: "VOID",
+        entityId: sale.id,
+        saleId: sale.id,
+        invoiceNumber: sale.invoiceNumber,
+        amount: Number(sale.total || 0),
+        actorId: opUser.id,
+        approvedById,
+      },
     };
   }
 
@@ -3694,6 +3812,16 @@ export class OfflineBatchService {
       reason,
     });
 
+    const returnPushEvent: OfflinePushEvent = {
+      type: "RETURN",
+      entityId: returnRecord.id,
+      saleId: sale.id,
+      invoiceNumber: sale.invoiceNumber,
+      amount: Number(totalReturnRefundDec || 0),
+      actorId: opUser.id,
+      approvedById,
+    };
+
     if (cappedAdjustments.length > 0) {
       const reviewReason =
         "La cantidad a devolver superó lo disponible y se ajustó al máximo devolvible";
@@ -3729,6 +3857,7 @@ export class OfflineBatchService {
         message: reviewReason,
         conflictData,
         reviewEntityType: "RETURN",
+        pushEvent: returnPushEvent,
       };
     }
 
@@ -3737,6 +3866,7 @@ export class OfflineBatchService {
       serverId: returnRecord.id,
       invoiceNumber: sale.invoiceNumber,
       reviewEntityType: "RETURN",
+      pushEvent: returnPushEvent,
     };
   }
 
@@ -3948,6 +4078,7 @@ export class OfflineBatchService {
     const register = await tx.cashRegister.findFirst({
       where: { id: shiftId, businessId },
       include: {
+        cashier: { select: { id: true, name: true } },
         sales: { include: { payments: true } },
         movements: true,
         tips: {
@@ -4190,6 +4321,17 @@ export class OfflineBatchService {
       reason: "Cierre de caja sincronizado offline",
     });
 
+    const shiftClosePushEvent: OfflinePushEvent = {
+      type: "SHIFT_CLOSE",
+      registerId: register.id,
+      cashierName: register.cashier?.name || opUser.name || "un cajero",
+      differenceNio: Number(differenceDec.toDecimalPlaces(2)),
+      differenceUsd:
+        differenceUsdDec != null
+          ? Number(differenceUsdDec.toDecimalPlaces(2))
+          : null,
+    };
+
     if (hasExpectedMismatch) {
       const conflictData = {
         cashRegisterId: register.id,
@@ -4237,6 +4379,7 @@ export class OfflineBatchService {
         message: mismatchReason,
         conflictData,
         reviewEntityType: "SHIFT",
+        pushEvent: shiftClosePushEvent,
       };
     }
 
@@ -4244,6 +4387,7 @@ export class OfflineBatchService {
       status: "APPLIED",
       serverId: register.id,
       reviewEntityType: "SHIFT",
+      pushEvent: shiftClosePushEvent,
     };
   }
 
@@ -6214,6 +6358,16 @@ export class OfflineBatchService {
       tx as any,
     );
 
+    const creditPaymentPushEvent: OfflinePushEvent | undefined =
+      totalToApply > 0
+        ? {
+            type: "CREDIT_PAYMENT",
+            paymentId: primaryPaymentId,
+            amount: totalToApply,
+            actorId: opUser.id,
+          }
+        : undefined;
+
     if (excessAmount > 0.005) {
       const reviewReason =
         "El abono superó el saldo pendiente en el servidor; se aplicó hasta cubrir el saldo";
@@ -6250,6 +6404,7 @@ export class OfflineBatchService {
         message: reviewReason,
         conflictData,
         reviewEntityType: "CREDIT_PAYMENT",
+        pushEvent: creditPaymentPushEvent,
       };
     }
 
@@ -6257,6 +6412,7 @@ export class OfflineBatchService {
       status: "APPLIED",
       serverId: primaryPaymentId,
       reviewEntityType: "CREDIT_PAYMENT",
+      pushEvent: creditPaymentPushEvent,
     };
   }
 
@@ -6606,5 +6762,427 @@ export class OfflineBatchService {
       ...updated,
       alreadyResolved: false,
     };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  // 424a (Etapa 1 #4): AVISOS PUSH AGRUPADOS POST-SINCRONIZACIÓN OFFLINE
+  // ═════════════════════════════════════════════════════════════════════════════
+
+  private recordOfflinePushEvent(
+    collector: OfflineBatchPushCollector,
+    event: OfflinePushEvent,
+    occurredAt: Date,
+  ): void {
+    switch (event.type) {
+      case "SALE": {
+        for (const sc of event.stockChanges) {
+          const existing = collector.saleStockTouched.get(sc.productId);
+          if (!existing) {
+            collector.saleStockTouched.set(sc.productId, {
+              firstBefore: sc.stockBefore,
+              latestOccurredAt: occurredAt,
+            });
+          } else if (occurredAt.getTime() > existing.latestOccurredAt.getTime()) {
+            existing.latestOccurredAt = occurredAt;
+          }
+        }
+        break;
+      }
+      case "VOID":
+      case "RETURN": {
+        collector.voidsAndReturns.push({
+          kind: event.type,
+          entityId: event.entityId,
+          saleId: event.saleId,
+          invoiceNumber: event.invoiceNumber,
+          amount: event.amount,
+          occurredAt,
+          actorId: event.actorId,
+          approvedById: event.approvedById,
+        });
+        break;
+      }
+      case "SHIFT_CLOSE": {
+        collector.shiftCloses.push({
+          registerId: event.registerId,
+          cashierName: event.cashierName,
+          differenceNio: event.differenceNio,
+          differenceUsd: event.differenceUsd,
+          occurredAt,
+        });
+        break;
+      }
+      case "CREDIT_PAYMENT": {
+        collector.creditPayments.push({
+          paymentId: event.paymentId,
+          amount: event.amount,
+          occurredAt,
+          actorId: event.actorId,
+        });
+        break;
+      }
+    }
+  }
+
+  private formatManaguaTime(date: Date): string {
+    try {
+      return new Intl.DateTimeFormat("en-US", {
+        timeZone: DEFAULT_BUSINESS_TIMEZONE,
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+      })
+        .format(date)
+        .trim();
+    } catch {
+      return date.toISOString().slice(11, 16);
+    }
+  }
+
+  private shortDeterministicHash(raw: string): string {
+    return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 20);
+  }
+
+  private async dispatchOfflineBatchPushes(
+    businessId: string,
+    policies: any,
+    collector: OfflineBatchPushCollector,
+  ): Promise<void> {
+    try {
+      // 1) STOCK_BAJO: un solo aviso agrupado usando la existencia final de cada producto (solo minStock > 0)
+      if (collector.saleStockTouched.size > 0) {
+        try {
+          const touchedIds = Array.from(collector.saleStockTouched.keys());
+          const finalProducts = await this.prisma.product.findMany({
+            where: {
+              businessId,
+              id: { in: touchedIds },
+              isActive: true,
+              trackStock: true,
+            },
+            select: { id: true, stock: true, minStock: true },
+          });
+          const crossedIds: string[] = [];
+          for (const prod of finalProducts) {
+            const minStock = Number(prod.minStock || 0);
+            const finalStock = Number(prod.stock || 0);
+            const entry = collector.saleStockTouched.get(prod.id);
+            if (
+              entry &&
+              minStock > 0 &&
+              entry.firstBefore > minStock &&
+              finalStock <= minStock
+            ) {
+              crossedIds.push(prod.id);
+            }
+          }
+          if (crossedIds.length > 0) {
+            await this.pushService.notifyLowStockCrossed(businessId, crossedIds);
+          }
+        } catch (err: any) {
+          this.logger.warn(
+            `[dispatchOfflineBatchPushes] Error en STOCK_BAJO: ${err?.message || "desconocido"}`,
+          );
+        }
+      }
+
+      // 2) VENTA_ANULADA (anulaciones y devoluciones agrupadas por sincronización)
+      if (collector.voidsAndReturns.length > 0) {
+        try {
+          const items = [...collector.voidsAndReturns].sort(
+            (a, b) => a.occurredAt.getTime() - b.occurredAt.getTime(),
+          );
+          const latest = items[items.length - 1];
+
+          // Excluir solo usuarios que hicieron o autorizaron con PIN TODOS los eventos del grupo
+          let commonExcluded: Set<string> | null = null;
+          for (const ev of items) {
+            const evUsers = new Set(
+              [ev.actorId, ev.approvedById].filter(
+                (uid): uid is string => Boolean(uid && uid !== "system"),
+              ),
+            );
+            if (commonExcluded === null) {
+              commonExcluded = evUsers;
+            } else {
+              commonExcluded = new Set(
+                Array.from(commonExcluded).filter((uid) => evUsers.has(uid)),
+              );
+            }
+          }
+          const excludeUserIds =
+            commonExcluded && commonExcluded.size > 0
+              ? Array.from(commonExcluded)
+              : undefined;
+
+          if (items.length === 1) {
+            const it = items[0];
+            const amtFormatted = it.amount.toLocaleString("en-US", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            });
+            const timeStr = this.formatManaguaTime(it.occurredAt);
+            const isVoid = it.kind === "VOID";
+            this.pushService.sendFireAndForget({
+              businessId,
+              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+              excludeUserIds,
+              category: PushCategory.VENTA_ANULADA,
+              title: isVoid ? "Venta anulada" : "Devolución registrada",
+              body: isVoid
+                ? `Se anuló el comprobante ${it.invoiceNumber} (C$ ${amtFormatted}) a las ${timeStr}`
+                : `Se registró devolución en ${it.invoiceNumber} (C$ ${amtFormatted}) a las ${timeStr}`,
+              data: {
+                category: PushCategory.VENTA_ANULADA,
+                screen: "sales_detail",
+                id: it.saleId,
+                occurredAt: it.occurredAt.toISOString(),
+                syncedOffline: "true",
+              },
+              dedupeKey: isVoid
+                ? `venta_anulada:${it.entityId}`
+                : `venta_devolucion:${it.entityId}`,
+            });
+          } else {
+            const voidCount = items.filter((i) => i.kind === "VOID").length;
+            const returnCount = items.length - voidCount;
+            const totalAmt = items.reduce((s, i) => s + Number(i.amount || 0), 0);
+            const amtFormatted = totalAmt.toLocaleString("en-US", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            });
+            const lastTimeStr = this.formatManaguaTime(latest.occurredAt);
+            const parts: string[] = [];
+            if (voidCount > 0) {
+              parts.push(
+                voidCount === 1 ? "1 anulación" : `${voidCount} anulaciones`,
+              );
+            }
+            if (returnCount > 0) {
+              parts.push(
+                returnCount === 1
+                  ? "1 devolución"
+                  : `${returnCount} devoluciones`,
+              );
+            }
+            const title =
+              returnCount === 0
+                ? "Ventas anuladas"
+                : voidCount === 0
+                  ? "Devoluciones registradas"
+                  : "Anulaciones y devoluciones";
+            const sortedIds = items
+              .map((i) => `${i.kind}:${i.entityId}`)
+              .sort()
+              .join(",");
+
+            this.pushService.sendFireAndForget({
+              businessId,
+              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+              excludeUserIds,
+              category: PushCategory.VENTA_ANULADA,
+              title,
+              body: `Se sincronizaron ${parts.join(" y ")} (C$ ${amtFormatted}, última a las ${lastTimeStr})`,
+              data: {
+                category: PushCategory.VENTA_ANULADA,
+                screen: "sales_detail",
+                id: latest.saleId,
+                occurredAt: latest.occurredAt.toISOString(),
+                syncedOffline: "true",
+              },
+              dedupeKey: `offline_anulaciones:${this.shortDeterministicHash(sortedIds)}`,
+            });
+          }
+        } catch (err: any) {
+          this.logger.warn(
+            `[dispatchOfflineBatchPushes] Error en VENTA_ANULADA: ${err?.message || "desconocido"}`,
+          );
+        }
+      }
+
+      // 3) CAJA_DESCUADRE (cierres offline fuera de tolerancia en C$ o US$)
+      if (collector.shiftCloses.length > 0) {
+        try {
+          const tolerance = new Prisma.Decimal(
+            policies?.cashCloseTolerance != null
+              ? policies.cashCloseTolerance.toString()
+              : policies?.cashDifferenceTolerance != null
+                ? policies.cashDifferenceTolerance.toString()
+                : 0,
+          );
+          let activeRateNum = 0;
+          const needsRate =
+            tolerance.greaterThan(0) &&
+            collector.shiftCloses.some(
+              (c) => c.differenceUsd != null && Math.abs(c.differenceUsd) > 0,
+            );
+          if (needsRate) {
+            const activeRate = await this.exchangeRateService
+              .getCurrentRate(businessId)
+              .catch(() => null);
+            activeRateNum = Number(activeRate?.rate || 0);
+          }
+
+          const discrepant = collector.shiftCloses
+            .map((c) => {
+              const absNioDec = new Prisma.Decimal(Math.abs(c.differenceNio).toFixed(2));
+              const nioAbove = absNioDec.greaterThan(tolerance);
+              let usdAbove = false;
+              const absUsdDec =
+                c.differenceUsd != null
+                  ? new Prisma.Decimal(Math.abs(c.differenceUsd).toFixed(2))
+                  : null;
+              if (absUsdDec != null && absUsdDec.greaterThan(0)) {
+                if (tolerance.lte(0)) {
+                  usdAbove = true;
+                } else if (activeRateNum > 0) {
+                  usdAbove = absUsdDec
+                    .mul(new Prisma.Decimal(activeRateNum.toString()))
+                    .greaterThan(tolerance);
+                } else {
+                  usdAbove = true;
+                }
+              }
+              return { ...c, nioAbove, usdAbove };
+            })
+            .filter((c) => c.nioAbove || c.usdAbove)
+            .sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
+
+          if (discrepant.length === 1) {
+            const c = discrepant[0];
+            const diffParts: string[] = [];
+            if (c.nioAbove) {
+              const formattedNio = Math.abs(c.differenceNio).toLocaleString("en-US", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              });
+              diffParts.push(`C$ ${formattedNio}`);
+            }
+            if (c.usdAbove && c.differenceUsd != null) {
+              const formattedUsd = Math.abs(c.differenceUsd).toLocaleString("en-US", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              });
+              diffParts.push(`US$ ${formattedUsd}`);
+            }
+            const timeStr = this.formatManaguaTime(c.occurredAt);
+            this.pushService.sendFireAndForget({
+              businessId,
+              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+              category: PushCategory.CAJA_DESCUADRE,
+              title: "Descuadre en cierre de caja",
+              body: `Cierre de las ${timeStr} con diferencia de ${diffParts.join(" y ")} en la caja de ${c.cashierName}`,
+              data: {
+                category: PushCategory.CAJA_DESCUADRE,
+                screen: "cash_register_detail",
+                id: c.registerId,
+                occurredAt: c.occurredAt.toISOString(),
+                syncedOffline: "true",
+              },
+              dedupeKey: `caja_descuadre:${c.registerId}`,
+            });
+          } else if (discrepant.length > 1) {
+            const latest = discrepant[discrepant.length - 1];
+            const lastTimeStr = this.formatManaguaTime(latest.occurredAt);
+            const sortedIds = discrepant
+              .map((c) => c.registerId)
+              .sort()
+              .join(",");
+            this.pushService.sendFireAndForget({
+              businessId,
+              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+              category: PushCategory.CAJA_DESCUADRE,
+              title: "Descuadres en cierres de caja",
+              body: `Se sincronizaron ${discrepant.length} cierres con descuadre (último a las ${lastTimeStr})`,
+              data: {
+                category: PushCategory.CAJA_DESCUADRE,
+                screen: "cash_register_detail",
+                id: latest.registerId,
+                occurredAt: latest.occurredAt.toISOString(),
+                syncedOffline: "true",
+              },
+              dedupeKey: `offline_caja_descuadre:${this.shortDeterministicHash(sortedIds)}`,
+            });
+          }
+        } catch (err: any) {
+          this.logger.warn(
+            `[dispatchOfflineBatchPushes] Error en CAJA_DESCUADRE: ${err?.message || "desconocido"}`,
+          );
+        }
+      }
+
+      // 4) ABONO_RECIBIDO (abonos offline agrupados por sincronización, sin PII)
+      if (collector.creditPayments.length > 0) {
+        try {
+          const payments = [...collector.creditPayments].sort(
+            (a, b) => a.occurredAt.getTime() - b.occurredAt.getTime(),
+          );
+          const latest = payments[payments.length - 1];
+          const uniqueActors = new Set(
+            payments.map((p) => p.actorId).filter(Boolean),
+          );
+          const excludeUserIds =
+            uniqueActors.size === 1 ? Array.from(uniqueActors) : undefined;
+          const totalAmt = payments.reduce(
+            (s, p) => s + Number(p.amount || 0),
+            0,
+          );
+          const amtFormatted = totalAmt.toLocaleString("en-US", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          });
+          const lastTimeStr = this.formatManaguaTime(latest.occurredAt);
+
+          if (payments.length === 1) {
+            const p = payments[0];
+            this.pushService.sendFireAndForget({
+              businessId,
+              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+              excludeUserIds,
+              category: PushCategory.ABONO_RECIBIDO,
+              title: "Abono recibido",
+              body: `Abono de C$ ${amtFormatted} registrado a las ${lastTimeStr}`,
+              data: {
+                category: PushCategory.ABONO_RECIBIDO,
+                screen: "credit_account",
+                id: p.paymentId,
+                occurredAt: p.occurredAt.toISOString(),
+                syncedOffline: "true",
+              },
+              dedupeKey: `abono_recibido:${p.paymentId}`,
+            });
+          } else {
+            const sortedIds = payments
+              .map((p) => p.paymentId)
+              .sort()
+              .join(",");
+            this.pushService.sendFireAndForget({
+              businessId,
+              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
+              excludeUserIds,
+              category: PushCategory.ABONO_RECIBIDO,
+              title: "Abonos recibidos",
+              body: `Se sincronizaron ${payments.length} abonos por C$ ${amtFormatted} (último a las ${lastTimeStr})`,
+              data: {
+                category: PushCategory.ABONO_RECIBIDO,
+                screen: "credit_account",
+                id: latest.paymentId,
+                occurredAt: latest.occurredAt.toISOString(),
+                syncedOffline: "true",
+              },
+              dedupeKey: `offline_abonos:${this.shortDeterministicHash(sortedIds)}`,
+            });
+          }
+        } catch (err: any) {
+          this.logger.warn(
+            `[dispatchOfflineBatchPushes] Error en ABONO_RECIBIDO: ${err?.message || "desconocido"}`,
+          );
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(
+        `[dispatchOfflineBatchPushes] Error silencioso: ${err?.message || "desconocido"}`,
+      );
+    }
   }
 }

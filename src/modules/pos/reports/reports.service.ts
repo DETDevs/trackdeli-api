@@ -5902,6 +5902,140 @@ export class ReportsService {
     const filename = `productos-vendidos-${bizSlug}-${report.period.from}-a-${report.period.to}.xlsx`;
     return { filename, buffer };
   }
+
+  /**
+   * 413c — Resumen del día de todas las sucursales activas del grupo (solo dueño en organization_owners).
+   * Reutiliza `getDaily` y `getStockAlerts` para garantizar consistencia con los reportes existentes,
+   * y aísla errores por sucursal para que un fallo puntual no bloquee al resto.
+   */
+  async getBranchesSummary(user: JwtPayload) {
+    if (!user?.businessId) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'ORG_OWNER_REQUIRED',
+        message: 'Solo el dueño del grupo de sucursales puede consultar este resumen.',
+      });
+    }
+
+    const activeBiz = await this.prisma.business.findUnique({
+      where: { id: user.businessId },
+      select: {
+        id: true,
+        isActive: true,
+        organizationId: true,
+        organization: { select: { id: true, name: true } },
+      },
+    });
+
+    if (!activeBiz?.isActive || !activeBiz.organizationId || !activeBiz.organization) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'ORG_OWNER_REQUIRED',
+        message: 'Solo el dueño del grupo de sucursales puede consultar este resumen.',
+      });
+    }
+
+    const ownerRow = await this.prisma.organizationOwner.findUnique({
+      where: {
+        organizationId_userId: {
+          organizationId: activeBiz.organizationId,
+          userId: user.sub,
+        },
+      },
+      select: { id: true },
+    });
+
+    if (!ownerRow) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'ORG_OWNER_REQUIRED',
+        message: 'Solo el dueño del grupo de sucursales puede consultar este resumen.',
+      });
+    }
+
+    const branches = await this.prisma.business.findMany({
+      where: {
+        organizationId: activeBiz.organizationId,
+        isActive: true,
+      },
+      select: { id: true, name: true },
+      orderBy: [{ createdAt: 'asc' }, { name: 'asc' }],
+    });
+
+    const summaries = await Promise.all(
+      branches.map(async (branch) => {
+        try {
+          const [hourly, stockAlerts, openRegistersCount] = await Promise.all([
+            this.getDaily(branch.id),
+            this.getStockAlerts(branch.id),
+            this.prisma.cashRegister.count({
+              where: { businessId: branch.id, status: 'OPEN' },
+            }),
+          ]);
+
+          const salesTodayCount = hourly.reduce((sum, h) => sum + h.count, 0);
+          const salesTodayCents = hourly.reduce(
+            (sum, h) => sum + Math.round(h.revenue * 100),
+            0,
+          );
+
+          return {
+            businessId: branch.id,
+            name: branch.name,
+            salesTodayTotal: salesTodayCents / 100,
+            salesTodayCount,
+            openRegistersCount,
+            lowStockCount: stockAlerts.length,
+            error: null as string | null,
+          };
+        } catch (err: any) {
+          this.logger.warn(
+            `[getBranchesSummary] Error calculando resumen para businessId=${branch.id}: ${err?.message || err}`,
+          );
+          return {
+            businessId: branch.id,
+            name: branch.name,
+            salesTodayTotal: null as number | null,
+            salesTodayCount: null as number | null,
+            openRegistersCount: null as number | null,
+            lowStockCount: null as number | null,
+            error: 'No se pudo cargar el resumen de esta sucursal.',
+          };
+        }
+      }),
+    );
+
+    let totalSalesCents = 0;
+    let totalSalesCount = 0;
+    let totalOpenRegisters = 0;
+    let totalLowStock = 0;
+
+    for (const item of summaries) {
+      if (item.error === null) {
+        totalSalesCents += Math.round((item.salesTodayTotal ?? 0) * 100);
+        totalSalesCount += item.salesTodayCount ?? 0;
+        totalOpenRegisters += item.openRegistersCount ?? 0;
+        totalLowStock += item.lowStockCount ?? 0;
+      }
+    }
+
+    return {
+      organizationId: activeBiz.organization.id,
+      organizationName: activeBiz.organization.name,
+      date: formatDateInTimezone(new Date(), DEFAULT_BUSINESS_TIMEZONE),
+      generatedAt: new Date().toISOString(),
+      branches: summaries,
+      totals: {
+        salesTodayTotal: totalSalesCents / 100,
+        salesTodayCount: totalSalesCount,
+        openRegistersCount: totalOpenRegisters,
+        lowStockCount: totalLowStock,
+      },
+    };
+  }
 }
 
 function businessNameSlugSource(b: { slug?: string | null; name?: string | null }): string {

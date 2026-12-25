@@ -3,12 +3,11 @@ import {
   ExecutionContext,
   Injectable,
   NestInterceptor,
-  BadRequestException,
   ConflictException,
-  Logger
+  Logger,
 } from '@nestjs/common';
 import { Observable, of, throwError } from 'rxjs';
-import { catchError, tap } from 'rxjs/operators';
+import { catchError, concatMap } from 'rxjs/operators';
 import { PrismaService } from '../../../prisma/prisma.service';
 import * as crypto from 'crypto';
 
@@ -21,11 +20,12 @@ export class IdempotencyInterceptor implements NestInterceptor {
 
   async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<any>> {
     const request = context.switchToHttp().getRequest();
-    const idempotencyKey =
+    const rawKey =
       (request.headers['idempotency-key'] as string | undefined) ||
       (request.headers['x-client-request-id'] as string | undefined);
+    const idempotencyKey = typeof rawKey === 'string' ? rawKey.trim() : '';
 
-    // Si no hay llave, simplemente procesa la solicitud
+    // Si no hay llave (o viene vacía), simplemente procesa la solicitud
     if (!idempotencyKey) {
       return next.handle();
     }
@@ -44,6 +44,27 @@ export class IdempotencyInterceptor implements NestInterceptor {
       return next.handle();
     }
 
+    const throwKeyReused = () => {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'IDEMPOTENCY_KEY_REUSED',
+        message: {
+          code: 'IDEMPOTENCY_KEY_REUSED',
+          message: 'La Idempotency-Key ya fue usada con un body diferente.',
+        },
+      });
+    };
+
+    const throwConcurrentInProgress = () => {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'CONCURRENT_REQUEST_IN_PROGRESS',
+        message: 'Una solicitud con la misma Idempotency-Key aún está en proceso.',
+      });
+    };
+
     try {
       // 1. Buscamos si ya existe
       const existingKey = await this.prisma.idempotencyKey.findUnique({
@@ -51,8 +72,8 @@ export class IdempotencyInterceptor implements NestInterceptor {
           businessId_key: {
             businessId,
             key: idempotencyKey,
-          }
-        }
+          },
+        },
       });
 
       if (existingKey) {
@@ -63,15 +84,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
         } else {
           // Verificar Hash del body
           if (existingKey.requestHash !== requestHash) {
-            throw new ConflictException({
-              statusCode: 409,
-              error: 'Conflict',
-              code: 'IDEMPOTENCY_KEY_REUSED',
-              message: {
-                code: 'IDEMPOTENCY_KEY_REUSED',
-                message: 'La Idempotency-Key ya fue usada con un body diferente.'
-              }
-            });
+            throwKeyReused();
           }
 
           // Si statusCode === 0, hay una petición en curso con la misma clave
@@ -79,14 +92,12 @@ export class IdempotencyInterceptor implements NestInterceptor {
           if (currentKey.statusCode === 0) {
             const completed = await this.waitForInFlightRequest(businessId, idempotencyKey);
             if (completed && completed.statusCode !== 0) {
+              if (completed.requestHash !== requestHash) {
+                throwKeyReused();
+              }
               currentKey = completed;
             } else {
-              throw new ConflictException({
-                statusCode: 409,
-                error: 'Conflict',
-                code: 'CONCURRENT_REQUEST_IN_PROGRESS',
-                message: 'Una solicitud con la misma Idempotency-Key aún está en proceso.',
-              });
+              throwConcurrentInProgress();
             }
           }
 
@@ -109,42 +120,78 @@ export class IdempotencyInterceptor implements NestInterceptor {
           requestHash,
           statusCode: 0,
           responseBody: {},
-          expiresAt
-        }
+          expiresAt,
+        },
       });
 
-      // 3. Procesar y guardar el resultado
+      // 3. Procesar y guardar el resultado:
+      // - catchError va ANTES de concatMap para que solo limpie la fila si falló la operación real.
+      // - Si la operación salió bien pero falla el UPDATE en idempotency_keys, devolvemos el éxito,
+      //   registramos el error y NO borramos la fila.
       return next.handle().pipe(
-        tap(async (responseBody) => {
-          const res = context.switchToHttp().getResponse();
-          await this.prisma.idempotencyKey.update({
-            where: { id: record.id },
-            data: {
-              statusCode: res.statusCode,
-              responseBody: responseBody || {}
-            }
-          }).catch(err => this.logger.error(`Error guardando idempotencia: ${err.message}`));
-        }),
         catchError((err) => {
-          // Si hubo error, eliminamos la llave para que se pueda reintentar
-          this.prisma.idempotencyKey.delete({ where: { id: record.id } })
-            .catch(deleteErr => this.logger.error(`Error limpiando idempotencia fallida: ${deleteErr.message}`));
+          this.prisma.idempotencyKey
+            .delete({ where: { id: record.id } })
+            .catch((deleteErr) =>
+              this.logger.error(`Error limpiando idempotencia fallida: ${deleteErr.message}`),
+            );
           return throwError(() => err);
-        })
+        }),
+        concatMap(async (responseBody) => {
+          const res = context.switchToHttp().getResponse();
+          try {
+            await this.prisma.idempotencyKey.update({
+              where: { id: record.id },
+              data: {
+                statusCode: res.statusCode,
+                responseBody: responseBody ?? {},
+              },
+            });
+          } catch (saveErr: any) {
+            this.logger.error(
+              `Error guardando idempotencia (key=${idempotencyKey}): ${saveErr?.message || saveErr}`,
+            );
+          }
+          return responseBody;
+        }),
       );
     } catch (e: any) {
-      // Si la BD falla o hay ConflictException, lo lanzamos
+      // Si hay ConflictException, lo propagamos
       if (e instanceof ConflictException) {
         return throwError(() => e);
       }
-      // Concurrencia exacta: si otra petición insertó el registro preliminar al mismo milisegundo
+      // Concurrencia exacta: si otra petición insertó el registro preliminar al mismo milisegundo.
+      // Ante la duda responder 409, NUNCA volver a ejecutar next.handle().
       if (e?.code === 'P2002') {
         const completed = await this.waitForInFlightRequest(businessId, idempotencyKey);
-        if (completed && completed.statusCode !== 0 && completed.requestHash === requestHash) {
+        if (completed && completed.statusCode !== 0) {
+          if (completed.requestHash !== requestHash) {
+            return throwError(
+              () =>
+                new ConflictException({
+                  statusCode: 409,
+                  error: 'Conflict',
+                  code: 'IDEMPOTENCY_KEY_REUSED',
+                  message: {
+                    code: 'IDEMPOTENCY_KEY_REUSED',
+                    message: 'La Idempotency-Key ya fue usada con un body diferente.',
+                  },
+                }),
+            );
+          }
           const res = context.switchToHttp().getResponse();
           res.status(completed.statusCode);
           return of(completed.responseBody);
         }
+        return throwError(
+          () =>
+            new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'CONCURRENT_REQUEST_IN_PROGRESS',
+              message: 'Una solicitud con la misma Idempotency-Key aún está en proceso.',
+            }),
+        );
       }
       this.logger.error(`Error en idempotency interceptor: ${e.message}`);
       return next.handle();

@@ -1530,14 +1530,48 @@ export class CashRegisterService {
       this.logger.warn(`[close] Error en barrido de preventa al cerrar turno: ${err.message}`);
     }
 
-    // 300b (#3 CAJA_DESCUADRE): efecto secundario después del commit, nunca bloquea ni rompe el cierre
-    if (isAboveTolerance) {
-      try {
-        const absDiff = Math.abs(Number(differenceDec.toDecimalPlaces(2)));
-        const diffFormatted = absDiff.toLocaleString('en-US', {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        });
+    // 300b (#3 CAJA_DESCUADRE) + 424a (Etapa 1 #6): efecto secundario después del commit,
+    // incluye también diferencia en dólares con la misma tolerancia del cierre, sin tocar la lógica del cierre.
+    try {
+      let isUsdAboveTolerance = false;
+      const absDiffUsdDec =
+        differenceUsdDec != null ? differenceUsdDec.abs().toDecimalPlaces(2) : null;
+      if (absDiffUsdDec != null && absDiffUsdDec.greaterThan(0)) {
+        if (tolerance.lte(0)) {
+          isUsdAboveTolerance = true;
+        } else {
+          const activeRate = await this.exchangeRateService
+            .getCurrentRate(businessId)
+            .catch(() => null);
+          const rateNum = Number(activeRate?.rate || 0);
+          if (rateNum > 0) {
+            isUsdAboveTolerance = absDiffUsdDec
+              .mul(new Prisma.Decimal(rateNum.toString()))
+              .greaterThan(tolerance);
+          } else {
+            isUsdAboveTolerance = true;
+          }
+        }
+      }
+
+      if (isAboveTolerance || isUsdAboveTolerance) {
+        const diffParts: string[] = [];
+        if (isAboveTolerance) {
+          const absDiff = Math.abs(Number(differenceDec.toDecimalPlaces(2)));
+          const diffFormatted = absDiff.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          });
+          diffParts.push(`C$ ${diffFormatted}`);
+        }
+        if (isUsdAboveTolerance && absDiffUsdDec != null) {
+          const absDiffUsd = Math.abs(Number(absDiffUsdDec));
+          const diffUsdFormatted = absDiffUsd.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+          });
+          diffParts.push(`US$ ${diffUsdFormatted}`);
+        }
         const cashierName = updated?.cashier?.name || 'un cajero';
         void Promise.resolve(
           this.pushService.sendFireAndForget({
@@ -1545,7 +1579,7 @@ export class CashRegisterService {
             roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
             category: PushCategory.CAJA_DESCUADRE,
             title: 'Descuadre en cierre de caja',
-            body: `Cierre con diferencia de C$ ${diffFormatted} en la caja de ${cashierName}`,
+            body: `Cierre con diferencia de ${diffParts.join(' y ')} en la caja de ${cashierName}`,
             data: {
               category: PushCategory.CAJA_DESCUADRE,
               screen: 'cash_register_detail',
@@ -1554,9 +1588,9 @@ export class CashRegisterService {
             dedupeKey: `caja_descuadre:${register.id}`,
           }),
         ).catch(() => {});
-      } catch (pushErr: any) {
-        this.logger.warn(`[close] Error disparando push CAJA_DESCUADRE: ${pushErr?.message || 'desconocido'}`);
       }
+    } catch (pushErr: any) {
+      this.logger.warn(`[close] Error disparando push CAJA_DESCUADRE: ${pushErr?.message || 'desconocido'}`);
     }
 
     const formatted = this.formatRegister(updated);

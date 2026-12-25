@@ -6,11 +6,11 @@ import {
   HttpException,
   HttpStatus,
 } from '@nestjs/common';
-import * as crypto from 'crypto';
-import { resolveBusinessCoverage } from '../../modules/superadmin/utils/membership-billing.util';
+import { BusinessProductType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
-import { BusinessProductType, PosDeviceStatus, UserRole } from '@prisma/client';
 import { BusinessProductsService } from '../../modules/business-products/business-products.service';
+import { resolveBusinessCoverage } from '../../modules/superadmin/utils/membership-billing.util';
+import { resolveAuthorizedMobileDevice } from '../../modules/pos/devices/mobile-device-access.util';
 
 @Injectable()
 export class PosGuard implements CanActivate {
@@ -133,73 +133,25 @@ export class PosGuard implements CanActivate {
       request.headers['x-client-platform'] || request.headers['X-Client-Platform'];
     const platform = (rawPlatform || '').toString().toLowerCase();
 
-    // 277a: Control y validación para peticiones desde app móvil (Android / iOS)
+    // 277a / 413c: Control y validación para peticiones desde app móvil (Android / iOS).
+    // Soporta vinculación cross-branch dentro del mismo grupo sin crear fila ni consumir cupo en destino.
     if (platform.startsWith('mobile')) {
-      const maxMobileDevices = (posSub as any)?.maxMobileDevices ?? 0;
-      if (maxMobileDevices <= 0) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_APP_NOT_ENABLED',
-          message: 'La app móvil no está activa para este negocio. Contactá a NEXOL.',
-        });
-      }
-
       const deviceIdRaw =
         request.headers['x-device-id'] || request.headers['X-Device-Id'];
       const deviceSecretRaw =
         request.headers['x-device-secret'] || request.headers['X-Device-Secret'];
-      const deviceId = deviceIdRaw ? String(deviceIdRaw).trim() : null;
-      const deviceSecret = deviceSecretRaw ? String(deviceSecretRaw).trim() : null;
 
-      if (!deviceId || !deviceSecret) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_DEVICE_NOT_PAIRED',
-          message:
-            'Este teléfono no está vinculado a tu negocio. Pedile al encargado un código de vinculación.',
-        });
-      }
-
-      const device = await this.prisma.posDevice.findFirst({
-        where: {
-          businessId: user.businessId,
-          deviceId,
-          category: 'MOBILE',
-        },
+      const resolvedMobile = await resolveAuthorizedMobileDevice(this.prisma, {
+        activeBusinessId: user.businessId,
+        deviceId: deviceIdRaw ? String(deviceIdRaw) : null,
+        deviceSecret: deviceSecretRaw ? String(deviceSecretRaw) : null,
+        platform,
+        maxMobileDevices: (posSub as any)?.maxMobileDevices ?? 0,
       });
 
-      if (!device || device.status !== PosDeviceStatus.ACTIVE) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_DEVICE_NOT_PAIRED',
-          message:
-            'Este teléfono no está vinculado a tu negocio. Pedile al encargado un código de vinculación.',
-        });
-      }
-
-      const secretHash = crypto
-        .createHash('sha256')
-        .update(deviceSecret)
-        .digest('hex');
-
-      if (!device.secretHash || secretHash !== device.secretHash) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_DEVICE_NOT_PAIRED',
-          message:
-            'Este teléfono no está vinculado a tu negocio. Pedile al encargado un código de vinculación.',
-        });
-      }
-
-      this.prisma.posDevice
-        .update({
-          where: { id: device.id },
-          data: { lastSeenAt: new Date(), lastUserId: user.sub },
-        })
+      // Actualizar lastSeenAt/lastUserId en la fila real del teléfono sin modificar updatedAt (383b)
+      this.prisma
+        .$executeRaw`UPDATE "pos_devices" SET "lastSeenAt" = NOW(), "lastUserId" = ${user.sub} WHERE "id" = ${resolvedMobile.id}`
         .catch(() => {});
     }
 

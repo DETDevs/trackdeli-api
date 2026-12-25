@@ -108,23 +108,75 @@ export class TransfersService {
     return null;
   }
 
-  private formatTransfer(t: any) {
+  private async loadPresentationsMap(
+    txOrPrisma: Prisma.TransactionClient | PrismaService,
+    items: Array<{ presentationId?: string | null }> | undefined,
+  ): Promise<
+    Map<string, { name: string; sku: string | null; barcode: string | null }>
+  > {
+    const map = new Map<
+      string,
+      { name: string; sku: string | null; barcode: string | null }
+    >();
+    if (!Array.isArray(items) || items.length === 0) return map;
+
+    const presIds = Array.from(
+      new Set(
+        items
+          .map((it) => it.presentationId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      ),
+    );
+    if (presIds.length === 0) return map;
+
+    const rows = await (txOrPrisma as any).productPresentation.findMany({
+      where: { id: { in: presIds } },
+      select: { id: true, name: true, sku: true, barcode: true },
+    });
+    for (const row of rows) {
+      map.set(row.id, {
+        name: row.name,
+        sku: row.sku ?? null,
+        barcode: row.barcode ?? null,
+      });
+    }
+    return map;
+  }
+
+  private formatTransfer(
+    t: any,
+    presentationById?: Map<
+      string,
+      { name: string; sku: string | null; barcode: string | null }
+    >,
+  ) {
     const items = Array.isArray(t.items)
-      ? t.items.map((it: any) => ({
-          id: it.id,
-          sharedProductId: it.sharedProductId ?? null,
-          fromProductId: it.fromProductId,
-          toProductId: it.toProductId ?? null,
-          productNameSnapshot: it.productNameSnapshot,
-          unitSnapshot: it.unitSnapshot,
-          presentationId: it.presentationId ?? null,
-          presentationFactor: round3(Number(it.presentationFactor ?? 1)),
-          qtySent: round3(Number(it.qtySent)),
-          qtyReceived: it.qtyReceived != null ? round3(Number(it.qtyReceived)) : null,
-          qtyDiff: it.qtyDiff != null ? round3(Number(it.qtyDiff)) : null,
-          diffReason: it.diffReason ?? null,
-          unitCost: it.unitCost != null ? Number(it.unitCost) : null,
-        }))
+      ? t.items.map((it: any) => {
+          const pres =
+            it.presentationId && presentationById
+              ? presentationById.get(it.presentationId)
+              : undefined;
+          return {
+            id: it.id,
+            sharedProductId: it.sharedProductId ?? null,
+            fromProductId: it.fromProductId,
+            toProductId: it.toProductId ?? null,
+            productNameSnapshot: it.productNameSnapshot,
+            unitSnapshot: it.unitSnapshot,
+            sku: it.fromProduct?.sku ?? null,
+            barcode: it.fromProduct?.barcode ?? null,
+            presentationId: it.presentationId ?? null,
+            presentationName: pres?.name ?? null,
+            presentationSku: pres?.sku ?? null,
+            presentationBarcode: pres?.barcode ?? null,
+            presentationFactor: round3(Number(it.presentationFactor ?? 1)),
+            qtySent: round3(Number(it.qtySent)),
+            qtyReceived: it.qtyReceived != null ? round3(Number(it.qtyReceived)) : null,
+            qtyDiff: it.qtyDiff != null ? round3(Number(it.qtyDiff)) : null,
+            diffReason: it.diffReason ?? null,
+            unitCost: it.unitCost != null ? Number(it.unitCost) : null,
+          };
+        })
       : undefined;
 
     return {
@@ -169,10 +221,15 @@ export class TransfersService {
         cancelledBy: { select: { id: true, name: true } },
         items: {
           orderBy: { productNameSnapshot: 'asc' },
+          include: {
+            fromProduct: { select: { sku: true, barcode: true } },
+          },
         },
       },
     });
-    return transfer ? this.formatTransfer(transfer) : null;
+    if (!transfer) return null;
+    const presMap = await this.loadPresentationsMap(txOrPrisma, transfer.items);
+    return this.formatTransfer(transfer, presMap);
   }
 
   /**
@@ -1210,6 +1267,9 @@ export class TransfersService {
         cancelledBy: { select: { id: true, name: true } },
         items: {
           orderBy: { productNameSnapshot: 'asc' },
+          include: {
+            fromProduct: { select: { sku: true, barcode: true } },
+          },
         },
       },
     });
@@ -1233,7 +1293,8 @@ export class TransfersService {
       }
     }
 
-    return this.formatTransfer(transfer);
+    const presMap = await this.loadPresentationsMap(this.prisma, transfer.items);
+    return this.formatTransfer(transfer, presMap);
   }
 
   /**

@@ -68,6 +68,10 @@ export class CorrectPurchaseItemDto {
   unitCost: number;
 
   @IsOptional()
+  @IsBoolean()
+  unitCostEdited?: boolean;
+
+  @IsOptional()
   @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsString()
   lotNumber?: string | null;
