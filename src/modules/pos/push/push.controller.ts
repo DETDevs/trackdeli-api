@@ -42,8 +42,9 @@ export class PushController {
     @Req() req: any,
   ) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
+    // 413c: El token siempre queda en la sucursal donde está vinculado el teléfono (pairedBusinessId)
     return this.pushService.registerToken(
-      mobileDevice.businessId,
+      mobileDevice.pairedBusinessId,
       user.sub,
       mobileDevice.deviceId,
       dto,
@@ -64,7 +65,7 @@ export class PushController {
     return this.pushService.getPreferences(
       user.sub,
       user.role,
-      mobileDevice?.businessId,
+      mobileDevice?.activeBusinessId ?? mobileDevice?.businessId,
       req?.userPermissions,
     );
   }
@@ -81,7 +82,7 @@ export class PushController {
       user.sub,
       user.role,
       dto,
-      mobileDevice?.businessId,
+      mobileDevice?.activeBusinessId ?? mobileDevice?.businessId,
       req?.userPermissions,
     );
   }
@@ -91,7 +92,7 @@ export class PushController {
   sendTest(@CurrentUser() user: JwtPayload, @Req() req: any) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
     return this.pushService.sendTestPush(
-      mobileDevice.businessId,
+      mobileDevice.pairedBusinessId,
       user.sub,
       mobileDevice.deviceId,
     );
@@ -106,8 +107,9 @@ export class PushController {
   ) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
     const parsedTake = take !== undefined && take !== '' ? Number(take) : undefined;
+    // 413c: La bandeja usa la sucursal activa de la sesión
     return this.pushService.listInbox(
-      mobileDevice.businessId,
+      mobileDevice.activeBusinessId,
       user.sub,
       cursor,
       parsedTake,
@@ -117,7 +119,7 @@ export class PushController {
   @Get('inbox/unread-count')
   getInboxUnreadCount(@CurrentUser() user: JwtPayload, @Req() req: any) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
-    return this.pushService.getInboxUnreadCount(mobileDevice.businessId, user.sub);
+    return this.pushService.getInboxUnreadCount(mobileDevice.activeBusinessId, user.sub);
   }
 
   @Patch('inbox/:id/read')
@@ -129,7 +131,7 @@ export class PushController {
   ) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
     return this.pushService.markInboxItemRead(
-      mobileDevice.businessId,
+      mobileDevice.activeBusinessId,
       user.sub,
       id,
     );
@@ -139,6 +141,6 @@ export class PushController {
   @HttpCode(HttpStatus.OK)
   markAllInboxRead(@CurrentUser() user: JwtPayload, @Req() req: any) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
-    return this.pushService.markAllInboxRead(mobileDevice.businessId, user.sub);
+    return this.pushService.markAllInboxRead(mobileDevice.activeBusinessId, user.sub);
   }
 }

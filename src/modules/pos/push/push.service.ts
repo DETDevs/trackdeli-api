@@ -739,7 +739,7 @@ export class PushService implements OnModuleInit {
       }
     });
 
-    return this.getPreferences(userId, role);
+    return this.getPreferences(userId, role, businessId, userPermissions);
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -1149,13 +1149,20 @@ export class PushService implements OnModuleInit {
     input: SendPushInput,
     dedupeKey: string | null,
   ): Promise<SendPushResult> {
-    // Contenido corto y sin datos personales; data estrictamente { category, screen, id }
+    // 413c: Contenido corto sin PII; data incluye { category, screen, id, businessId, businessName }
     const safeTitle = String(input.title || '').trim().slice(0, 100);
     const safeBody = String(input.body || '').trim().slice(0, 200);
+    const businessRow = await this.prisma.business.findUnique({
+      where: { id: input.businessId },
+      select: { name: true },
+    });
+    const businessName = (businessRow?.name || '').trim();
     const safeData: Record<string, string> = {
       category: String(input.data?.category || input.category),
       screen: String(input.data?.screen || ''),
       id: String(input.data?.id || ''),
+      businessId: String(input.businessId),
+      businessName,
     };
 
     // 300f: guardar en el historial por destinatario ANTES de intentar Firebase y aunque Firebase falle
@@ -1666,7 +1673,7 @@ export class PushService implements OnModuleInit {
     };
 
     const cursorIso = decoded ? decoded.createdAt.toISOString() : null;
-    const [rows, unreadRes] = await Promise.all([
+    const [rows, unreadRes, businessRow] = await Promise.all([
       decoded && cursorIso
         ? this.prisma.$queryRaw<InboxRow[]>`
             SELECT "id", "category", "title", "body", "data", "createdAt", "readAt"
@@ -1689,8 +1696,13 @@ export class PushService implements OnModuleInit {
             LIMIT ${safeTake + 1}
           `,
       this.getInboxUnreadCount(businessId, userId),
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { name: true },
+      }),
     ]);
 
+    const resolvedBusinessName = (businessRow?.name || '').trim();
     const hasMore = rows.length > safeTake;
     const pageRows = hasMore ? rows.slice(0, safeTake) : rows;
     const lastRow = pageRows[pageRows.length - 1];
@@ -1698,15 +1710,27 @@ export class PushService implements OnModuleInit {
       hasMore && lastRow ? this.encodeInboxCursor(lastRow.createdAt, lastRow.id) : null;
 
     return {
-      items: pageRows.map((r) => ({
-        id: r.id,
-        category: r.category,
-        title: r.title,
-        body: r.body,
-        data: r.data || {},
-        createdAt: r.createdAt.toISOString(),
-        readAt: r.readAt ? r.readAt.toISOString() : null,
-      })),
+      items: pageRows.map((r) => {
+        const rawData =
+          r.data && typeof r.data === 'object' ? (r.data as Record<string, string>) : {};
+        const itemBusinessId = rawData.businessId || businessId;
+        const itemBusinessName = rawData.businessName || resolvedBusinessName;
+        return {
+          id: r.id,
+          businessId: itemBusinessId,
+          businessName: itemBusinessName,
+          category: r.category,
+          title: r.title,
+          body: r.body,
+          data: {
+            ...rawData,
+            businessId: itemBusinessId,
+            businessName: itemBusinessName,
+          },
+          createdAt: r.createdAt.toISOString(),
+          readAt: r.readAt ? r.readAt.toISOString() : null,
+        };
+      }),
       unreadCount: unreadRes.unreadCount,
       nextCursor,
     };

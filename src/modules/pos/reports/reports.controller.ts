@@ -628,4 +628,14 @@ export class ReportsController {
     }
     return this.service.getPedidosYaReport(businessId, period, from, to, status, paymentMode);
   }
+
+  /**
+   * 413c — Resumen del día de todas las sucursales activas del grupo para el dueño.
+   * No acepta ?businessId= para evitar acceso a negocios ajenos; valida dueño en DB.
+   */
+  @Get("branches-summary")
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  branchesSummary(@CurrentUser() user: JwtPayload) {
+    return this.service.getBranchesSummary(user);
+  }
 }

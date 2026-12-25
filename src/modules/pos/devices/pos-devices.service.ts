@@ -32,6 +32,7 @@ import {
   getBranchAuthorizedUsers,
 } from '../../../common/utils/branch-access.util';
 import { resolveUsersPermissionsForBusiness } from '../../../common/utils/user-permissions.util';
+import { resolveAuthorizedMobileDevice } from './mobile-device-access.util';
 import {
   deriveDevicePinVerifier,
   generateDeviceSecret,
@@ -133,74 +134,30 @@ export class PosDevicesService {
       return;
     }
 
-    // 277a: Los teléfonos móviles solo se registran mediante código, nunca en el login.
+    // 277a / 413c: Los teléfonos móviles solo se registran mediante código, nunca en el login.
+    // Permite operar con una vinculación activa en otra sucursal del mismo grupo sin crear fila en destino.
     const isMobile = Boolean(platform && platform.startsWith('mobile'));
     if (isMobile) {
       const secretRaw = headers['x-device-secret'] || headers['X-Device-Secret'];
       const deviceSecret = secretRaw ? String(secretRaw).trim() : null;
 
-      if (!deviceId || !deviceSecret) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_DEVICE_NOT_PAIRED',
-          message:
-            'Este teléfono no está vinculado a tu negocio. Pedile al encargado un código de vinculación.',
-        });
-      }
-
-      const maxMobileDevices = (posSub as any).maxMobileDevices ?? 0;
-      if (maxMobileDevices <= 0) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_APP_NOT_ENABLED',
-          message: 'La app móvil no está activa para este negocio. Contactá a NEXOL.',
-        });
-      }
-
-      const mobileDevice = await this.prisma.posDevice.findFirst({
-        where: {
-          businessId: user.businessId,
-          deviceId,
-          category: 'MOBILE',
-        },
+      const resolvedMobile = await resolveAuthorizedMobileDevice(this.prisma, {
+        activeBusinessId: user.businessId,
+        deviceId,
+        deviceSecret,
+        platform: platform || 'mobile',
+        maxMobileDevices: (posSub as any).maxMobileDevices ?? 0,
       });
 
-      if (!mobileDevice || mobileDevice.status !== PosDeviceStatus.ACTIVE) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_DEVICE_NOT_PAIRED',
-          message:
-            'Este teléfono no está vinculado a tu negocio. Pedile al encargado un código de vinculación.',
-        });
-      }
-
-      const secretHash = crypto
-        .createHash('sha256')
-        .update(deviceSecret)
-        .digest('hex');
-
-      if (!mobileDevice.secretHash || secretHash !== mobileDevice.secretHash) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'Forbidden',
-          code: 'MOBILE_DEVICE_NOT_PAIRED',
-          message:
-            'Este teléfono no está vinculado a tu negocio. Pedile al encargado un código de vinculación.',
-        });
-      }
-
-      // Actualizar lastSeenAt, lastUserId y metadata del teléfono
+      // Actualizar lastSeenAt, lastUserId y metadata en la fila real del teléfono (sin crear fila en destino)
       await this.prisma.posDevice.update({
-        where: { id: mobileDevice.id },
+        where: { id: resolvedMobile.id },
         data: {
           lastSeenAt: new Date(),
           lastUserId: user.id,
           ...(appVersion && { appVersion }),
           ...(platform && { platform }),
-          ...(deviceName && !mobileDevice.name && { name: deviceName }),
+          ...(deviceName && !resolvedMobile.name && { name: deviceName }),
         },
       });
 
@@ -385,10 +342,13 @@ export class PosDevicesService {
 
     const headers = req?.headers || {};
     const platformRaw = headers['x-client-platform'] || headers['X-Client-Platform'];
+    const platform = platformRaw ? String(platformRaw).trim().toLowerCase() : '';
     // 405a: Navegadores web no se bloquean por revocación de dispositivo al cambiar de sucursal
-    if (isWebClientPlatform(platformRaw ? String(platformRaw) : null)) {
+    if (isWebClientPlatform(platform || null)) {
       return;
     }
+
+    const isMobile = platform.startsWith('mobile');
 
     const deviceIdRaw = headers['x-device-id'] || headers['X-Device-Id'];
     const deviceId = deviceIdRaw ? String(deviceIdRaw).trim() : null;
@@ -404,12 +364,25 @@ export class PosDevicesService {
       return;
     }
 
+    // 413c: Si la sucursal destino pertenece a un grupo, verificar revocación en todo el grupo
+    const targetBiz = await this.prisma.business.findUnique({
+      where: { id: user.targetBusinessId },
+      select: { organizationId: true },
+    });
+
     const revokedDevice = await this.prisma.posDevice.findFirst({
       where: {
         deviceId,
-        businessId: { in: businessIdsToCheck },
         status: PosDeviceStatus.REVOKED,
-        category: { not: 'WEB' },
+        category: isMobile ? 'MOBILE' : { not: 'WEB' },
+        ...(targetBiz?.organizationId
+          ? {
+              OR: [
+                { businessId: { in: businessIdsToCheck } },
+                { business: { organizationId: targetBiz.organizationId } },
+              ],
+            }
+          : { businessId: { in: businessIdsToCheck } }),
       },
       select: { id: true, businessId: true, deviceId: true },
     });
@@ -429,6 +402,16 @@ export class PosDevicesService {
         reason: `Intento de cambio de sucursal con dispositivo revocado (deviceId: ${deviceId})`,
         ipAddress,
       });
+
+      if (isMobile) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'MOBILE_DEVICE_NOT_PAIRED',
+          message:
+            'Este teléfono no está vinculado a tu negocio. Pedile al encargado un código de vinculación.',
+        });
+      }
 
       throw new ForbiddenException({
         statusCode: 403,
