@@ -26,14 +26,18 @@ import {
   formatDateInTimezone,
 } from '../../../common/utils/date.util';
 import {
+  ALL_DAYS_OF_WEEK,
   ALL_PUSH_CATEGORIES,
   DEFAULT_DEDUPE_WINDOW_MINUTES,
   DEFAULT_DISABLED_CATEGORIES,
   DEFAULT_REMINDER_FREQUENCY,
+  DEFAULT_SCHEDULED_ALERT_MAP,
+  DEFAULT_SCHEDULED_ALERTS,
   FCM_MULTICAST_BATCH_SIZE,
   HIGH_PRIORITY_CATEGORIES,
   INVALID_FCM_TOKEN_ERRORS,
   MANDATORY_PUSH_CATEGORIES,
+  MORNING_REMINDER_SCHEDULE_KEYS,
   PUSH_BATCH_BUSINESSES_SIZE,
   PUSH_BROADCAST_COOLDOWN_MS,
   PUSH_CHANNEL_VERSION_V2,
@@ -49,6 +53,9 @@ import {
   REMINDER_FREQUENCIES,
   ReminderFrequency,
   resolveAndroidChannelId,
+  SCHEDULED_ALERT_FREQUENCIES,
+  ScheduledAlertFrequency,
+  ScheduledAlertKey,
 } from './push.constants';
 import { RegisterPushTokenDto } from './dto/register-push-token.dto';
 import { UpdatePushPreferencesDto } from './dto/update-push-preferences.dto';
@@ -140,6 +147,10 @@ export interface SendPushInput {
   minChannelVersion?: number;
   /** 424a: Si es true, evita el filtro de preferencia por categoría (cuando ya fue filtrado por el llamador, ej. digest 8 AM). */
   skipCategoryPreferenceCheck?: boolean;
+  /** 430a (#2): Si es true, suena aunque caiga dentro del horario silencioso (quietStart..quietEnd). */
+  ignoreQuietHours?: boolean;
+  /** 430a: Fecha de referencia opcional para evaluar quietHours en pruebas con fecha simulada. */
+  referenceDate?: Date;
 }
 
 export interface SendPushResult {
@@ -163,6 +174,25 @@ interface UserPushSettingsRow {
   userId: string;
   reminderFrequency: string;
   largeSaleThreshold: any;
+}
+
+interface UserScheduleRow {
+  userId: string;
+  scheduleKey: string;
+  frequency: string;
+  daysOfWeek: number[];
+  timeOfDay: string;
+  updatedAt: Date;
+}
+
+export interface ResolvedScheduledAlertPreference {
+  key: ScheduledAlertKey;
+  category: PushCategory;
+  frequency: ScheduledAlertFrequency;
+  daysOfWeek: number[];
+  timeOfDay: string;
+  usesMilestones: boolean;
+  isCustom: boolean;
 }
 
 interface PreferenceRow {
@@ -586,6 +616,102 @@ export class PushService implements OnModuleInit {
     return !DEFAULT_DISABLED_CATEGORIES.has(category);
   }
 
+  private normalizeDaysOfWeek(raw?: number[] | null): number[] {
+    if (!Array.isArray(raw)) return [...ALL_DAYS_OF_WEEK];
+    const clean = Array.from(
+      new Set(
+        raw
+          .map((d) => Math.floor(Number(d)))
+          .filter((d) => Number.isInteger(d) && d >= 1 && d <= 7),
+      ),
+    ).sort((a, b) => a - b);
+    return clean;
+  }
+
+  /**
+   * 430a (#5): deriva el horario efectivo de cada aviso programado para un usuario.
+   * - Si existe fila explícita en pos_push_user_schedules, se respeta (isCustom = true).
+   * - Si NO existe fila explícita y el aviso depende de reminderFrequency (los 7 matutinos),
+   *   migra en caliente WEEKLY_MONDAY -> DAILY [1] 08:00 y NONE -> NONE, sin tocar DAILY_SUMMARY.
+   */
+  resolveScheduledAlertsForUserFromRows(
+    allowedCategories: ReadonlySet<PushCategory>,
+    legacyReminderFrequency: ReminderFrequency,
+    savedRows: UserScheduleRow[],
+  ): ResolvedScheduledAlertPreference[] {
+    const morningSet = new Set<ScheduledAlertKey>(MORNING_REMINDER_SCHEDULE_KEYS);
+    const savedMap = new Map<string, UserScheduleRow>();
+    for (const r of savedRows) {
+      savedMap.set(r.scheduleKey, r);
+    }
+
+    const result: ResolvedScheduledAlertPreference[] = [];
+    for (const def of DEFAULT_SCHEDULED_ALERTS) {
+      if (!allowedCategories.has(def.category)) continue;
+
+      const saved = savedMap.get(def.key);
+      if (saved) {
+        const freq: ScheduledAlertFrequency = (
+          SCHEDULED_ALERT_FREQUENCIES as readonly string[]
+        ).includes(saved.frequency)
+          ? (saved.frequency as ScheduledAlertFrequency)
+          : def.frequency;
+        const normalizedDays = this.normalizeDaysOfWeek(saved.daysOfWeek);
+        result.push({
+          key: def.key,
+          category: def.category,
+          frequency: freq,
+          daysOfWeek:
+            normalizedDays.length > 0 ? normalizedDays : [...def.daysOfWeek],
+          timeOfDay: saved.timeOfDay || def.timeOfDay,
+          usesMilestones: def.usesMilestones,
+          isCustom: true,
+        });
+        continue;
+      }
+
+      // Sin fila explícita: derivar desde reminderFrequency solo para los 7 avisos matutinos
+      if (morningSet.has(def.key)) {
+        if (legacyReminderFrequency === 'NONE') {
+          result.push({
+            key: def.key,
+            category: def.category,
+            frequency: 'NONE',
+            daysOfWeek: [...def.daysOfWeek],
+            timeOfDay: def.timeOfDay,
+            usesMilestones: def.usesMilestones,
+            isCustom: false,
+          });
+          continue;
+        }
+        if (legacyReminderFrequency === 'WEEKLY_MONDAY') {
+          result.push({
+            key: def.key,
+            category: def.category,
+            frequency: 'DAILY',
+            daysOfWeek: [1],
+            timeOfDay: def.timeOfDay,
+            usesMilestones: def.usesMilestones,
+            isCustom: false,
+          });
+          continue;
+        }
+      }
+
+      result.push({
+        key: def.key,
+        category: def.category,
+        frequency: def.frequency,
+        daysOfWeek: [...def.daysOfWeek],
+        timeOfDay: def.timeOfDay,
+        usesMilestones: def.usesMilestones,
+        isCustom: false,
+      });
+    }
+
+    return result;
+  }
+
   async getPreferences(
     userId: string,
     role: UserRole,
@@ -598,14 +724,20 @@ export class PushService implements OnModuleInit {
       businessId,
       userPermissions,
     );
+    const allowedSet = new Set(allowedCategories);
 
-    const [rows, userSettings] = await Promise.all([
+    const [rows, userSettings, scheduleRows] = await Promise.all([
       this.prisma.$queryRaw<PreferenceRow[]>`
         SELECT "userId", "category", "enabled", "quietStart", "quietEnd"
         FROM "pos_push_preferences"
         WHERE "userId" = ${userId}
       `,
       this.getUserPushSettings(userId),
+      this.prisma.$queryRaw<UserScheduleRow[]>`
+        SELECT "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+        FROM "pos_push_user_schedules"
+        WHERE "userId" = ${userId}
+      `,
     ]);
 
     const rowMap = new Map<string, PreferenceRow>();
@@ -642,12 +774,28 @@ export class PushService implements OnModuleInit {
       };
     });
 
+    const resolvedSchedules = this.resolveScheduledAlertsForUserFromRows(
+      allowedSet,
+      userSettings.reminderFrequency,
+      scheduleRows,
+    );
+
     return {
       quietStart: firstQuietStart,
       quietEnd: firstQuietEnd,
       reminderFrequency: userSettings.reminderFrequency,
       largeSaleThreshold: userSettings.largeSaleThreshold,
       preferences,
+      scheduledAlerts: resolvedSchedules.map(
+        ({ key, category, frequency, daysOfWeek, timeOfDay, usesMilestones }) => ({
+          key,
+          category,
+          frequency,
+          daysOfWeek,
+          timeOfDay,
+          usesMilestones,
+        }),
+      ),
     };
   }
 
@@ -725,11 +873,38 @@ export class PushService implements OnModuleInit {
       }
     }
 
+    const scheduledItems = dto.scheduledAlerts || [];
+    for (const sItem of scheduledItems) {
+      const def = DEFAULT_SCHEDULED_ALERT_MAP.get(sItem.key);
+      if (!def || !allowedSet.has(def.category)) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'CATEGORY_FORBIDDEN_FOR_ROLE',
+          message:
+            'No tenés permiso para configurar este aviso programado.',
+        });
+      }
+      if (sItem.frequency !== 'NONE' && sItem.daysOfWeek !== undefined) {
+        const cleanDays = this.normalizeDaysOfWeek(sItem.daysOfWeek);
+        if (cleanDays.length === 0) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'INVALID_SCHEDULE_DAYS',
+            message: 'Elegí al menos un día de la semana para este aviso.',
+          });
+        }
+      }
+    }
+
     const now = new Date();
     const hasUserSettingsUpdate =
       dto.reminderFrequency !== undefined || dto.largeSaleThreshold !== undefined;
 
     await this.prisma.$transaction(async (tx) => {
+      let previousReminderFrequency: ReminderFrequency = DEFAULT_REMINDER_FREQUENCY;
+
       if (hasUserSettingsUpdate) {
         const existingSettingsRows = await tx.$queryRaw<UserPushSettingsRow[]>`
           SELECT "userId", "reminderFrequency", "largeSaleThreshold"
@@ -738,10 +913,15 @@ export class PushService implements OnModuleInit {
           LIMIT 1
         `;
         const current = existingSettingsRows[0];
+        previousReminderFrequency =
+          current?.reminderFrequency &&
+          (REMINDER_FREQUENCIES as readonly string[]).includes(current.reminderFrequency)
+            ? (current.reminderFrequency as ReminderFrequency)
+            : DEFAULT_REMINDER_FREQUENCY;
         const nextFrequency =
           dto.reminderFrequency !== undefined
             ? dto.reminderFrequency
-            : current?.reminderFrequency || DEFAULT_REMINDER_FREQUENCY;
+            : previousReminderFrequency;
         const nextThreshold =
           dto.largeSaleThreshold !== undefined
             ? dto.largeSaleThreshold === null
@@ -762,6 +942,82 @@ export class PushService implements OnModuleInit {
             "largeSaleThreshold" = EXCLUDED."largeSaleThreshold",
             "updatedAt" = ${now}
         `;
+      }
+
+      // 430a: Guardar horarios individuales por aviso programado
+      if (scheduledItems.length > 0) {
+        const existingSchedRows = await tx.$queryRaw<UserScheduleRow[]>`
+          SELECT "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+          FROM "pos_push_user_schedules"
+          WHERE "userId" = ${userId}
+        `;
+        const existingSchedMap = new Map(
+          existingSchedRows.map((r) => [r.scheduleKey, r]),
+        );
+
+        for (const sItem of scheduledItems) {
+          const def = DEFAULT_SCHEDULED_ALERT_MAP.get(sItem.key)!;
+          const prev = existingSchedMap.get(sItem.key);
+          const resolvedDays =
+            sItem.daysOfWeek !== undefined
+              ? this.normalizeDaysOfWeek(sItem.daysOfWeek)
+              : prev?.daysOfWeek?.length
+                ? this.normalizeDaysOfWeek(prev.daysOfWeek)
+                : [...def.daysOfWeek];
+          const finalDays =
+            resolvedDays.length > 0 ? resolvedDays : [...def.daysOfWeek];
+          const finalTime =
+            sItem.timeOfDay || prev?.timeOfDay || def.timeOfDay;
+          const id = crypto.randomUUID();
+
+          await tx.$executeRaw`
+            INSERT INTO "pos_push_user_schedules" (
+              "id", "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+            ) VALUES (
+              ${id}, ${userId}, ${sItem.key}, ${sItem.frequency},
+              ${finalDays}::int[], ${finalTime}, ${now}
+            )
+            ON CONFLICT ("userId", "scheduleKey") DO UPDATE SET
+              "frequency" = EXCLUDED."frequency",
+              "daysOfWeek" = EXCLUDED."daysOfWeek",
+              "timeOfDay" = EXCLUDED."timeOfDay",
+              "updatedAt" = ${now}
+          `;
+        }
+      } else if (
+        dto.reminderFrequency !== undefined &&
+        dto.reminderFrequency !== previousReminderFrequency
+      ) {
+        // 430a (#5 y #6): App vieja cambió reminderFrequency a un valor DISTINTO al guardado.
+        // Sincronizar SOLO los 7 avisos matutinos que dependen de reminderFrequency (nunca DAILY_SUMMARY).
+        for (const key of MORNING_REMINDER_SCHEDULE_KEYS) {
+          const def = DEFAULT_SCHEDULED_ALERT_MAP.get(key)!;
+          let nextFreq: ScheduledAlertFrequency = def.frequency;
+          let nextDays: number[] = [...def.daysOfWeek];
+          const nextTime = def.timeOfDay;
+
+          if (dto.reminderFrequency === 'NONE') {
+            nextFreq = 'NONE';
+          } else if (dto.reminderFrequency === 'WEEKLY_MONDAY') {
+            nextFreq = 'DAILY';
+            nextDays = [1];
+          }
+
+          const id = crypto.randomUUID();
+          await tx.$executeRaw`
+            INSERT INTO "pos_push_user_schedules" (
+              "id", "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+            ) VALUES (
+              ${id}, ${userId}, ${key}, ${nextFreq},
+              ${nextDays}::int[], ${nextTime}, ${now}
+            )
+            ON CONFLICT ("userId", "scheduleKey") DO UPDATE SET
+              "frequency" = EXCLUDED."frequency",
+              "daysOfWeek" = EXCLUDED."daysOfWeek",
+              "timeOfDay" = EXCLUDED."timeOfDay",
+              "updatedAt" = ${now}
+          `;
+        }
       }
 
       // Si enviaron quietStart/quietEnd globales sin lista de preferencias, aplicar a todas las categorías permitidas
@@ -1562,18 +1818,43 @@ export class PushService implements OnModuleInit {
       prefMap.set(p.userId, p);
     }
 
-    const isMandatory =
+    const bypassCategoryEnabled =
       MANDATORY_PUSH_CATEGORIES.has(input.category) ||
       Boolean(input.skipCategoryPreferenceCheck);
-    const managuaNow = getManaguaDateParts(new Date());
+    const bypassQuietHours =
+      MANDATORY_PUSH_CATEGORIES.has(input.category) ||
+      Boolean(input.ignoreQuietHours);
+
+    // Si se requiere evaluar horario silencioso, cargar también quietStart/quietEnd global de respaldo por usuario
+    const fallbackQuietMap = new Map<string, { quietStart: string; quietEnd: string }>();
+    if (!bypassQuietHours && distinctUserIds.length > 0) {
+      const qRows = await this.prisma.$queryRaw<
+        { userId: string; quietStart: string; quietEnd: string }[]
+      >`
+        SELECT DISTINCT ON ("userId") "userId", "quietStart", "quietEnd"
+        FROM "pos_push_preferences"
+        WHERE "userId" = ANY(${distinctUserIds}::text[])
+          AND "quietStart" IS NOT NULL
+          AND "quietEnd" IS NOT NULL
+        ORDER BY "userId", "updatedAt" DESC
+      `;
+      for (const q of qRows) {
+        fallbackQuietMap.set(q.userId, {
+          quietStart: q.quietStart,
+          quietEnd: q.quietEnd,
+        });
+      }
+    }
+
+    const managuaNow = getManaguaDateParts(input.referenceDate || new Date());
     const currentMinutes = managuaNow.hour * 60 + managuaNow.minute;
 
     const eligibleTargets: ActiveTokenRow[] = [];
     let skippedCount = 0;
 
     for (const target of targets) {
-      if (!isMandatory) {
-        const pref = prefMap.get(target.userId);
+      const pref = prefMap.get(target.userId);
+      if (!bypassCategoryEnabled) {
         const isEnabled = pref
           ? Boolean(pref.enabled)
           : this.getDefaultEnabled(input.category);
@@ -1591,11 +1872,15 @@ export class PushService implements OnModuleInit {
           });
           continue;
         }
+      }
 
+      if (!bypassQuietHours) {
+        const qStart = pref?.quietStart || fallbackQuietMap.get(target.userId)?.quietStart;
+        const qEnd = pref?.quietEnd || fallbackQuietMap.get(target.userId)?.quietEnd;
         if (
-          pref?.quietStart &&
-          pref?.quietEnd &&
-          this.isWithinQuietHours(currentMinutes, pref.quietStart, pref.quietEnd)
+          qStart &&
+          qEnd &&
+          this.isWithinQuietHours(currentMinutes, qStart, qEnd)
         ) {
           skippedCount++;
           await this.writePushLog({

@@ -12,7 +12,10 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { BatchesService } from '../batches/batches.service';
 import { ReportsService } from '../reports/reports.service';
-import { resolveBusinessCoverage } from '../../superadmin/utils/membership-billing.util';
+import {
+  getManaguaDateParts,
+  resolveBusinessCoverage,
+} from '../../superadmin/utils/membership-billing.util';
 import {
   addDaysToDateStr,
   DEFAULT_BUSINESS_TIMEZONE,
@@ -26,16 +29,19 @@ import {
   UserPermissionModuleKey,
 } from '../../../common/utils/user-permissions.util';
 import {
+  ALL_PUSH_CATEGORIES,
   DEFAULT_DISABLED_CATEGORIES,
   DEFAULT_REMINDER_FREQUENCY,
   MANDATORY_PUSH_CATEGORIES,
+  MORNING_REMINDER_SCHEDULE_KEYS,
   PUSH_BATCH_BUSINESSES_SIZE,
   PUSH_CHANNEL_VERSION_V2,
-  PUSH_EVENING_CRON_LOCK_ID,
-  PUSH_MORNING_CRON_LOCK_ID,
+  PUSH_SCHEDULED_TICK_LOCK_ID,
   PushCategory,
   REMINDER_FREQUENCIES,
   ReminderFrequency,
+  ScheduledAlertFrequency,
+  ScheduledAlertKey,
 } from './push.constants';
 import { withDedicatedTryAdvisoryLock } from '../../../common/utils/advisory-lock.util';
 import { PushService } from './push.service';
@@ -43,6 +49,7 @@ import { PushService } from './push.service';
 export interface SchedulerRunSummary {
   skipped?: string;
   dateManagua?: string;
+  slotTime?: string;
   businessesProcessed: number;
   usersNotified?: number;
   reconcileDurationMs?: number;
@@ -63,7 +70,8 @@ interface ReconciledProductItem {
   stock: number;
   minStock: number;
   itemType: 'OUT_OF_STOCK' | 'LOW_STOCK';
-  dueEvery3Days: boolean;
+  firstDetectedDateStr: string;
+  hadRealtimeDay0: boolean;
 }
 
 interface ReconciledBatchItem {
@@ -75,12 +83,15 @@ interface ReconciledBatchItem {
   quantity: number;
   daysRemaining: number;
   itemType: 'EXPIRED_BATCH' | 'EXPIRING_BATCH';
-  dueEvery3Days: boolean;
+  firstDetectedDateStr: string;
+  hadRealtimeDay0: boolean;
 }
 
 interface ReconciledOverdueCredit {
   id: string;
-  dueEvery3Days: boolean;
+  daysOverdue: number;
+  firstDetectedDateStr: string;
+  hadRealtimeDay0: boolean;
 }
 
 interface DeferredOfflineEventRow {
@@ -110,6 +121,22 @@ interface BusinessMorningSnapshot {
   deferredOfflineEvents: DeferredOfflineEventRow[];
 }
 
+interface DailySummaryBusinessData {
+  businessId: string;
+  businessName: string;
+  totalSales: number;
+  totalRevenue: number;
+}
+
+interface UserScheduleDbRow {
+  userId: string;
+  scheduleKey: string;
+  frequency: string;
+  daysOfWeek: number[];
+  timeOfDay: string;
+  updatedAt: Date;
+}
+
 const SPANISH_MONTHS = [
   'enero',
   'febrero',
@@ -136,12 +163,19 @@ const SPANISH_WEEKDAYS = [
 ];
 
 const STATE_UPSERT_CHUNK_SIZE = 1000;
+const MORNING_SCHEDULE_KEY_SET = new Set<ScheduledAlertKey>(
+  MORNING_REMINDER_SCHEDULE_KEYS,
+);
+const ALL_CATEGORIES_SET: ReadonlySet<PushCategory> = new Set(ALL_PUSH_CATEGORIES);
 
 /**
- * 300b + 424a (Etapa 2) - Tareas programadas de avisos push en zona horaria America/Managua.
- * - Reconciliación por lotes sin consultas por producto (escala a 5,000+ productos y 5,000+ lotes).
- * - Un solo aviso consolidado a las 8:00 AM por persona (no por sucursal), respetando
- *   frecuencia por persona, permisos por módulo, preferencias, channelVersion >= 2 y eventos offline >24 h.
+ * 300b + 424a + 430a - Motor programado de avisos push cada 30 minutos (America/Managua).
+ * - Cada usuario configura por aviso: frecuencia (DAILY | EVERY_3_DAYS | WEEKLY | NONE),
+ *   días de la semana (1=lunes..7=domingo) y hora en intervalos de 30 minutos.
+ * - Avisos que coinciden a la misma hora salen consolidados en un solo push por persona.
+ * - Sin duplicados entre múltiples instancias (pg_try_advisory_lock) ni tras reinicios
+ *   (pos_push_schedule_deliveries UNIQUE(userId, scheduleKey, dateManagua) + ventana de recuperación de 1 slot).
+ * - Respeta pos_push_reminder_state y pos_push_reminder_deliveries existentes (sin ráfaga al publicar).
  */
 @Injectable()
 export class PushSchedulerService {
@@ -191,9 +225,67 @@ export class PushSchedulerService {
     return Math.round((toMs - fromMs) / (1000 * 60 * 60 * 24));
   }
 
+  /**
+   * 0 = domingo .. 6 = sábado
+   */
   private getDayOfWeekFromDateStr(dateStr: string): number {
     const [y, m, d] = dateStr.split('-').map(Number);
-    return new Date(Date.UTC(y, (m || 1) - 1, d || 1)).getUTCDay(); // 0=domingo, 1=lunes
+    return new Date(Date.UTC(y, (m || 1) - 1, d || 1)).getUTCDay();
+  }
+
+  /**
+   * Convención ISO-8601 usada en daysOfWeek: 1 = lunes .. 7 = domingo
+   */
+  private getIsoDayOfWeek(dateStr: string): number {
+    const dow = this.getDayOfWeekFromDateStr(dateStr);
+    return dow === 0 ? 7 : dow;
+  }
+
+  private nextMarkedOnOrAfter(dateStr: string, daysSet: ReadonlySet<number>): string {
+    let cur = dateStr;
+    for (let i = 0; i < 7; i++) {
+      if (daysSet.has(this.getIsoDayOfWeek(cur))) return cur;
+      cur = addDaysToDateStr(cur, 1);
+    }
+    return dateStr;
+  }
+
+  private prevMarkedOnOrBefore(dateStr: string, daysSet: ReadonlySet<number>): string {
+    let cur = dateStr;
+    for (let i = 0; i < 7; i++) {
+      if (daysSet.has(this.getIsoDayOfWeek(cur))) return cur;
+      cur = addDaysToDateStr(cur, -1);
+    }
+    return dateStr;
+  }
+
+  private resolveSlotTimes(referenceDate: Date): {
+    todayManagua: string;
+    currentSlot: string;
+    prevSlot: string | null;
+    prevSlotUtc: Date | null;
+  } {
+    const todayManagua = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
+    const parts = getManaguaDateParts(referenceDate);
+    const slotMin = parts.minute < 30 ? 0 : 30;
+    const totalMin = parts.hour * 60 + slotMin;
+    const currentSlot = `${String(parts.hour).padStart(2, '0')}:${String(slotMin).padStart(2, '0')}`;
+
+    let prevSlot: string | null = null;
+    let prevSlotUtc: Date | null = null;
+    if (totalMin >= 30) {
+      const prevTotal = totalMin - 30;
+      const pH = Math.floor(prevTotal / 60);
+      const pM = prevTotal % 60;
+      prevSlot = `${String(pH).padStart(2, '0')}:${String(pM).padStart(2, '0')}`;
+      prevSlotUtc = parseLocalDateToUtc(
+        todayManagua,
+        `${prevSlot}:00.000`,
+        DEFAULT_BUSINESS_TIMEZONE,
+      );
+    }
+
+    return { todayManagua, currentSlot, prevSlot, prevSlotUtc };
   }
 
   private formatSpanishDayMonth(dateStr: string): string {
@@ -227,8 +319,145 @@ export class PushSchedulerService {
   }
 
   /**
+   * 430a (#3, #4 y HACER #3): calcula si un elemento persistente toca hoy para un usuario,
+   * respetando su firstDetectedAt individual y desplazando al siguiente día marcado cuando cae en día desmarcado.
+   */
+  private isPersistentItemDueToday(params: {
+    itemType: 'OUT_OF_STOCK' | 'LOW_STOCK' | 'EXPIRED_BATCH' | 'OVERDUE_CREDIT';
+    firstDateStr: string;
+    hadRealtimeDay0: boolean;
+    todayManagua: string;
+    frequency: ScheduledAlertFrequency;
+    daysSet: ReadonlySet<number>;
+    daysOverdue?: number;
+    memo?: Map<string, boolean>;
+  }): boolean {
+    const {
+      itemType,
+      firstDateStr,
+      hadRealtimeDay0,
+      todayManagua,
+      frequency,
+      daysSet,
+      daysOverdue,
+      memo,
+    } = params;
+
+    if (frequency === 'NONE' || daysSet.size === 0) return false;
+    if (!daysSet.has(this.getIsoDayOfWeek(todayManagua))) return false;
+
+    const daysSince = this.diffCalendarDays(firstDateStr, todayManagua);
+    if (daysSince < 0) return false;
+
+    if (frequency === 'DAILY') {
+      // Si acaba de salir aviso en tiempo real hoy mismo (Día 0), no duplicar en el mismo día
+      if (hadRealtimeDay0 && daysSince === 0) return false;
+      return true;
+    }
+
+    const step = frequency === 'WEEKLY' ? 7 : 3;
+    let firstOffset = 0;
+    if (itemType === 'OUT_OF_STOCK' || itemType === 'EXPIRED_BATCH') {
+      firstOffset = hadRealtimeDay0 ? 1 : 0;
+    } else if (itemType === 'LOW_STOCK') {
+      firstOffset = hadRealtimeDay0 ? 3 : 0;
+    } else if (itemType === 'OVERDUE_CREDIT') {
+      const daysOverdueAtDetection = (daysOverdue ?? 0) - daysSince;
+      firstOffset = !hadRealtimeDay0 && daysOverdueAtDetection >= 3 ? 0 : 3;
+    }
+
+    if (daysSince < firstOffset) return false;
+
+    // Caso rápido: los 7 días marcados (default) → aritmética O(1) idéntica al 424a
+    if (daysSet.size === 7) {
+      return (daysSince - firstOffset) % step === 0;
+    }
+
+    const memoKey = `${itemType}:${firstDateStr}:${firstOffset}:${step}`;
+    if (memo?.has(memoKey)) return memo.get(memoKey)!;
+
+    // Si un ciclo cae en un día no marcado, sale el siguiente día marcado y el siguiente ciclo corre desde ahí
+    const firstNominal = addDaysToDateStr(firstDateStr, firstOffset);
+    let cur = this.nextMarkedOnOrAfter(firstNominal, daysSet);
+    let safety = 0;
+    while (cur < todayManagua && safety < 1000) {
+      cur = this.nextMarkedOnOrAfter(addDaysToDateStr(cur, step), daysSet);
+      safety++;
+    }
+    const due = cur === todayManagua;
+    memo?.set(memoKey, due);
+    return due;
+  }
+
+  /**
+   * 430a (HACER #5): Lotes por vencer con hitos 30, 15, 7 y 0 días.
+   * - Hitos 30, 15, 7: si cae en un día no marcado, sale el siguiente día marcado (<= vencimiento).
+   * - Hito 0 (día de vencimiento): NO se atrasa; sale el último día marcado anterior.
+   */
+  private isExpiringBatchDueToday(params: {
+    expiryDateStr: string;
+    firstDateStr: string;
+    hadRealtimeDay0: boolean;
+    todayManagua: string;
+    frequency: ScheduledAlertFrequency;
+    daysSet: ReadonlySet<number>;
+  }): boolean {
+    const {
+      expiryDateStr,
+      firstDateStr,
+      hadRealtimeDay0,
+      todayManagua,
+      frequency,
+      daysSet,
+    } = params;
+
+    if (frequency === 'NONE' || daysSet.size === 0) return false;
+    if (!daysSet.has(this.getIsoDayOfWeek(todayManagua))) return false;
+    if (todayManagua > expiryDateStr) return false;
+
+    // Hitos 30, 15 y 7 días antes del vencimiento (si cae en no marcado → siguiente marcado)
+    for (const milestone of [30, 15, 7]) {
+      const target = addDaysToDateStr(expiryDateStr, -milestone);
+      const effective = this.nextMarkedOnOrAfter(target, daysSet);
+      if (effective <= expiryDateStr && effective === todayManagua) {
+        return true;
+      }
+    }
+
+    // Hito 0 (día del vencimiento): si cae en no marcado → último día marcado ANTES
+    const expiryEffective = this.prevMarkedOnOrBefore(expiryDateStr, daysSet);
+    if (expiryEffective === todayManagua) {
+      return true;
+    }
+
+    // Lote preexistente detectado por primera vez
+    if (!hadRealtimeDay0) {
+      const initialEffective = this.nextMarkedOnOrAfter(firstDateStr, daysSet);
+      if (initialEffective <= expiryDateStr && initialEffective === todayManagua) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private isNonPersistentKeyDueToday(
+    todayManagua: string,
+    frequency: ScheduledAlertFrequency,
+    daysSet: ReadonlySet<number>,
+    lastSentDateStr?: string | null,
+  ): boolean {
+    if (frequency === 'NONE' || daysSet.size === 0) return false;
+    if (!daysSet.has(this.getIsoDayOfWeek(todayManagua))) return false;
+    if (frequency === 'DAILY') return true;
+    const step = frequency === 'WEEKLY' ? 7 : 3;
+    if (!lastSentDateStr) return true;
+    return this.diffCalendarDays(lastSentDateStr, todayManagua) >= step;
+  }
+
+  /**
    * Itera negocios activos con POS en lotes de máximo 50.
-   * Si se pasa targetBusinessIds (pruebas), procesa solo esos negocios.
+   * Si se pasa targetBusinessIds, procesa solo esos negocios.
    */
   private async iterateActivePosBusinesses(
     handler: (businessId: string) => Promise<void>,
@@ -284,19 +513,60 @@ export class PushSchedulerService {
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // TAREA DIARIA 8:00 AM MANAGUA — CONSOLIDADO POR PERSONA (424a)
+  // CRON UNIFICADO CADA 30 MINUTOS (America/Managua) — 430a
   // ═══════════════════════════════════════════════════════════════
 
-  @Cron('0 8 * * *', { timeZone: DEFAULT_BUSINESS_TIMEZONE })
-  async handleMorningCron(): Promise<void> {
-    await this.runMorningAlerts(new Date());
+  @Cron('0,30 * * * *', { timeZone: DEFAULT_BUSINESS_TIMEZONE })
+  async handleScheduledTickCron(): Promise<void> {
+    await this.runScheduledAlerts(new Date());
   }
 
+  /**
+   * Wrapper retrocompatible: corre el slot de las 08:00 Managua de la fecha dada.
+   */
   async runMorningAlerts(
     referenceDate: Date = new Date(),
     targetBusinessIds?: string[],
   ): Promise<SchedulerRunSummary> {
+    const dateStr = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
+    const eightAmUtc = parseLocalDateToUtc(
+      dateStr,
+      '08:00:00.000',
+      DEFAULT_BUSINESS_TIMEZONE,
+    );
+    return this.runScheduledAlerts(eightAmUtc, targetBusinessIds);
+  }
+
+  /**
+   * Wrapper retrocompatible: corre el slot de las 20:00 Managua de la fecha dada.
+   */
+  async runEveningSummary(
+    referenceDate: Date = new Date(),
+    targetBusinessIds?: string[],
+  ): Promise<SchedulerRunSummary> {
+    const dateStr = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
+    const eightPmUtc = parseLocalDateToUtc(
+      dateStr,
+      '20:00:00.000',
+      DEFAULT_BUSINESS_TIMEZONE,
+    );
+    return this.runScheduledAlerts(eightPmUtc, targetBusinessIds);
+  }
+
+  /**
+   * 430a: Ejecuta un tick de 30 minutos para la fecha/hora indicada en America/Managua.
+   * Seguro con múltiples instancias (pg_try_advisory_lock) y tras reinicios (pos_push_schedule_deliveries).
+   */
+  async runScheduledAlerts(
+    referenceDate: Date = new Date(),
+    targetBusinessIds?: string[],
+  ): Promise<SchedulerRunSummary> {
+    const { todayManagua, currentSlot, prevSlot, prevSlotUtc } =
+      this.resolveSlotTimes(referenceDate);
+
     const summary: SchedulerRunSummary = {
+      dateManagua: todayManagua,
+      slotTime: currentSlot,
       businessesProcessed: 0,
       usersNotified: 0,
       byCategory: {},
@@ -305,58 +575,160 @@ export class PushSchedulerService {
 
     const lockRun = await withDedicatedTryAdvisoryLock(
       {
-        lockId: PUSH_MORNING_CRON_LOCK_ID,
-        jobName: 'PushSchedulerService.runMorningAlerts',
+        lockId: PUSH_SCHEDULED_TICK_LOCK_ID,
+        jobName: 'PushSchedulerService.runScheduledAlerts',
         logger: this.logger,
       },
       async () => {
-        // 300f: retención de 60 días del historial de avisos bajo el mismo candado de las 8:00 AM
-        await this.pushService.cleanupOldUserNotifications();
+        const activeSlots = prevSlot ? [currentSlot, prevSlot] : [currentSlot];
+        const includesDefaultMorning = activeSlots.includes('08:00');
+        const includesDefaultEvening = activeSlots.includes('20:00');
 
-        const todayManagua = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
-        summary.dateManagua = todayManagua;
+        // 1) Consulta liviana: detectar si hay horarios personalizados en este slot (o el anterior por recuperación)
+        const matchingCustomRows = await this.prisma.$queryRaw<
+          { userId: string; scheduleKey: string; timeOfDay: string; updatedAt: Date }[]
+        >`
+          SELECT "userId", "scheduleKey", "timeOfDay", "updatedAt"
+          FROM "pos_push_user_schedules"
+          WHERE "frequency" <> 'NONE'
+            AND "timeOfDay" = ANY(${activeSlots}::text[])
+        `;
+
+        const eligibleCustomRows = matchingCustomRows.filter((r) => {
+          if (r.timeOfDay === currentSlot) return true;
+          if (prevSlot && r.timeOfDay === prevSlot && prevSlotUtc) {
+            return r.updatedAt.getTime() <= prevSlotUtc.getTime();
+          }
+          return false;
+        });
+
+        const hasCustomMorningTypeInSlot = eligibleCustomRows.some((r) =>
+          MORNING_SCHEDULE_KEY_SET.has(r.scheduleKey as ScheduledAlertKey),
+        );
+        const hasAnyWork =
+          includesDefaultMorning ||
+          includesDefaultEvening ||
+          eligibleCustomRows.length > 0;
+
+        if (!hasAnyWork) {
+          return summary;
+        }
+
+        // 2) Mantenimiento diario una sola vez al día en el slot 08:00 (o recuperación 08:30)
+        let ranDailyMaintenanceNow = false;
+        if (includesDefaultMorning) {
+          const claimedMaint = await this.prisma.$executeRaw`
+            INSERT INTO "pos_push_schedule_deliveries" (
+              "id", "userId", "scheduleKey", "dateManagua", "slotTime", "sentAt"
+            ) VALUES (
+              ${crypto.randomUUID()}, '__SYSTEM__', 'DAILY_MAINTENANCE',
+              ${todayManagua}, ${currentSlot}, ${referenceDate}
+            )
+            ON CONFLICT ("userId", "scheduleKey", "dateManagua") DO NOTHING
+          `;
+          if (Number(claimedMaint) > 0) {
+            ranDailyMaintenanceNow = true;
+            await this.pushService.cleanupOldUserNotifications();
+          }
+        }
+
+        // 3) Determinar qué negocios hay que procesar en este slot (eficiencia)
+        let scopedBusinessIds: string[] | undefined = targetBusinessIds;
+        if (!scopedBusinessIds && !includesDefaultMorning && !includesDefaultEvening) {
+          const customUserIds = Array.from(
+            new Set(eligibleCustomRows.map((r) => r.userId)),
+          );
+          if (customUserIds.length === 0) return summary;
+          scopedBusinessIds = await this.resolveActivePosBusinessIdsForUsers(customUserIds);
+          if (scopedBusinessIds.length === 0) return summary;
+        }
+
+        const needFullReconciliation =
+          includesDefaultMorning || hasCustomMorningTypeInSlot;
 
         const snapshotsByBusiness = new Map<string, BusinessMorningSnapshot>();
-        const processedDeferredIds: string[] = [];
-        const reconcileStartMs = Date.now();
+        const businessMetaById = new Map<
+          string,
+          {
+            businessId: string;
+            businessName: string;
+            organizationId: string | null;
+            userPermissionsEnabled: boolean;
+          }
+        >();
 
+        const reconcileStartMs = Date.now();
         await this.iterateActivePosBusinesses(
           async (businessId) => {
-            const snap = await this.reconcileBusinessReminders(
-              businessId,
-              referenceDate,
-              todayManagua,
-            );
-            if (snap) {
-              snapshotsByBusiness.set(businessId, snap);
-              for (const ev of snap.deferredOfflineEvents) {
-                processedDeferredIds.push(ev.id);
+            if (needFullReconciliation) {
+              const snap = await this.reconcileBusinessReminders(
+                businessId,
+                referenceDate,
+                todayManagua,
+              );
+              if (snap) {
+                snapshotsByBusiness.set(businessId, snap);
+                businessMetaById.set(businessId, {
+                  businessId: snap.businessId,
+                  businessName: snap.businessName,
+                  organizationId: snap.organizationId,
+                  userPermissionsEnabled: snap.userPermissionsEnabled,
+                });
+              }
+            } else {
+              const biz = await this.prisma.business.findUnique({
+                where: { id: businessId },
+                select: {
+                  id: true,
+                  name: true,
+                  organizationId: true,
+                  isActive: true,
+                  userPermissionsEnabled: true,
+                },
+              });
+              if (biz?.isActive) {
+                businessMetaById.set(biz.id, {
+                  businessId: biz.id,
+                  businessName: (biz.name || '').trim(),
+                  organizationId: biz.organizationId || null,
+                  userPermissionsEnabled: Boolean(biz.userPermissionsEnabled),
+                });
               }
             }
-            // Aviso obligatorio de suscripción a 3 días (CUENTA_DISPOSITIVO) sigue independiente
-            await this.checkSubscriptionDueIn3Days(businessId, referenceDate, summary);
+
+            // Aviso obligatorio de suscripción a 3 días (CUENTA_DISPOSITIVO) una vez en la mañana
+            if (ranDailyMaintenanceNow) {
+              await this.checkSubscriptionDueIn3Days(businessId, referenceDate, summary);
+            }
           },
           summary,
-          targetBusinessIds,
+          scopedBusinessIds,
         );
-
         summary.reconcileDurationMs = Date.now() - reconcileStartMs;
 
-        // 424a (Ajustes #10, #11, #13): un solo aviso consolidado por persona a través de todas sus sucursales
-        if (snapshotsByBusiness.size > 0) {
-          const usersNotified = await this.dispatchConsolidatedMorningDigests(
+        if (businessMetaById.size === 0) {
+          return summary;
+        }
+
+        // 4) Evaluar por persona y despachar a lo sumo 1 aviso consolidado por persona en este slot
+        const { usersNotified, consumedDeferredIds } =
+          await this.dispatchScheduledDigestsForSlot({
+            businessMetaById,
             snapshotsByBusiness,
             referenceDate,
             todayManagua,
+            currentSlot,
+            prevSlot,
+            prevSlotUtc,
             summary,
-          );
-          summary.usersNotified = usersNotified;
-        }
+          });
+        summary.usersNotified = usersNotified;
 
-        // Marcar eventos offline >24 h ya incluidos en el aviso de hoy para que NO se repitan cada 3 días
-        if (processedDeferredIds.length > 0) {
-          for (let i = 0; i < processedDeferredIds.length; i += STATE_UPSERT_CHUNK_SIZE) {
-            const chunk = processedDeferredIds.slice(i, i + STATE_UPSERT_CHUNK_SIZE);
+        // 5) Marcar eventos offline >24 h ya incluidos en el slot de las 08:00 para que no se repitan
+        if (consumedDeferredIds.length > 0) {
+          const uniqueDeferred = Array.from(new Set(consumedDeferredIds));
+          for (let i = 0; i < uniqueDeferred.length; i += STATE_UPSERT_CHUNK_SIZE) {
+            const chunk = uniqueDeferred.slice(i, i + STATE_UPSERT_CHUNK_SIZE);
             await this.prisma.$executeRaw`
               UPDATE "pos_push_deferred_offline_events"
               SET "includedInDigestDate" = ${todayManagua}
@@ -366,9 +738,11 @@ export class PushSchedulerService {
           }
         }
 
-        this.logger.log(
-          `[PushSchedulerService] Tarea 8:00 AM (${todayManagua}) completada: negocios=${summary.businessesProcessed}, personas=${summary.usersNotified}, reconciliación=${summary.reconcileDurationMs}ms, errores=${summary.errors}`,
-        );
+        if (summary.usersNotified > 0 || includesDefaultMorning || includesDefaultEvening) {
+          this.logger.log(
+            `[PushSchedulerService] Tick ${todayManagua} ${currentSlot} completado: negocios=${summary.businessesProcessed}, personas=${summary.usersNotified}, reconciliación=${summary.reconcileDurationMs}ms, errores=${summary.errors}`,
+          );
+        }
         return summary;
       },
     );
@@ -379,6 +753,54 @@ export class PushSchedulerService {
     }
 
     return lockRun.result;
+  }
+
+  private async resolveActivePosBusinessIdsForUsers(
+    userIds: string[],
+  ): Promise<string[]> {
+    if (userIds.length === 0) return [];
+    const [directRows, accessRows, ownerRows] = await Promise.all([
+      this.prisma.$queryRaw<{ businessId: string }[]>`
+        SELECT DISTINCT u."businessId"
+        FROM "users" u
+        INNER JOIN "business_product_subscriptions" s
+          ON s."businessId" = u."businessId"
+         AND s."productType" = 'POS'
+         AND s."status" = 'ACTIVE'
+        INNER JOIN "businesses" b ON b."id" = u."businessId" AND b."isActive" = true
+        WHERE u."id" = ANY(${userIds}::text[])
+          AND u."isActive" = true
+          AND u."businessId" IS NOT NULL
+      `,
+      this.prisma.$queryRaw<{ businessId: string }[]>`
+        SELECT DISTINCT uba."business_id" AS "businessId"
+        FROM "user_business_access" uba
+        INNER JOIN "business_product_subscriptions" s
+          ON s."businessId" = uba."business_id"
+         AND s."productType" = 'POS'
+         AND s."status" = 'ACTIVE'
+        INNER JOIN "businesses" b ON b."id" = uba."business_id" AND b."isActive" = true
+        WHERE uba."user_id" = ANY(${userIds}::text[])
+      `,
+      this.prisma.$queryRaw<{ businessId: string }[]>`
+        SELECT DISTINCT b."id" AS "businessId"
+        FROM "organization_owners" oo
+        INNER JOIN "businesses" b
+          ON b."organization_id" = oo."organization_id"
+         AND b."isActive" = true
+        INNER JOIN "business_product_subscriptions" s
+          ON s."businessId" = b."id"
+         AND s."productType" = 'POS'
+         AND s."status" = 'ACTIVE'
+        WHERE oo."user_id" = ANY(${userIds}::text[])
+      `,
+    ]);
+
+    const ids = new Set<string>();
+    for (const r of directRows) if (r.businessId) ids.add(r.businessId);
+    for (const r of accessRows) if (r.businessId) ids.add(r.businessId);
+    for (const r of ownerRows) if (r.businessId) ids.add(r.businessId);
+    return Array.from(ids);
   }
 
   /**
@@ -436,7 +858,6 @@ export class PushSchedulerService {
       quantity: number;
     };
 
-    // Consultas en lote (5 queries totales por negocio, independientemente de si tiene 10 o 5,000 productos/lotes)
     const [productRows, batchRows, creditAccounts, payableAccounts, deferredRows] =
       await Promise.all([
         this.prisma.$queryRaw<RawProductRow[]>`
@@ -535,7 +956,6 @@ export class PushSchedulerService {
         `,
       ]);
 
-    // Clasificar lotes
     const parsedBatches = batchRows.map((b) => {
       const expiryDateStr = b.expiryDate.toISOString().slice(0, 10);
       const daysRemaining = this.diffCalendarDays(todayManagua, expiryDateStr);
@@ -553,7 +973,6 @@ export class PushSchedulerService {
       };
     });
 
-    // Clasificar créditos vencidos y por vencer mañana
     const overdueCreditMap = new Map<string, { id: string; daysOverdue: number }>();
     let creditsDueTomorrowCount = 0;
     let creditsDueTomorrowTotal = 0;
@@ -587,7 +1006,10 @@ export class PushSchedulerService {
       }
 
       if (isOverdue && earliestOverdueDateStr) {
-        const daysOverdue = Math.max(1, this.diffCalendarDays(earliestOverdueDateStr, todayManagua));
+        const daysOverdue = Math.max(
+          1,
+          this.diffCalendarDays(earliestOverdueDateStr, todayManagua),
+        );
         overdueCreditMap.set(acc.id, { id: acc.id, daysOverdue });
       }
       if (dueTomorrowAmt > 0) {
@@ -596,13 +1018,16 @@ export class PushSchedulerService {
       }
     }
 
-    // Clasificar pagos a proveedores próximos (0..3 días)
     let payablesDueSoonCount = 0;
     let payablesMinDays: number | null = null;
     for (const acc of payableAccounts) {
       if (Number(acc.balance) <= 0) continue;
       const dueStr = formatDateInTimezone(acc.dueDate, DEFAULT_BUSINESS_TIMEZONE);
-      const dueStartUtc = parseLocalDateToUtc(dueStr, '00:00:00.000', DEFAULT_BUSINESS_TIMEZONE);
+      const dueStartUtc = parseLocalDateToUtc(
+        dueStr,
+        '00:00:00.000',
+        DEFAULT_BUSINESS_TIMEZONE,
+      );
       if (dueStartUtc >= todayStartUtc && dueStartUtc <= next3DaysEndUtc) {
         const daysToDue = Math.round(
           (dueStartUtc.getTime() - todayStartUtc.getTime()) / (1000 * 60 * 60 * 24),
@@ -614,7 +1039,7 @@ export class PushSchedulerService {
       }
     }
 
-    // Reconciliación masiva en pos_push_reminder_state (1 UPDATE para resueltos + chunks UNNEST para activos)
+    // Reconciliación masiva en pos_push_reminder_state
     const activeKeys: Array<{ itemType: ReminderItemType; entityId: string }> = [];
     for (const p of productRows) {
       activeKeys.push({ itemType: p.itemType, entityId: p.id });
@@ -637,7 +1062,6 @@ export class PushSchedulerService {
       const allTypes = activeKeys.map((k) => k.itemType);
       const allEntities = activeKeys.map((k) => k.entityId);
 
-      // 1) Marcar resueltos los que ya no están en el conjunto activo
       await this.prisma.$executeRaw`
         WITH active_keys("itemType", "entityId") AS (
           SELECT * FROM UNNEST(${allTypes}::text[], ${allEntities}::text[])
@@ -652,7 +1076,6 @@ export class PushSchedulerService {
           )
       `;
 
-      // 2) Upsert en bloques de 1,000 filas (preserva firstDetectedAt si seguía abierto; resetea si se había resuelto)
       for (let i = 0; i < activeKeys.length; i += STATE_UPSERT_CHUNK_SIZE) {
         const chunk = activeKeys.slice(i, i + STATE_UPSERT_CHUNK_SIZE);
         const ids = chunk.map(() => crypto.randomUUID());
@@ -679,7 +1102,6 @@ export class PushSchedulerService {
       }
     }
 
-    // 3) Leer firstDetectedAt / lastMilestone en 1 sola consulta
     type StateRow = {
       itemType: string;
       entityId: string;
@@ -700,38 +1122,23 @@ export class PushSchedulerService {
       stateMap.set(`${s.itemType}:${s.entityId}`, s);
     }
 
-    // Evaluar qué toca recordar hoy para frecuencia EVERY_3_DAYS usando firstDetectedAt (Ajuste #11)
     const outOfStock: ReconciledProductItem[] = [];
     const lowStock: ReconciledProductItem[] = [];
 
     for (const p of productRows) {
       const st = stateMap.get(`${p.itemType}:${p.id}`);
-      const firstDateStr = st
+      const firstDetectedDateStr = st
         ? formatDateInTimezone(st.firstDetectedAt, DEFAULT_BUSINESS_TIMEZONE)
         : todayManagua;
-      const daysSince = Math.max(0, this.diffCalendarDays(firstDateStr, todayManagua));
-      const hadRealtimeDay0 = st?.lastMilestone !== null && st?.lastMilestone !== undefined;
-
-      let dueEvery3Days = false;
-      if (p.itemType === 'OUT_OF_STOCK') {
-        if (hadRealtimeDay0) {
-          // Ya salió aviso al momento en Día 0 → recordar al día siguiente (1) y luego cada 3 días (4, 7...)
-          dueEvery3Days = daysSince >= 1 && (daysSince - 1) % 3 === 0;
-        } else {
-          // Preexistente o detectado por primera vez a las 8:00 AM → Día 0, 3, 6...
-          dueEvery3Days = daysSince % 3 === 0;
-        }
-        outOfStock.push({ ...p, dueEvery3Days });
-      } else {
-        // LOW_STOCK: si ya salió aviso del momento (Día 0), recordar en Día 3, 6, 9...
-        // Si era preexistente (lastMilestone = NULL), sale la primera vez (Día 0) y luego Día 3, 6, 9...
-        if (hadRealtimeDay0) {
-          dueEvery3Days = daysSince >= 3 && daysSince % 3 === 0;
-        } else {
-          dueEvery3Days = daysSince % 3 === 0;
-        }
-        lowStock.push({ ...p, dueEvery3Days });
-      }
+      const hadRealtimeDay0 =
+        st?.lastMilestone !== null && st?.lastMilestone !== undefined;
+      const item: ReconciledProductItem = {
+        ...p,
+        firstDetectedDateStr,
+        hadRealtimeDay0,
+      };
+      if (p.itemType === 'OUT_OF_STOCK') outOfStock.push(item);
+      else lowStock.push(item);
     }
 
     const expiredBatches: ReconciledBatchItem[] = [];
@@ -739,45 +1146,34 @@ export class PushSchedulerService {
 
     for (const b of parsedBatches) {
       const st = stateMap.get(`${b.itemType}:${b.id}`);
-      const firstDateStr = st
+      const firstDetectedDateStr = st
         ? formatDateInTimezone(st.firstDetectedAt, DEFAULT_BUSINESS_TIMEZONE)
         : todayManagua;
-      const daysSince = Math.max(0, this.diffCalendarDays(firstDateStr, todayManagua));
-      const hadRealtimeDay0 = st?.lastMilestone !== null && st?.lastMilestone !== undefined;
-
-      if (b.itemType === 'EXPIRED_BATCH') {
-        const dueEvery3Days = hadRealtimeDay0
-          ? daysSince >= 1 && (daysSince - 1) % 3 === 0
-          : daysSince % 3 === 0;
-        expiredBatches.push({ ...b, dueEvery3Days });
-      } else {
-        // Lote por vencer: 30, 15, 7 días y el día que vence (0); si es preexistente, también en Día 0 inicial
-        const isMilestoneDay =
-          b.daysRemaining === 30 ||
-          b.daysRemaining === 15 ||
-          b.daysRemaining === 7 ||
-          b.daysRemaining === 0;
-        const isInitialPreexisting = !hadRealtimeDay0 && daysSince === 0;
-        expiringBatches.push({
-          ...b,
-          dueEvery3Days: isMilestoneDay || isInitialPreexisting,
-        });
-      }
+      const hadRealtimeDay0 =
+        st?.lastMilestone !== null && st?.lastMilestone !== undefined;
+      const item: ReconciledBatchItem = {
+        ...b,
+        firstDetectedDateStr,
+        hadRealtimeDay0,
+      };
+      if (b.itemType === 'EXPIRED_BATCH') expiredBatches.push(item);
+      else expiringBatches.push(item);
     }
 
     const overdueCredits: ReconciledOverdueCredit[] = [];
     for (const c of overdueCreditMap.values()) {
       const st = stateMap.get(`OVERDUE_CREDIT:${c.id}`);
-      const firstDateStr = st
+      const firstDetectedDateStr = st
         ? formatDateInTimezone(st.firstDetectedAt, DEFAULT_BUSINESS_TIMEZONE)
         : todayManagua;
-      const daysSince = Math.max(0, this.diffCalendarDays(firstDateStr, todayManagua));
-      const hadRealtimeDay0 = st?.lastMilestone !== null && st?.lastMilestone !== undefined;
-      // Crédito vencido: a los 3 días y luego cada 7 días (3, 10, 17...), más Día 0 si ya llevaba >= 3 días vencido
-      const dueEvery3Days =
-        (daysSince >= 3 && (daysSince - 3) % 7 === 0) ||
-        (!hadRealtimeDay0 && daysSince === 0 && c.daysOverdue >= 3);
-      overdueCredits.push({ id: c.id, dueEvery3Days });
+      const hadRealtimeDay0 =
+        st?.lastMilestone !== null && st?.lastMilestone !== undefined;
+      overdueCredits.push({
+        id: c.id,
+        daysOverdue: c.daysOverdue,
+        firstDetectedDateStr,
+        hadRealtimeDay0,
+      });
     }
 
     return {
@@ -799,27 +1195,49 @@ export class PushSchedulerService {
   }
 
   /**
-   * 424a (Ajustes #8, #10, #11, #13): construye y envía UN solo aviso matutino por persona
-   * consolidando todas sus sucursales autorizadas y respetando frecuencia, permisos, preferencias y channelVersion.
+   * 430a: Evalúa todos los avisos programados que coinciden con el slot actual (o el anterior en recuperación),
+   * agrupa en un solo aviso por persona si varios coinciden en la misma hora, y respeta horario silencioso (#2)
+   * y entregas previas (#3) sin duplicar ni generar ráfagas al publicar.
    */
-  private async dispatchConsolidatedMorningDigests(
-    snapshotsByBusiness: Map<string, BusinessMorningSnapshot>,
-    referenceDate: Date,
-    todayManagua: string,
-    summary: SchedulerRunSummary,
-  ): Promise<number> {
-    const businessIds = Array.from(snapshotsByBusiness.keys());
+  private async dispatchScheduledDigestsForSlot(params: {
+    businessMetaById: Map<
+      string,
+      {
+        businessId: string;
+        businessName: string;
+        organizationId: string | null;
+        userPermissionsEnabled: boolean;
+      }
+    >;
+    snapshotsByBusiness: Map<string, BusinessMorningSnapshot>;
+    referenceDate: Date;
+    todayManagua: string;
+    currentSlot: string;
+    prevSlot: string | null;
+    prevSlotUtc: Date | null;
+    summary: SchedulerRunSummary;
+  }): Promise<{ usersNotified: number; consumedDeferredIds: string[] }> {
+    const {
+      businessMetaById,
+      snapshotsByBusiness,
+      referenceDate,
+      todayManagua,
+      currentSlot,
+      prevSlot,
+      prevSlotUtc,
+      summary,
+    } = params;
+
+    const businessIds = Array.from(businessMetaById.keys());
     const orgIds = Array.from(
       new Set(
-        Array.from(snapshotsByBusiness.values())
+        Array.from(businessMetaById.values())
           .map((s) => s.organizationId)
           .filter((id): id is string => Boolean(id)),
       ),
     );
-
     const managementRoles = [UserRole.ENCARGADO, UserRole.SUPERADMIN];
 
-    // 1) Resolver todos los destinatarios de gestión para todos los negocios procesados en 3 consultas
     const [localUsers, assignedUsers, ownerUsers] = await Promise.all([
       this.prisma.$queryRaw<{ userId: string; businessId: string }[]>`
         SELECT "id" AS "userId", "businessId"
@@ -845,7 +1263,6 @@ export class PushSchedulerService {
         : Promise.resolve([] as { userId: string; organizationId: string }[]),
     ]);
 
-    // Mapear userId -> { branches: Set<businessId>, ownerBranches: Set<businessId> }
     const userBranchesMap = new Map<
       string,
       { branches: Set<string>; ownerBranches: Set<string> }
@@ -860,75 +1277,133 @@ export class PushSchedulerService {
     };
 
     for (const r of localUsers) {
-      if (snapshotsByBusiness.has(r.businessId)) {
+      if (businessMetaById.has(r.businessId)) {
         ensureUserEntry(r.userId).branches.add(r.businessId);
       }
     }
     for (const r of assignedUsers) {
-      if (snapshotsByBusiness.has(r.businessId)) {
+      if (businessMetaById.has(r.businessId)) {
         ensureUserEntry(r.userId).branches.add(r.businessId);
       }
     }
     for (const r of ownerUsers) {
-      for (const snap of snapshotsByBusiness.values()) {
-        if (snap.organizationId === r.organizationId) {
+      for (const meta of businessMetaById.values()) {
+        if (meta.organizationId === r.organizationId) {
           const entry = ensureUserEntry(r.userId);
-          entry.branches.add(snap.businessId);
-          entry.ownerBranches.add(snap.businessId);
+          entry.branches.add(meta.businessId);
+          entry.ownerBranches.add(meta.businessId);
         }
       }
     }
 
     const allUserIds = Array.from(userBranchesMap.keys());
-    if (allUserIds.length === 0) return 0;
+    if (allUserIds.length === 0) {
+      return { usersNotified: 0, consumedDeferredIds: [] };
+    }
 
-    // 2) Cargar en lote: entregas previas de hoy, configuración de frecuencia, preferencias, overrides de módulos y tokens móviles
-    const [deliveredRows, settingsRows, prefRows, modulePermRows, tokenRows] =
-      await Promise.all([
-        this.prisma.$queryRaw<{ userId: string }[]>`
-          SELECT "userId"
-          FROM "pos_push_reminder_deliveries"
-          WHERE "dateManagua" = ${todayManagua}
-            AND "userId" = ANY(${allUserIds}::text[])
-        `,
-        this.prisma.$queryRaw<{ userId: string; reminderFrequency: string }[]>`
-          SELECT "userId", "reminderFrequency"
-          FROM "pos_push_user_settings"
-          WHERE "userId" = ANY(${allUserIds}::text[])
-        `,
-        this.prisma.$queryRaw<{ userId: string; category: string; enabled: boolean }[]>`
-          SELECT "userId", "category", "enabled"
-          FROM "pos_push_preferences"
-          WHERE "userId" = ANY(${allUserIds}::text[])
-        `,
-        this.prisma.userModulePermission.findMany({
-          where: {
-            businessId: { in: businessIds },
-            userId: { in: allUserIds },
-          },
-          select: { userId: true, businessId: true, moduleOverrides: true },
-        }),
-        this.prisma.$queryRaw<
-          { userId: string; businessId: string; channelVersion: number | null }[]
-        >`
-          SELECT t."userId", t."businessId", t."channelVersion"
-          FROM "pos_push_tokens" t
-          INNER JOIN "pos_devices" d
-            ON d."businessId" = t."businessId"
-           AND d."deviceId" = t."deviceId"
-           AND d."category" = 'MOBILE'
-           AND d."status" = 'ACTIVE'
-          WHERE t."userId" = ANY(${allUserIds}::text[])
-            AND t."isActive" = true
-        `,
-      ]);
+    const todayStartUtc = getStartOfDayInTimezone(todayManagua, DEFAULT_BUSINESS_TIMEZONE);
 
-    const alreadyDeliveredSet = new Set(deliveredRows.map((r) => r.userId));
+    // Cargar en lote todo el estado por usuario (0 consultas N+1)
+    const [
+      legacyMorningDeliveredRows,
+      todayScheduleDeliveries,
+      lastPriorDeliveries,
+      legacyEveningSentRows,
+      settingsRows,
+      customScheduleRows,
+      prefRows,
+      modulePermRows,
+      tokenRows,
+    ] = await Promise.all([
+      // 430a (#3): respetar entregas previas de 424a en pos_push_reminder_deliveries
+      this.prisma.$queryRaw<{ userId: string }[]>`
+        SELECT "userId"
+        FROM "pos_push_reminder_deliveries"
+        WHERE "dateManagua" = ${todayManagua}
+          AND "userId" = ANY(${allUserIds}::text[])
+      `,
+      this.prisma.$queryRaw<{ userId: string; scheduleKey: string }[]>`
+        SELECT "userId", "scheduleKey"
+        FROM "pos_push_schedule_deliveries"
+        WHERE "dateManagua" = ${todayManagua}
+          AND "userId" = ANY(${allUserIds}::text[])
+      `,
+      this.prisma.$queryRaw<{ userId: string; scheduleKey: string; lastDate: string }[]>`
+        SELECT "userId", "scheduleKey", MAX("dateManagua") AS "lastDate"
+        FROM "pos_push_schedule_deliveries"
+        WHERE "userId" = ANY(${allUserIds}::text[])
+          AND "dateManagua" < ${todayManagua}
+        GROUP BY "userId", "scheduleKey"
+      `,
+      this.prisma.$queryRaw<{ userId: string }[]>`
+        SELECT DISTINCT "userId"
+        FROM "pos_push_log"
+        WHERE "category" = ${PushCategory.RESUMEN_DIA}
+          AND "status" = 'SENT'
+          AND "userId" = ANY(${allUserIds}::text[])
+          AND "createdAt" >= ${todayStartUtc}
+      `,
+      this.prisma.$queryRaw<{ userId: string; reminderFrequency: string }[]>`
+        SELECT "userId", "reminderFrequency"
+        FROM "pos_push_user_settings"
+        WHERE "userId" = ANY(${allUserIds}::text[])
+      `,
+      this.prisma.$queryRaw<UserScheduleDbRow[]>`
+        SELECT "userId", "scheduleKey", "frequency", "daysOfWeek", "timeOfDay", "updatedAt"
+        FROM "pos_push_user_schedules"
+        WHERE "userId" = ANY(${allUserIds}::text[])
+      `,
+      this.prisma.$queryRaw<{ userId: string; category: string; enabled: boolean }[]>`
+        SELECT "userId", "category", "enabled"
+        FROM "pos_push_preferences"
+        WHERE "userId" = ANY(${allUserIds}::text[])
+      `,
+      this.prisma.userModulePermission.findMany({
+        where: {
+          businessId: { in: businessIds },
+          userId: { in: allUserIds },
+        },
+        select: { userId: true, businessId: true, moduleOverrides: true },
+      }),
+      this.prisma.$queryRaw<
+        { userId: string; businessId: string; channelVersion: number | null }[]
+      >`
+        SELECT t."userId", t."businessId", t."channelVersion"
+        FROM "pos_push_tokens" t
+        INNER JOIN "pos_devices" d
+          ON d."businessId" = t."businessId"
+         AND d."deviceId" = t."deviceId"
+         AND d."category" = 'MOBILE'
+         AND d."status" = 'ACTIVE'
+        WHERE t."userId" = ANY(${allUserIds}::text[])
+          AND t."isActive" = true
+      `,
+    ]);
+
+    const legacyMorningSentSet = new Set(legacyMorningDeliveredRows.map((r) => r.userId));
+    const legacyEveningSentSet = new Set(legacyEveningSentRows.map((r) => r.userId));
+    const deliveredTodayKeySet = new Set(
+      todayScheduleDeliveries.map((r) => `${r.userId}:${r.scheduleKey}`),
+    );
+    const lastPriorDateMap = new Map<string, string>();
+    for (const r of lastPriorDeliveries) {
+      lastPriorDateMap.set(`${r.userId}:${r.scheduleKey}`, r.lastDate);
+    }
+
     const freqMap = new Map<string, ReminderFrequency>();
     for (const s of settingsRows) {
       if ((REMINDER_FREQUENCIES as readonly string[]).includes(s.reminderFrequency)) {
         freqMap.set(s.userId, s.reminderFrequency as ReminderFrequency);
       }
+    }
+
+    const customSchedulesByUser = new Map<string, UserScheduleDbRow[]>();
+    const customUpdatedAtMap = new Map<string, Date>();
+    for (const r of customScheduleRows) {
+      const arr = customSchedulesByUser.get(r.userId);
+      if (arr) arr.push(r);
+      else customSchedulesByUser.set(r.userId, [r]);
+      customUpdatedAtMap.set(`${r.userId}:${r.scheduleKey}`, r.updatedAt);
     }
 
     const prefMap = new Map<string, boolean>();
@@ -967,22 +1442,102 @@ export class PushSchedulerService {
 
     const isModuleAllowed = (
       userId: string,
-      snap: BusinessMorningSnapshot,
+      businessId: string,
+      userPermissionsEnabled: boolean,
       isOwnerOfBranch: boolean,
       mod: UserPermissionModuleKey,
     ): boolean => {
-      if (isOwnerOfBranch || !snap.userPermissionsEnabled) return true;
-      const denied = deniedModulesMap.get(`${userId}:${snap.businessId}`);
+      if (isOwnerOfBranch || !userPermissionsEnabled) return true;
+      const denied = deniedModulesMap.get(`${userId}:${businessId}`);
       return !denied?.has(mod);
     };
 
-    const isMondayManagua = this.getDayOfWeekFromDateStr(todayManagua) === 1;
+    // Caché perezoso de resumen diario por negocio (solo se consulta si alguien tiene DAILY_SUMMARY en este slot)
+    const dailySummaryCache = new Map<string, DailySummaryBusinessData>();
+    const getDailySummaryForBusiness = async (
+      businessId: string,
+      businessName: string,
+    ): Promise<DailySummaryBusinessData> => {
+      const cached = dailySummaryCache.get(businessId);
+      if (cached) return cached;
+      const report = await this.reportsService.getSalesSummary(
+        businessId,
+        undefined,
+        todayManagua,
+        todayManagua,
+      );
+      const data: DailySummaryBusinessData = {
+        businessId,
+        businessName,
+        totalSales: Number(report?.totalSales || 0),
+        totalRevenue: Number(report?.totalRevenue || 0),
+      };
+      dailySummaryCache.set(businessId, data);
+      return data;
+    };
+
+    const isMorningDeferredSlot =
+      currentSlot === '08:00' || prevSlot === '08:00';
     let usersNotified = 0;
+    const consumedDeferredIds: string[] = [];
 
     for (const [userId, access] of userBranchesMap.entries()) {
-      if (alreadyDeliveredSet.has(userId)) continue;
+      const legacyFreq = freqMap.get(userId) || DEFAULT_REMINDER_FREQUENCY;
+      const resolvedSchedules = this.pushService.resolveScheduledAlertsForUserFromRows(
+        ALL_CATEGORIES_SET,
+        legacyFreq,
+        customSchedulesByUser.get(userId) || [],
+      );
+      const scheduleMap = new Map(resolvedSchedules.map((s) => [s.key, s]));
 
-      const frequency = freqMap.get(userId) || DEFAULT_REMINDER_FREQUENCY;
+      const isScheduleActiveInThisSlot = (key: ScheduledAlertKey): boolean => {
+        const cfg = scheduleMap.get(key);
+        if (!cfg || cfg.frequency === 'NONE') return false;
+        // Ya entregado hoy en la tabla nueva
+        if (deliveredTodayKeySet.has(`${userId}:${key}`)) return false;
+        // 430a (#3): respetar entregas previas de 424a el mismo día para horarios no personalizados
+        if (
+          !cfg.isCustom &&
+          MORNING_SCHEDULE_KEY_SET.has(key) &&
+          legacyMorningSentSet.has(userId)
+        ) {
+          return false;
+        }
+        if (
+          !cfg.isCustom &&
+          key === 'DAILY_SUMMARY' &&
+          legacyEveningSentSet.has(userId)
+        ) {
+          return false;
+        }
+        // Coincidencia con el slot actual o recuperación de 1 slot tras reinicio
+        if (cfg.timeOfDay === currentSlot) return true;
+        if (prevSlot && cfg.timeOfDay === prevSlot && prevSlotUtc) {
+          const updatedAt = customUpdatedAtMap.get(`${userId}:${key}`);
+          if (!updatedAt || updatedAt.getTime() <= prevSlotUtc.getTime()) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const activeKeysInSlot: ScheduledAlertKey[] = [];
+      for (const s of resolvedSchedules) {
+        if (isScheduleActiveInThisSlot(s.key)) {
+          activeKeysInSlot.push(s.key);
+        }
+      }
+
+      const canIncludeDeferredOffline =
+        isMorningDeferredSlot &&
+        !deliveredTodayKeySet.has(`${userId}:DEFERRED_OFFLINE`) &&
+        !legacyMorningSentSet.has(userId);
+
+      if (activeKeysInSlot.length === 0 && !canIncludeDeferredOffline) {
+        continue;
+      }
+
+      const activeKeySet = new Set<ScheduledAlertKey>(activeKeysInSlot);
       const userTokens = userTokensMap.get(userId) || [];
       const hasV2Token = userTokens.some(
         (t) => (t.channelVersion ?? 1) >= PUSH_CHANNEL_VERSION_V2,
@@ -993,7 +1548,7 @@ export class PushSchedulerService {
           .map((t) => t.businessId),
       );
 
-      // Ajuste #8: si el usuario tiene SOLO teléfono v1 (app vieja), restringir a su sucursal vinculada
+      // Ajuste #8 de 424a: si el usuario tiene SOLO teléfono v1, restringir a su sucursal vinculada
       const candidateBranchIds =
         !hasV2Token && v1PairedBranches.size > 0
           ? Array.from(access.branches).filter((bid) => v1PairedBranches.has(bid))
@@ -1001,96 +1556,297 @@ export class PushSchedulerService {
 
       if (candidateBranchIds.length === 0) continue;
 
-      const includeRepeatingToday =
-        frequency === 'EVERY_3_DAYS' ||
-        (frequency === 'WEEKLY_MONDAY' && isMondayManagua);
-      const includeAllUnresolved = frequency === 'WEEKLY_MONDAY' && isMondayManagua;
-
-      const aggOutOfStock: Array<ReconciledProductItem & { branchName: string; businessId: string }> = [];
-      const aggLowStock: Array<ReconciledProductItem & { branchName: string; businessId: string }> = [];
-      const aggExpiredBatches: Array<ReconciledBatchItem & { branchName: string; businessId: string }> = [];
-      const aggExpiringBatches: Array<ReconciledBatchItem & { branchName: string; businessId: string }> = [];
+      const aggOutOfStock: Array<
+        ReconciledProductItem & { branchName: string; businessId: string }
+      > = [];
+      const aggLowStock: Array<
+        ReconciledProductItem & { branchName: string; businessId: string }
+      > = [];
+      const aggExpiredBatches: Array<
+        ReconciledBatchItem & { branchName: string; businessId: string }
+      > = [];
+      const aggExpiringBatches: Array<
+        ReconciledBatchItem & { branchName: string; businessId: string }
+      > = [];
       let aggOverdueCreditsCount = 0;
       let aggCreditsDueTomorrowCount = 0;
       let aggCreditsDueTomorrowTotal = 0;
       let aggPayablesDueSoonCount = 0;
       let aggPayablesMinDays: number | null = null;
       const aggDeferred: Array<DeferredOfflineEventRow & { branchName: string }> = [];
+      const aggDailySummaries: DailySummaryBusinessData[] = [];
+
       const involvedBranchIds = new Set<string>();
       const involvedBranchNames: string[] = [];
-
-      const markBranchInvolved = (snap: BusinessMorningSnapshot) => {
-        if (!involvedBranchIds.has(snap.businessId)) {
-          involvedBranchIds.add(snap.businessId);
-          if (snap.businessName) involvedBranchNames.push(snap.businessName);
+      const markBranchInvolved = (businessId: string, businessName: string) => {
+        if (!involvedBranchIds.has(businessId)) {
+          involvedBranchIds.add(businessId);
+          if (businessName) involvedBranchNames.push(businessName);
         }
       };
 
       const wantStock = isCategoryEnabledForUser(userId, PushCategory.STOCK_BAJO);
       const wantExpiring = isCategoryEnabledForUser(userId, PushCategory.POR_VENCER);
-      const wantCreditOverdue = isCategoryEnabledForUser(userId, PushCategory.CREDITO_VENCIDO);
-      const wantCreditSoon = isCategoryEnabledForUser(userId, PushCategory.CREDITO_POR_VENCER);
-      const wantPayables = isCategoryEnabledForUser(userId, PushCategory.PAGO_PROVEEDOR_POR_VENCER);
-      const wantCajaDescuadre = isCategoryEnabledForUser(userId, PushCategory.CAJA_DESCUADRE);
-      const wantVentaAnulada = isCategoryEnabledForUser(userId, PushCategory.VENTA_ANULADA);
+      const wantCreditOverdue = isCategoryEnabledForUser(
+        userId,
+        PushCategory.CREDITO_VENCIDO,
+      );
+      const wantCreditSoon = isCategoryEnabledForUser(
+        userId,
+        PushCategory.CREDITO_POR_VENCER,
+      );
+      const wantPayables = isCategoryEnabledForUser(
+        userId,
+        PushCategory.PAGO_PROVEEDOR_POR_VENCER,
+      );
+      const wantCajaDescuadre = isCategoryEnabledForUser(
+        userId,
+        PushCategory.CAJA_DESCUADRE,
+      );
+      const wantVentaAnulada = isCategoryEnabledForUser(
+        userId,
+        PushCategory.VENTA_ANULADA,
+      );
+      const wantDailySummary = isCategoryEnabledForUser(
+        userId,
+        PushCategory.RESUMEN_DIA,
+      );
+
+      const memo = new Map<string, boolean>();
+      const triggeredScheduleKeys = new Set<ScheduledAlertKey>();
+      let includedDeferredForUser = false;
+
+      const schedOutOfStock = scheduleMap.get('OUT_OF_STOCK');
+      const schedLowStock = scheduleMap.get('LOW_STOCK');
+      const schedExpiredBatch = scheduleMap.get('EXPIRED_BATCH');
+      const schedExpiringBatch = scheduleMap.get('EXPIRING_BATCH');
+      const schedOverdueCredit = scheduleMap.get('OVERDUE_CREDIT');
+      const schedCreditTomorrow = scheduleMap.get('CREDIT_DUE_TOMORROW');
+      const schedPayableSoon = scheduleMap.get('PAYABLE_DUE_SOON');
+      const schedDailySummary = scheduleMap.get('DAILY_SUMMARY');
+
+      const outOfStockDays = new Set(schedOutOfStock?.daysOfWeek || []);
+      const lowStockDays = new Set(schedLowStock?.daysOfWeek || []);
+      const expiredBatchDays = new Set(schedExpiredBatch?.daysOfWeek || []);
+      const expiringBatchDays = new Set(schedExpiringBatch?.daysOfWeek || []);
+      const overdueCreditDays = new Set(schedOverdueCredit?.daysOfWeek || []);
+      const creditTomorrowDays = new Set(schedCreditTomorrow?.daysOfWeek || []);
+      const payableSoonDays = new Set(schedPayableSoon?.daysOfWeek || []);
+      const dailySummaryDays = new Set(schedDailySummary?.daysOfWeek || []);
+
+      const creditTomorrowDue =
+        activeKeySet.has('CREDIT_DUE_TOMORROW') &&
+        wantCreditSoon &&
+        schedCreditTomorrow != null &&
+        this.isNonPersistentKeyDueToday(
+          todayManagua,
+          schedCreditTomorrow.frequency,
+          creditTomorrowDays,
+          lastPriorDateMap.get(`${userId}:CREDIT_DUE_TOMORROW`),
+        );
+
+      const payableSoonDue =
+        activeKeySet.has('PAYABLE_DUE_SOON') &&
+        wantPayables &&
+        schedPayableSoon != null &&
+        this.isNonPersistentKeyDueToday(
+          todayManagua,
+          schedPayableSoon.frequency,
+          payableSoonDays,
+          lastPriorDateMap.get(`${userId}:PAYABLE_DUE_SOON`),
+        );
+
+      const dailySummaryDue =
+        activeKeySet.has('DAILY_SUMMARY') &&
+        wantDailySummary &&
+        schedDailySummary != null &&
+        this.isNonPersistentKeyDueToday(
+          todayManagua,
+          schedDailySummary.frequency,
+          dailySummaryDays,
+          lastPriorDateMap.get(`${userId}:DAILY_SUMMARY`),
+        );
 
       for (const bid of candidateBranchIds) {
-        const snap = snapshotsByBusiness.get(bid);
-        if (!snap) continue;
+        const meta = businessMetaById.get(bid);
+        if (!meta) continue;
         const isOwnerOfBranch = access.ownerBranches.has(bid);
+        const snap = snapshotsByBusiness.get(bid);
 
-        if (includeRepeatingToday) {
-          if (wantStock && isModuleAllowed(userId, snap, isOwnerOfBranch, 'inventory')) {
-            for (const p of snap.outOfStock) {
-              if (includeAllUnresolved || p.dueEvery3Days) {
-                aggOutOfStock.push({ ...p, branchName: snap.businessName, businessId: bid });
-                markBranchInvolved(snap);
+        if (snap) {
+          if (
+            wantStock &&
+            isModuleAllowed(
+              userId,
+              bid,
+              meta.userPermissionsEnabled,
+              isOwnerOfBranch,
+              'inventory',
+            )
+          ) {
+            if (activeKeySet.has('OUT_OF_STOCK') && schedOutOfStock) {
+              for (const p of snap.outOfStock) {
+                if (
+                  this.isPersistentItemDueToday({
+                    itemType: 'OUT_OF_STOCK',
+                    firstDateStr: p.firstDetectedDateStr,
+                    hadRealtimeDay0: p.hadRealtimeDay0,
+                    todayManagua,
+                    frequency: schedOutOfStock.frequency,
+                    daysSet: outOfStockDays,
+                    memo,
+                  })
+                ) {
+                  aggOutOfStock.push({
+                    ...p,
+                    branchName: snap.businessName,
+                    businessId: bid,
+                  });
+                  triggeredScheduleKeys.add('OUT_OF_STOCK');
+                  markBranchInvolved(bid, snap.businessName);
+                }
               }
             }
-            for (const p of snap.lowStock) {
-              if (includeAllUnresolved || p.dueEvery3Days) {
-                aggLowStock.push({ ...p, branchName: snap.businessName, businessId: bid });
-                markBranchInvolved(snap);
-              }
-            }
-          }
 
-          if (wantExpiring && isModuleAllowed(userId, snap, isOwnerOfBranch, 'inventory')) {
-            for (const b of snap.expiredBatches) {
-              if (includeAllUnresolved || b.dueEvery3Days) {
-                aggExpiredBatches.push({ ...b, branchName: snap.businessName, businessId: bid });
-                markBranchInvolved(snap);
+            if (activeKeySet.has('LOW_STOCK') && schedLowStock) {
+              for (const p of snap.lowStock) {
+                if (
+                  this.isPersistentItemDueToday({
+                    itemType: 'LOW_STOCK',
+                    firstDateStr: p.firstDetectedDateStr,
+                    hadRealtimeDay0: p.hadRealtimeDay0,
+                    todayManagua,
+                    frequency: schedLowStock.frequency,
+                    daysSet: lowStockDays,
+                    memo,
+                  })
+                ) {
+                  aggLowStock.push({
+                    ...p,
+                    branchName: snap.businessName,
+                    businessId: bid,
+                  });
+                  triggeredScheduleKeys.add('LOW_STOCK');
+                  markBranchInvolved(bid, snap.businessName);
+                }
               }
-            }
-            for (const b of snap.expiringBatches) {
-              if (includeAllUnresolved || b.dueEvery3Days) {
-                aggExpiringBatches.push({ ...b, branchName: snap.businessName, businessId: bid });
-                markBranchInvolved(snap);
-              }
-            }
-          }
-
-          if (isModuleAllowed(userId, snap, isOwnerOfBranch, 'customers_credit')) {
-            if (wantCreditOverdue) {
-              const dueCreds = snap.overdueCredits.filter(
-                (c) => includeAllUnresolved || c.dueEvery3Days,
-              );
-              if (dueCreds.length > 0) {
-                aggOverdueCreditsCount += dueCreds.length;
-                markBranchInvolved(snap);
-              }
-            }
-            if (wantCreditSoon && snap.creditsDueTomorrowCount > 0) {
-              aggCreditsDueTomorrowCount += snap.creditsDueTomorrowCount;
-              aggCreditsDueTomorrowTotal += snap.creditsDueTomorrowTotal;
-              markBranchInvolved(snap);
             }
           }
 
           if (
-            wantPayables &&
+            wantExpiring &&
+            isModuleAllowed(
+              userId,
+              bid,
+              meta.userPermissionsEnabled,
+              isOwnerOfBranch,
+              'inventory',
+            )
+          ) {
+            if (activeKeySet.has('EXPIRED_BATCH') && schedExpiredBatch) {
+              for (const b of snap.expiredBatches) {
+                if (
+                  this.isPersistentItemDueToday({
+                    itemType: 'EXPIRED_BATCH',
+                    firstDateStr: b.firstDetectedDateStr,
+                    hadRealtimeDay0: b.hadRealtimeDay0,
+                    todayManagua,
+                    frequency: schedExpiredBatch.frequency,
+                    daysSet: expiredBatchDays,
+                    memo,
+                  })
+                ) {
+                  aggExpiredBatches.push({
+                    ...b,
+                    branchName: snap.businessName,
+                    businessId: bid,
+                  });
+                  triggeredScheduleKeys.add('EXPIRED_BATCH');
+                  markBranchInvolved(bid, snap.businessName);
+                }
+              }
+            }
+
+            if (activeKeySet.has('EXPIRING_BATCH') && schedExpiringBatch) {
+              for (const b of snap.expiringBatches) {
+                if (
+                  this.isExpiringBatchDueToday({
+                    expiryDateStr: b.expiryDateStr,
+                    firstDateStr: b.firstDetectedDateStr,
+                    hadRealtimeDay0: b.hadRealtimeDay0,
+                    todayManagua,
+                    frequency: schedExpiringBatch.frequency,
+                    daysSet: expiringBatchDays,
+                  })
+                ) {
+                  aggExpiringBatches.push({
+                    ...b,
+                    branchName: snap.businessName,
+                    businessId: bid,
+                  });
+                  triggeredScheduleKeys.add('EXPIRING_BATCH');
+                  markBranchInvolved(bid, snap.businessName);
+                }
+              }
+            }
+          }
+
+          if (
+            isModuleAllowed(
+              userId,
+              bid,
+              meta.userPermissionsEnabled,
+              isOwnerOfBranch,
+              'customers_credit',
+            )
+          ) {
+            if (
+              activeKeySet.has('OVERDUE_CREDIT') &&
+              wantCreditOverdue &&
+              schedOverdueCredit
+            ) {
+              let branchOverdueDue = 0;
+              for (const c of snap.overdueCredits) {
+                if (
+                  this.isPersistentItemDueToday({
+                    itemType: 'OVERDUE_CREDIT',
+                    firstDateStr: c.firstDetectedDateStr,
+                    hadRealtimeDay0: c.hadRealtimeDay0,
+                    todayManagua,
+                    frequency: schedOverdueCredit.frequency,
+                    daysSet: overdueCreditDays,
+                    daysOverdue: c.daysOverdue,
+                    memo,
+                  })
+                ) {
+                  branchOverdueDue++;
+                }
+              }
+              if (branchOverdueDue > 0) {
+                aggOverdueCreditsCount += branchOverdueDue;
+                triggeredScheduleKeys.add('OVERDUE_CREDIT');
+                markBranchInvolved(bid, snap.businessName);
+              }
+            }
+
+            if (creditTomorrowDue && snap.creditsDueTomorrowCount > 0) {
+              aggCreditsDueTomorrowCount += snap.creditsDueTomorrowCount;
+              aggCreditsDueTomorrowTotal += snap.creditsDueTomorrowTotal;
+              triggeredScheduleKeys.add('CREDIT_DUE_TOMORROW');
+              markBranchInvolved(bid, snap.businessName);
+            }
+          }
+
+          if (
+            payableSoonDue &&
             snap.payablesDueSoonCount > 0 &&
-            isModuleAllowed(userId, snap, isOwnerOfBranch, 'purchases')
+            isModuleAllowed(
+              userId,
+              bid,
+              meta.userPermissionsEnabled,
+              isOwnerOfBranch,
+              'purchases',
+            )
           ) {
             aggPayablesDueSoonCount += snap.payablesDueSoonCount;
             if (
@@ -1099,47 +1855,110 @@ export class PushSchedulerService {
             ) {
               aggPayablesMinDays = snap.payablesMinDays;
             }
-            markBranchInvolved(snap);
+            triggeredScheduleKeys.add('PAYABLE_DUE_SOON');
+            markBranchInvolved(bid, snap.businessName);
+          }
+
+          // Eventos offline >24 h (424a #13): salen una sola vez en el slot de las 08:00
+          if (canIncludeDeferredOffline && snap.deferredOfflineEvents.length > 0) {
+            for (const ev of snap.deferredOfflineEvents) {
+              consumedDeferredIds.push(ev.id);
+              if (ev.eventType === 'OFFLINE_SHIFT_DISCREPANCY') {
+                if (
+                  wantCajaDescuadre &&
+                  isModuleAllowed(
+                    userId,
+                    bid,
+                    meta.userPermissionsEnabled,
+                    isOwnerOfBranch,
+                    'cash_register',
+                  )
+                ) {
+                  aggDeferred.push({ ...ev, branchName: snap.businessName });
+                  includedDeferredForUser = true;
+                  markBranchInvolved(bid, snap.businessName);
+                }
+              } else {
+                if (
+                  wantVentaAnulada &&
+                  isModuleAllowed(
+                    userId,
+                    bid,
+                    meta.userPermissionsEnabled,
+                    isOwnerOfBranch,
+                    'pos',
+                  ) &&
+                  ev.actorId !== userId &&
+                  ev.approvedById !== userId
+                ) {
+                  aggDeferred.push({ ...ev, branchName: snap.businessName });
+                  includedDeferredForUser = true;
+                  markBranchInvolved(bid, snap.businessName);
+                }
+              }
+            }
           }
         }
 
-        // Ajuste #13: eventos offline >24 h salen UNA sola vez al día siguiente (incluso si frecuencia = NONE o WEEKLY_MONDAY)
-        for (const ev of snap.deferredOfflineEvents) {
-          if (ev.eventType === 'OFFLINE_SHIFT_DISCREPANCY') {
-            if (
-              wantCajaDescuadre &&
-              isModuleAllowed(userId, snap, isOwnerOfBranch, 'cash_register')
-            ) {
-              aggDeferred.push({ ...ev, branchName: snap.businessName });
-              markBranchInvolved(snap);
-            }
-          } else {
-            if (
-              wantVentaAnulada &&
-              isModuleAllowed(userId, snap, isOwnerOfBranch, 'pos') &&
-              ev.actorId !== userId &&
-              ev.approvedById !== userId
-            ) {
-              aggDeferred.push({ ...ev, branchName: snap.businessName });
-              markBranchInvolved(snap);
-            }
-          }
+        // Resumen del día (DAILY_SUMMARY)
+        if (
+          dailySummaryDue &&
+          isModuleAllowed(
+            userId,
+            bid,
+            meta.userPermissionsEnabled,
+            isOwnerOfBranch,
+            'reports',
+          )
+        ) {
+          const ds = await getDailySummaryForBusiness(bid, meta.businessName);
+          aggDailySummaries.push(ds);
+          triggeredScheduleKeys.add('DAILY_SUMMARY');
+          markBranchInvolved(bid, meta.businessName);
         }
       }
 
-      // Si no hay nada que recordar hoy para esta persona, no sale nada
-      const hasAnyRepeating =
-        aggOutOfStock.length > 0 ||
-        aggLowStock.length > 0 ||
-        aggExpiredBatches.length > 0 ||
-        aggExpiringBatches.length > 0 ||
-        aggOverdueCreditsCount > 0 ||
-        aggCreditsDueTomorrowCount > 0 ||
-        aggPayablesDueSoonCount > 0;
-      const hasAnyDeferred = aggDeferred.length > 0;
-      if (!hasAnyRepeating && !hasAnyDeferred) continue;
+      if (triggeredScheduleKeys.size === 0 && !includedDeferredForUser) {
+        continue;
+      }
 
-      // Construir título y detalle único consolidado ordenado por urgencia (HACER #1, #4 + Ajustes #10 y #13)
+      // 430a (#2) Regla exacta de horario silencioso:
+      // - Si el usuario guardó un horario propio para alguno de los avisos disparados → suena aunque caiga en silencioso.
+      // - Si no guardó nada:
+      //     * solo DAILY_SUMMARY (20:00 por defecto) → respeta horario silencioso (ignoreQuietHours = false).
+      //     * avisos matutinos por defecto (08:00) → ignora horario silencioso (ignoreQuietHours = true).
+      const triggeredList = Array.from(triggeredScheduleKeys);
+      const anyTriggeredIsCustom = triggeredList.some(
+        (k) => scheduleMap.get(k)?.isCustom === true,
+      );
+      const isOnlyDefaultDailySummary =
+        !anyTriggeredIsCustom &&
+        !includedDeferredForUser &&
+        triggeredList.length === 1 &&
+        triggeredList[0] === 'DAILY_SUMMARY';
+      const ignoreQuietHours = anyTriggeredIsCustom || !isOnlyDefaultDailySummary;
+
+      // Reclamar atómicamente las entregas en pos_push_schedule_deliveries para evitar duplicados tras reinicios o concurrencia
+      const keysToClaim: string[] = [...triggeredList];
+      if (includedDeferredForUser) keysToClaim.push('DEFERRED_OFFLINE');
+
+      let newlyClaimedCount = 0;
+      for (const claimKey of keysToClaim) {
+        const inserted = await this.prisma.$executeRaw`
+          INSERT INTO "pos_push_schedule_deliveries" (
+            "id", "userId", "scheduleKey", "dateManagua", "slotTime", "sentAt"
+          ) VALUES (
+            ${crypto.randomUUID()}, ${userId}, ${claimKey},
+            ${todayManagua}, ${currentSlot}, ${referenceDate}
+          )
+          ON CONFLICT ("userId", "scheduleKey", "dateManagua") DO NOTHING
+        `;
+        newlyClaimedCount += Number(inserted) || 0;
+      }
+      if (newlyClaimedCount === 0) {
+        continue;
+      }
+
       const built = this.buildConsolidatedMorningMessage({
         outOfStock: aggOutOfStock,
         lowStock: aggLowStock,
@@ -1151,35 +1970,16 @@ export class PushSchedulerService {
         payablesDueSoonCount: aggPayablesDueSoonCount,
         payablesMinDays: aggPayablesMinDays,
         deferredOfflineEvents: aggDeferred,
+        dailySummaries: aggDailySummaries,
         involvedBranchNames,
         todayManagua,
       });
 
       const primaryBusinessId =
-        built.primaryBusinessId || Array.from(involvedBranchIds)[0] || candidateBranchIds[0];
+        built.primaryBusinessId ||
+        Array.from(involvedBranchIds)[0] ||
+        candidateBranchIds[0];
       const isMultiBranchDigest = involvedBranchIds.size > 1;
-
-      // Registrar entrega por persona ANTES/AL enviar para garantizar idempotencia si la tarea corre 2 veces
-      const inserted = await this.prisma.$executeRaw`
-        INSERT INTO "pos_push_reminder_deliveries" (
-          "id", "userId", "dateManagua", "sentAt", "summaryJson"
-        ) VALUES (
-          ${crypto.randomUUID()}, ${userId}, ${todayManagua}, ${referenceDate},
-          ${JSON.stringify({
-            outOfStock: aggOutOfStock.length,
-            lowStock: aggLowStock.length,
-            expiredBatches: aggExpiredBatches.length,
-            expiringBatches: aggExpiringBatches.length,
-            overdueCredits: aggOverdueCreditsCount,
-            creditsDueTomorrow: aggCreditsDueTomorrowCount,
-            payablesDueSoon: aggPayablesDueSoonCount,
-            deferredOffline: aggDeferred.length,
-            branches: Array.from(involvedBranchIds),
-          })}::jsonb
-        )
-        ON CONFLICT ("userId", "dateManagua") DO NOTHING
-      `;
-      if (Number(inserted) === 0) continue;
 
       const res = await this.pushService.send({
         businessId: primaryBusinessId,
@@ -1193,10 +1993,12 @@ export class PushSchedulerService {
           id: todayManagua,
           scope: isMultiBranchDigest ? 'all' : 'branch',
         },
-        dedupeKey: `morning_digest:${userId}:${todayManagua}`,
+        dedupeKey: `scheduled_digest:${userId}:${todayManagua}:${currentSlot}`,
         dedupeWindowMinutes: 1440,
         skipBranchTitlePrefix: true,
         skipCategoryPreferenceCheck: true,
+        ignoreQuietHours,
+        referenceDate,
         ...(isMultiBranchDigest && hasV2Token
           ? { minChannelVersion: PUSH_CHANNEL_VERSION_V2 }
           : {}),
@@ -1205,7 +2007,7 @@ export class PushSchedulerService {
       usersNotified++;
     }
 
-    return usersNotified;
+    return { usersNotified, consumedDeferredIds };
   }
 
   private buildDeferredOfflineClause(
@@ -1267,6 +2069,7 @@ export class PushSchedulerService {
     payablesDueSoonCount: number;
     payablesMinDays: number | null;
     deferredOfflineEvents: Array<DeferredOfflineEventRow & { branchName: string }>;
+    dailySummaries?: DailySummaryBusinessData[];
     involvedBranchNames: string[];
     todayManagua: string;
   }): {
@@ -1287,6 +2090,7 @@ export class PushSchedulerService {
       payablesDueSoonCount,
       payablesMinDays,
       deferredOfflineEvents,
+      dailySummaries = [],
       involvedBranchNames,
       todayManagua,
     } = params;
@@ -1438,7 +2242,22 @@ export class PushSchedulerService {
       });
     }
 
-    // Caso 1: solo eventos offline >24 h diferidos (Ajuste #13)
+    if (dailySummaries.length > 0) {
+      const totalSales = dailySummaries.reduce((s, d) => s + d.totalSales, 0);
+      const totalRevenue = dailySummaries.reduce((s, d) => s + d.totalRevenue, 0);
+      const salesLabel = totalSales === 1 ? 'venta' : 'ventas';
+      sections.push({
+        key: 'daily_summary',
+        category: PushCategory.RESUMEN_DIA,
+        screen: 'reports_daily',
+        businessId: dailySummaries[0].businessId,
+        singleTitle: 'Resumen del día',
+        singleBody: `Hoy: C$ ${this.formatMoney(totalRevenue)} en ${totalSales} ${salesLabel}`,
+        shortPhrase: `resumen de hoy (C$ ${this.formatMoney(totalRevenue)} en ${totalSales} ${salesLabel})`,
+      });
+    }
+
+    // Caso 1: solo eventos offline >24 h diferidos
     if (sections.length === 0 && deferredOfflineEvents.length > 0) {
       const firstEv = deferredOfflineEvents[0];
       const isShift = deferredOfflineEvents.some(
@@ -1462,7 +2281,7 @@ export class PushSchedulerService {
       false,
     );
 
-    // Caso 2: una sola sección y sin eventos diferidos → textos exactos de la tabla HACER #1
+    // Caso 2: una sola sección y sin eventos diferidos
     if (rest.length === 0 && !deferredClause) {
       return {
         title: primary.singleTitle,
@@ -1473,7 +2292,7 @@ export class PushSchedulerService {
       };
     }
 
-    // Caso 3: varias categorías juntas → consolidado HACER #4 ("Tenés 2 productos agotados. También 4 por acabarse y 1 lote vencido.")
+    // Caso 3: varias categorías juntas en la misma hora
     const bodyParts: string[] = [];
     if (rest.length > 0) {
       const phrases = rest.map((r) => r.shortPhrase);
@@ -1530,89 +2349,5 @@ export class PushSchedulerService {
       });
       this.trackResult(summary, PushCategory.CUENTA_DISPOSITIVO, res);
     }
-  }
-
-  // ═══════════════════════════════════════════════════════════════
-  // TAREA DIARIA 20:00 (8:00 PM) MANAGUA — RESUMEN_DIA
-  // ═══════════════════════════════════════════════════════════════
-
-  @Cron('0 20 * * *', { timeZone: DEFAULT_BUSINESS_TIMEZONE })
-  async handleEveningCron(): Promise<void> {
-    await this.runEveningSummary(new Date());
-  }
-
-  async runEveningSummary(
-    referenceDate: Date = new Date(),
-    targetBusinessIds?: string[],
-  ): Promise<SchedulerRunSummary> {
-    const summary: SchedulerRunSummary = {
-      businessesProcessed: 0,
-      byCategory: {},
-      errors: 0,
-    };
-
-    if (!this.pushService.isEnabled()) {
-      summary.skipped = 'PUSH_DISABLED';
-      return summary;
-    }
-
-    const lockRun = await withDedicatedTryAdvisoryLock(
-      {
-        lockId: PUSH_EVENING_CRON_LOCK_ID,
-        jobName: 'PushSchedulerService.runEveningSummary',
-        logger: this.logger,
-      },
-      async () => {
-        const todayManagua = formatDateInTimezone(referenceDate, DEFAULT_BUSINESS_TIMEZONE);
-        summary.dateManagua = todayManagua;
-
-        await this.iterateActivePosBusinesses(
-          async (businessId) => {
-            // Reutiliza los mismos números del reporte oficial del API (ReportsService.getSalesSummary)
-            const report = await this.reportsService.getSalesSummary(
-              businessId,
-              undefined,
-              todayManagua,
-              todayManagua,
-            );
-            const totalSales = Number(report?.totalSales || 0);
-            const totalRevenue = Number(report?.totalRevenue || 0);
-
-            const salesLabel = totalSales === 1 ? 'venta' : 'ventas';
-            const body = `Hoy: C$ ${this.formatMoney(totalRevenue)} en ${totalSales} ${salesLabel}`;
-
-            const res = await this.pushService.send({
-              businessId,
-              roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
-              category: PushCategory.RESUMEN_DIA,
-              title: 'Resumen del día',
-              body,
-              data: {
-                category: PushCategory.RESUMEN_DIA,
-                screen: 'reports_daily',
-                id: todayManagua,
-              },
-              dedupeKey: `resumen_dia:${businessId}:${todayManagua}`,
-              dedupeWindowMinutes: 1440,
-            });
-            this.trackResult(summary, PushCategory.RESUMEN_DIA, res);
-          },
-          summary,
-          targetBusinessIds,
-        );
-
-        this.logger.log(
-          `[PushSchedulerService] Resumen diario 20:00 (${todayManagua}) completado: negocios=${summary.businessesProcessed}, errores=${summary.errors}`,
-        );
-        return summary;
-      },
-    );
-
-    if (!lockRun.acquired) {
-      summary.skipped = 'LOCK_HELD_BY_ANOTHER_INSTANCE';
-      return summary;
-    }
-
-    return lockRun.result;
   }
 }

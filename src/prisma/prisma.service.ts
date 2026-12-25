@@ -2506,6 +2506,7 @@ WHERE a."customerId" = c."id"
       await this.ensureUserTokenVersionSchema();
       await this.ensureUserModulePermissionsSchema();
       await this.ensurePushUsefulAlertsSchema();
+      await this.ensurePushUserSchedulesSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10669,6 +10670,67 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 424a - Esquema de avisos push útiles sincronizado (channelVersion, pos_push_user_settings, pos_push_reminder_state, pos_push_reminder_deliveries, pos_push_deferred_offline_events).',
+        );
+      },
+    );
+  }
+
+  /**
+   * 430a - Horario y frecuencia propia por cada aviso programado.
+   * DDL idempotente con withAdvisoryLock(340038).
+   */
+  private async ensurePushUserSchedulesSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340038,
+      'ensurePushUserSchedulesSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_push_user_schedules" (
+            "id" TEXT NOT NULL,
+            "userId" TEXT NOT NULL,
+            "scheduleKey" VARCHAR(40) NOT NULL,
+            "frequency" VARCHAR(20) NOT NULL,
+            "daysOfWeek" INTEGER[] NOT NULL DEFAULT ARRAY[1,2,3,4,5,6,7],
+            "timeOfDay" VARCHAR(5) NOT NULL DEFAULT '08:00',
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT "pos_push_user_schedules_pkey" PRIMARY KEY ("id")
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_user_schedules_userId_scheduleKey_key"
+          ON "pos_push_user_schedules"("userId", "scheduleKey");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_push_user_schedules_timeOfDay_idx"
+          ON "pos_push_user_schedules"("timeOfDay");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_push_schedule_deliveries" (
+            "id" TEXT NOT NULL,
+            "userId" TEXT NOT NULL,
+            "scheduleKey" VARCHAR(40) NOT NULL,
+            "dateManagua" VARCHAR(10) NOT NULL,
+            "slotTime" VARCHAR(5) NOT NULL,
+            "sentAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT "pos_push_schedule_deliveries_pkey" PRIMARY KEY ("id")
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_schedule_deliveries_user_key_date_key"
+          ON "pos_push_schedule_deliveries"("userId", "scheduleKey", "dateManagua");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_push_schedule_deliveries_user_key_sent_idx"
+          ON "pos_push_schedule_deliveries"("userId", "scheduleKey", "dateManagua" DESC);
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 430a - Tablas de horarios por aviso programado sincronizadas (pos_push_user_schedules, pos_push_schedule_deliveries).',
         );
       },
     );
