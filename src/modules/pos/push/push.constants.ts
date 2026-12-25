@@ -13,9 +13,37 @@ export enum PushCategory {
   CUENTA_DISPOSITIVO = 'CUENTA_DISPOSITIVO',
   AVISO_NEXOL = 'AVISO_NEXOL',
   PEDIDO_PREVENTA_NUEVO = 'PEDIDO_PREVENTA_NUEVO',
+  VENTA_GRANDE = 'VENTA_GRANDE',
 }
 
 export const ALL_PUSH_CATEGORIES: PushCategory[] = Object.values(PushCategory);
+
+export const REMINDER_FREQUENCIES = [
+  'EVERY_3_DAYS',
+  'WEEKLY_MONDAY',
+  'NONE',
+] as const;
+
+export type ReminderFrequency = (typeof REMINDER_FREQUENCIES)[number];
+
+export const DEFAULT_REMINDER_FREQUENCY: ReminderFrequency = 'EVERY_3_DAYS';
+
+/**
+ * Versión de canales Android con sonido propio y soporte multi-sucursal (424a).
+ * Teléfonos sin channelVersion o < 2 mantienen los canales v1 y solo reciben su sucursal vinculada.
+ */
+export const PUSH_CHANNEL_VERSION_V2 = 2;
+
+export function resolveAndroidChannelId(
+  category: PushCategory,
+  channelVersion?: number | null,
+): string {
+  const base = category.toLowerCase();
+  if (channelVersion != null && channelVersion >= PUSH_CHANNEL_VERSION_V2) {
+    return `${base}_v2`;
+  }
+  return base;
+}
 
 /**
  * Categorías obligatorias de cuenta que no se pueden apagar.
@@ -30,6 +58,7 @@ export const MANDATORY_PUSH_CATEGORIES: ReadonlySet<PushCategory> = new Set([
  */
 export const DEFAULT_DISABLED_CATEGORIES: ReadonlySet<PushCategory> = new Set([
   PushCategory.RESUMEN_DIA,
+  PushCategory.VENTA_GRANDE,
 ]);
 
 /**
@@ -38,6 +67,8 @@ export const DEFAULT_DISABLED_CATEGORIES: ReadonlySet<PushCategory> = new Set([
 export const HIGH_PRIORITY_CATEGORIES: ReadonlySet<PushCategory> = new Set([
   PushCategory.CUENTA_DISPOSITIVO,
   PushCategory.CAJA_DESCUADRE,
+  PushCategory.VENTA_ANULADA,
+  PushCategory.VENTA_GRANDE,
 ]);
 
 /**

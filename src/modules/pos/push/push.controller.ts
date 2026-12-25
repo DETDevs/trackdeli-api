@@ -104,22 +104,36 @@ export class PushController {
     @Req() req: any,
     @Query('cursor') cursor?: string,
     @Query('take') take?: string,
+    @Query('allBranches') allBranches?: string,
   ) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
     const parsedTake = take !== undefined && take !== '' ? Number(take) : undefined;
-    // 413c: La bandeja usa la sucursal activa de la sesión
+    const includeAllBranches =
+      allBranches === 'true' || allBranches === '1';
+    // 413c + 424a (#9): por defecto usa la sucursal activa; allBranches=true devuelve todas las sucursales del usuario
     return this.pushService.listInbox(
       mobileDevice.activeBusinessId,
       user.sub,
       cursor,
       parsedTake,
+      includeAllBranches,
     );
   }
 
   @Get('inbox/unread-count')
-  getInboxUnreadCount(@CurrentUser() user: JwtPayload, @Req() req: any) {
+  getInboxUnreadCount(
+    @CurrentUser() user: JwtPayload,
+    @Req() req: any,
+    @Query('allBranches') allBranches?: string,
+  ) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
-    return this.pushService.getInboxUnreadCount(mobileDevice.activeBusinessId, user.sub);
+    const includeAllBranches =
+      allBranches === 'true' || allBranches === '1';
+    return this.pushService.getInboxUnreadCount(
+      mobileDevice.activeBusinessId,
+      user.sub,
+      includeAllBranches,
+    );
   }
 
   @Patch('inbox/:id/read')
@@ -128,19 +142,33 @@ export class PushController {
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
     @Req() req: any,
+    @Query('allBranches') allBranches?: string,
   ) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
+    const includeAllBranches =
+      allBranches === 'true' || allBranches === '1';
     return this.pushService.markInboxItemRead(
       mobileDevice.activeBusinessId,
       user.sub,
       id,
+      includeAllBranches,
     );
   }
 
   @Post('inbox/read-all')
   @HttpCode(HttpStatus.OK)
-  markAllInboxRead(@CurrentUser() user: JwtPayload, @Req() req: any) {
+  markAllInboxRead(
+    @CurrentUser() user: JwtPayload,
+    @Req() req: any,
+    @Query('allBranches') allBranches?: string,
+  ) {
     const mobileDevice: MobileDeviceContext = req.mobileDevice;
-    return this.pushService.markAllInboxRead(mobileDevice.activeBusinessId, user.sub);
+    const includeAllBranches =
+      allBranches === 'true' || allBranches === '1';
+    return this.pushService.markAllInboxRead(
+      mobileDevice.activeBusinessId,
+      user.sub,
+      includeAllBranches,
+    );
   }
 }

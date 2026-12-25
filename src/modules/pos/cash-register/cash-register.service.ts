@@ -1555,31 +1555,57 @@ export class CashRegisterService {
       }
 
       if (isAboveTolerance || isUsdAboveTolerance) {
-        const diffParts: string[] = [];
-        if (isAboveTolerance) {
-          const absDiff = Math.abs(Number(differenceDec.toDecimalPlaces(2)));
-          const diffFormatted = absDiff.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          });
-          diffParts.push(`C$ ${diffFormatted}`);
+        const nioNegative = differenceDec.isNegative();
+        const usdNegative = differenceUsdDec != null ? differenceUsdDec.isNegative() : false;
+        const absDiffNio = Math.abs(Number(differenceDec.toDecimalPlaces(2)));
+        const diffFormatted = absDiffNio.toLocaleString('en-US', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+        const absDiffUsd = absDiffUsdDec != null ? Math.abs(Number(absDiffUsdDec)) : 0;
+        const diffUsdFormatted = absDiffUsd.toLocaleString('en-US', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+
+        let title: string;
+        if (isAboveTolerance && isUsdAboveTolerance) {
+          if (nioNegative === usdNegative) {
+            const verb = nioNegative ? 'Faltan' : 'Sobran';
+            title = `${verb} C$ ${diffFormatted} y US$ ${diffUsdFormatted} en caja`;
+          } else {
+            const nioVerb = nioNegative ? 'faltan' : 'sobran';
+            const usdVerb = usdNegative ? 'faltan' : 'sobran';
+            title = `Descuadre: ${nioVerb} C$ ${diffFormatted}, ${usdVerb} US$ ${diffUsdFormatted}`;
+          }
+        } else if (isAboveTolerance) {
+          const verb = nioNegative ? 'Faltan' : 'Sobran';
+          title = `${verb} C$ ${diffFormatted} en caja`;
+        } else {
+          const verb = usdNegative ? 'Faltan' : 'Sobran';
+          title = `${verb} US$ ${diffUsdFormatted} en caja`;
         }
-        if (isUsdAboveTolerance && absDiffUsdDec != null) {
-          const absDiffUsd = Math.abs(Number(absDiffUsdDec));
-          const diffUsdFormatted = absDiffUsd.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          });
-          diffParts.push(`US$ ${diffUsdFormatted}`);
-        }
+
+        const closedAtDate = updated?.closedAt ? new Date(updated.closedAt) : new Date();
+        const closeTimeStr = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/Managua',
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        })
+          .format(closedAtDate)
+          .replace(/\bAM\b/i, 'a. m.')
+          .replace(/\bPM\b/i, 'p. m.')
+          .trim();
         const cashierName = updated?.cashier?.name || 'un cajero';
+        const timeSuffix = closeTimeStr.endsWith('.') ? closeTimeStr : `${closeTimeStr}.`;
         void Promise.resolve(
           this.pushService.sendFireAndForget({
             businessId,
             roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
             category: PushCategory.CAJA_DESCUADRE,
-            title: 'Descuadre en cierre de caja',
-            body: `Cierre con diferencia de ${diffParts.join(' y ')} en la caja de ${cashierName}`,
+            title,
+            body: `Cierre de ${cashierName}, ${timeSuffix}`,
             data: {
               category: PushCategory.CAJA_DESCUADRE,
               screen: 'cash_register_detail',

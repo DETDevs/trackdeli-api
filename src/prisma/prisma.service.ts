@@ -2505,6 +2505,7 @@ WHERE a."customerId" = c."id"
       await this.ensureSupplierInvoiceTaxMemorySchema();
       await this.ensureUserTokenVersionSchema();
       await this.ensureUserModulePermissionsSchema();
+      await this.ensurePushUsefulAlertsSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10571,6 +10572,103 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 400a - Columna businesses.userPermissionsEnabled y tabla user_module_permissions sincronizadas',
+        );
+      },
+    );
+  }
+
+  /**
+   * 424a (Etapa 2) - Avisos push más útiles: versión de canales, preferencias por usuario,
+   * estado persistente de recordatorios, historial de entregas por persona y eventos offline >24h diferidos.
+   * DDL idempotente con withAdvisoryLock(340037).
+   */
+  private async ensurePushUsefulAlertsSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340037,
+      'ensurePushUsefulAlertsSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_push_tokens"
+          ADD COLUMN IF NOT EXISTS "channelVersion" INTEGER;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_push_user_settings" (
+            "userId" TEXT NOT NULL,
+            "reminderFrequency" VARCHAR(20) NOT NULL DEFAULT 'EVERY_3_DAYS',
+            "largeSaleThreshold" DECIMAL(12, 2),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT "pos_push_user_settings_pkey" PRIMARY KEY ("userId")
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_push_reminder_state" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "itemType" VARCHAR(30) NOT NULL,
+            "entityId" TEXT NOT NULL,
+            "firstDetectedAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            "lastMilestone" INTEGER,
+            "resolvedAt" TIMESTAMPTZ,
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT "pos_push_reminder_state_pkey" PRIMARY KEY ("id")
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_reminder_state_biz_type_entity_key"
+          ON "pos_push_reminder_state"("businessId", "itemType", "entityId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_push_reminder_state_biz_resolved_idx"
+          ON "pos_push_reminder_state"("businessId", "resolvedAt");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_push_reminder_deliveries" (
+            "id" TEXT NOT NULL,
+            "userId" TEXT NOT NULL,
+            "dateManagua" VARCHAR(10) NOT NULL,
+            "sentAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            "summaryJson" JSONB,
+            CONSTRAINT "pos_push_reminder_deliveries_pkey" PRIMARY KEY ("id")
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_reminder_deliveries_user_date_key"
+          ON "pos_push_reminder_deliveries"("userId", "dateManagua");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_push_deferred_offline_events" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "eventType" VARCHAR(30) NOT NULL,
+            "entityId" TEXT NOT NULL,
+            "occurredAt" TIMESTAMPTZ NOT NULL,
+            "actorId" TEXT,
+            "approvedById" TEXT,
+            "includedInDigestDate" VARCHAR(10),
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT "pos_push_deferred_offline_events_pkey" PRIMARY KEY ("id")
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_push_deferred_offline_events_biz_type_entity_key"
+          ON "pos_push_deferred_offline_events"("businessId", "eventType", "entityId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_push_deferred_offline_events_pending_idx"
+          ON "pos_push_deferred_offline_events"("businessId", "includedInDigestDate");
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 424a - Esquema de avisos push útiles sincronizado (channelVersion, pos_push_user_settings, pos_push_reminder_state, pos_push_reminder_deliveries, pos_push_deferred_offline_events).',
         );
       },
     );

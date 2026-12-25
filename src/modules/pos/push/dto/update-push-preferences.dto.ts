@@ -3,13 +3,21 @@ import {
   IsArray,
   IsBoolean,
   IsIn,
+  IsNumber,
   IsOptional,
   IsString,
   Matches,
+  Max,
+  Min,
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
-import { ALL_PUSH_CATEGORIES, PushCategory } from '../push.constants';
+import {
+  ALL_PUSH_CATEGORIES,
+  PushCategory,
+  REMINDER_FREQUENCIES,
+  ReminderFrequency,
+} from '../push.constants';
 
 const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -61,4 +69,26 @@ export class UpdatePushPreferencesDto {
     message: 'quietEnd debe tener el formato HH:mm (ej. 07:00).',
   })
   quietEnd?: string | null;
+
+  @IsOptional()
+  @IsIn(REMINDER_FREQUENCIES, {
+    message:
+      'reminderFrequency debe ser EVERY_3_DAYS, WEEKLY_MONDAY o NONE.',
+  })
+  reminderFrequency?: ReminderFrequency;
+
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @Type(() => Number)
+  @IsNumber(
+    { maxDecimalPlaces: 2 },
+    { message: 'largeSaleThreshold debe ser un número válido.' },
+  )
+  @Min(1, {
+    message: 'El monto mínimo de venta grande debe ser mayor o igual a 1.',
+  })
+  @Max(100000000, {
+    message: 'El monto mínimo de venta grande excede el máximo permitido.',
+  })
+  largeSaleThreshold?: number | null;
 }

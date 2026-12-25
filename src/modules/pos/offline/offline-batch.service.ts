@@ -107,6 +107,11 @@ const OFFLINE_PUSH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 type OfflinePushEvent =
   | {
       type: "SALE";
+      saleId: string;
+      invoiceNumber: string;
+      total: number;
+      actorId: string;
+      actorName: string;
       stockChanges: Array<{ productId: string; stockBefore: number }>;
     }
   | {
@@ -116,6 +121,8 @@ type OfflinePushEvent =
       invoiceNumber: string;
       amount: number;
       actorId: string;
+      actorName: string;
+      reason: string;
       approvedById: string | null;
     }
   | {
@@ -132,8 +139,26 @@ type OfflinePushEvent =
       actorId: string;
     };
 
+interface OfflineDeferredEventCandidate {
+  eventType: "OFFLINE_VOID" | "OFFLINE_RETURN" | "OFFLINE_SHIFT_DISCREPANCY";
+  entityId: string;
+  occurredAt: Date;
+  actorId: string | null;
+  approvedById: string | null;
+  differenceNio?: number;
+  differenceUsd?: number | null;
+}
+
 interface OfflineBatchPushCollector {
   saleStockTouched: Map<string, { firstBefore: number; latestOccurredAt: Date }>;
+  salesApplied: Array<{
+    saleId: string;
+    invoiceNumber: string;
+    total: number;
+    actorId: string;
+    actorName: string;
+    occurredAt: Date;
+  }>;
   voidsAndReturns: Array<{
     kind: "VOID" | "RETURN";
     entityId: string;
@@ -142,6 +167,8 @@ interface OfflineBatchPushCollector {
     amount: number;
     occurredAt: Date;
     actorId: string;
+    actorName: string;
+    reason: string;
     approvedById: string | null;
   }>;
   shiftCloses: Array<{
@@ -157,6 +184,7 @@ interface OfflineBatchPushCollector {
     occurredAt: Date;
     actorId: string;
   }>;
+  deferredEvents: OfflineDeferredEventCandidate[];
 }
 
 interface HandlerOutcome {
@@ -289,9 +317,11 @@ export class OfflineBatchService {
     const batchNowMs = Date.now();
     const pushCollector: OfflineBatchPushCollector = {
       saleStockTouched: new Map(),
+      salesApplied: [],
       voidsAndReturns: [],
       shiftCloses: [],
       creditPayments: [],
+      deferredEvents: [],
     };
     const results: OfflineBatchOperationResult[] = [];
 
@@ -1041,13 +1071,40 @@ export class OfflineBatchService {
         batchLocalIdToServerId.set(cleanLocalId, outcome.serverId);
       }
 
-      // 424a (Etapa 1 #4): registrar evento para aviso agrupado post-sincronización solo si se aplicó ahora y ocurrió hace <= 24 h
+      // 424a (Etapa 1 #4 + Etapa 2 #13):
+      // - Si ocurrió hace <= 24 h: entra al aviso agrupado post-sincronización.
+      // - Si ocurrió hace > 24 h y es VOID, RETURN o SHIFT_CLOSE: se guarda para salir UNA sola vez en el aviso de las 8:00 siguiente.
       if (
         outcome.pushEvent &&
-        (outcome.status === "APPLIED" || outcome.status === "NEEDS_REVIEW") &&
-        batchNowMs - occurredAt.getTime() <= OFFLINE_PUSH_MAX_AGE_MS
+        (outcome.status === "APPLIED" || outcome.status === "NEEDS_REVIEW")
       ) {
-        this.recordOfflinePushEvent(pushCollector, outcome.pushEvent, occurredAt);
+        if (batchNowMs - occurredAt.getTime() <= OFFLINE_PUSH_MAX_AGE_MS) {
+          this.recordOfflinePushEvent(pushCollector, outcome.pushEvent, occurredAt);
+        } else if (
+          outcome.pushEvent.type === "VOID" ||
+          outcome.pushEvent.type === "RETURN"
+        ) {
+          pushCollector.deferredEvents.push({
+            eventType:
+              outcome.pushEvent.type === "VOID"
+                ? "OFFLINE_VOID"
+                : "OFFLINE_RETURN",
+            entityId: outcome.pushEvent.entityId,
+            occurredAt,
+            actorId: outcome.pushEvent.actorId,
+            approvedById: outcome.pushEvent.approvedById,
+          });
+        } else if (outcome.pushEvent.type === "SHIFT_CLOSE") {
+          pushCollector.deferredEvents.push({
+            eventType: "OFFLINE_SHIFT_DISCREPANCY",
+            entityId: outcome.pushEvent.registerId,
+            occurredAt,
+            actorId: null,
+            approvedById: null,
+            differenceNio: outcome.pushEvent.differenceNio,
+            differenceUsd: outcome.pushEvent.differenceUsd,
+          });
+        }
       }
 
       // 342a: Replicar creaciones y ediciones offline de productos cuando el grupo tiene catálogo compartido activo
@@ -2543,15 +2600,17 @@ export class OfflineBatchService {
       });
     }
 
-    const salePushEvent: OfflinePushEvent | undefined =
-      saleStockChanges.size > 0
-        ? {
-            type: "SALE",
-            stockChanges: Array.from(saleStockChanges.entries()).map(
-              ([productId, stockBefore]) => ({ productId, stockBefore }),
-            ),
-          }
-        : undefined;
+    const salePushEvent: OfflinePushEvent = {
+      type: "SALE",
+      saleId: sale.id,
+      invoiceNumber: finalInvoiceNumber,
+      total: Number(calcResult.total || 0),
+      actorId: opUser.id,
+      actorName: opUser.name || "Un cajero",
+      stockChanges: Array.from(saleStockChanges.entries()).map(
+        ([productId, stockBefore]) => ({ productId, stockBefore }),
+      ),
+    };
 
     if (creditLimitExceeded && creditLimitConflictData) {
       const creditConflictFull = {
@@ -3078,6 +3137,8 @@ export class OfflineBatchService {
         invoiceNumber: sale.invoiceNumber,
         amount: Number(sale.total || 0),
         actorId: opUser.id,
+        actorName: opUser.name || "Un usuario",
+        reason,
         approvedById,
       },
     };
@@ -3819,6 +3880,8 @@ export class OfflineBatchService {
       invoiceNumber: sale.invoiceNumber,
       amount: Number(totalReturnRefundDec || 0),
       actorId: opUser.id,
+      actorName: opUser.name || "Un usuario",
+      reason,
       approvedById,
     };
 
@@ -6775,6 +6838,16 @@ export class OfflineBatchService {
   ): void {
     switch (event.type) {
       case "SALE": {
+        if (event.total > 0) {
+          collector.salesApplied.push({
+            saleId: event.saleId,
+            invoiceNumber: event.invoiceNumber,
+            total: event.total,
+            actorId: event.actorId,
+            actorName: event.actorName,
+            occurredAt,
+          });
+        }
         for (const sc of event.stockChanges) {
           const existing = collector.saleStockTouched.get(sc.productId);
           if (!existing) {
@@ -6798,6 +6871,8 @@ export class OfflineBatchService {
           amount: event.amount,
           occurredAt,
           actorId: event.actorId,
+          actorName: event.actorName,
+          reason: event.reason,
           approvedById: event.approvedById,
         });
         break;
@@ -6833,6 +6908,8 @@ export class OfflineBatchService {
         hour12: true,
       })
         .format(date)
+        .replace(/\bAM\b/i, "a. m.")
+        .replace(/\bPM\b/i, "p. m.")
         .trim();
     } catch {
       return date.toISOString().slice(11, 16);
@@ -6922,16 +6999,23 @@ export class OfflineBatchService {
               maximumFractionDigits: 2,
             });
             const timeStr = this.formatManaguaTime(it.occurredAt);
+            const cleanReason = (it.reason || "").trim().replace(/\.+$/, "").slice(0, 70);
             const isVoid = it.kind === "VOID";
             this.pushService.sendFireAndForget({
               businessId,
               roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
               excludeUserIds,
               category: PushCategory.VENTA_ANULADA,
-              title: isVoid ? "Venta anulada" : "Devolución registrada",
+              title: isVoid
+                ? `${it.actorName} anuló un comprobante`
+                : `${it.actorName} hizo una devolución`,
               body: isVoid
-                ? `Se anuló el comprobante ${it.invoiceNumber} (C$ ${amtFormatted}) a las ${timeStr}`
-                : `Se registró devolución en ${it.invoiceNumber} (C$ ${amtFormatted}) a las ${timeStr}`,
+                ? cleanReason
+                  ? `${it.invoiceNumber} por C$ ${amtFormatted} (${timeStr}). Motivo: ${cleanReason}.`
+                  : `${it.invoiceNumber} por C$ ${amtFormatted} (${timeStr}).`
+                : cleanReason
+                  ? `C$ ${amtFormatted} del comprobante ${it.invoiceNumber} (${timeStr}). Motivo: ${cleanReason}.`
+                  : `C$ ${amtFormatted} del comprobante ${it.invoiceNumber} (${timeStr}).`,
               data: {
                 category: PushCategory.VENTA_ANULADA,
                 screen: "sales_detail",
@@ -7050,28 +7134,39 @@ export class OfflineBatchService {
 
           if (discrepant.length === 1) {
             const c = discrepant[0];
-            const diffParts: string[] = [];
-            if (c.nioAbove) {
-              const formattedNio = Math.abs(c.differenceNio).toLocaleString("en-US", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              });
-              diffParts.push(`C$ ${formattedNio}`);
-            }
-            if (c.usdAbove && c.differenceUsd != null) {
-              const formattedUsd = Math.abs(c.differenceUsd).toLocaleString("en-US", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              });
-              diffParts.push(`US$ ${formattedUsd}`);
+            const nioNegative = c.differenceNio < 0;
+            const usdNegative = (c.differenceUsd ?? 0) < 0;
+            const formattedNio = Math.abs(c.differenceNio).toLocaleString("en-US", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            });
+            const formattedUsd =
+              c.differenceUsd != null
+                ? Math.abs(c.differenceUsd).toLocaleString("en-US", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })
+                : "0.00";
+            let title: string;
+            if (c.nioAbove && c.usdAbove) {
+              if (nioNegative === usdNegative) {
+                title = `${nioNegative ? "Faltan" : "Sobran"} C$ ${formattedNio} y US$ ${formattedUsd} en caja`;
+              } else {
+                title = `Descuadre: ${nioNegative ? "faltan" : "sobran"} C$ ${formattedNio}, ${usdNegative ? "faltan" : "sobran"} US$ ${formattedUsd}`;
+              }
+            } else if (c.nioAbove) {
+              title = `${nioNegative ? "Faltan" : "Sobran"} C$ ${formattedNio} en caja`;
+            } else {
+              title = `${usdNegative ? "Faltan" : "Sobran"} US$ ${formattedUsd} en caja`;
             }
             const timeStr = this.formatManaguaTime(c.occurredAt);
+            const timeSuffix = timeStr.endsWith(".") ? timeStr : `${timeStr}.`;
             this.pushService.sendFireAndForget({
               businessId,
               roles: [UserRole.ENCARGADO, UserRole.SUPERADMIN],
               category: PushCategory.CAJA_DESCUADRE,
-              title: "Descuadre en cierre de caja",
-              body: `Cierre de las ${timeStr} con diferencia de ${diffParts.join(" y ")} en la caja de ${c.cashierName}`,
+              title,
+              body: `Cierre de ${c.cashierName}, ${timeSuffix}`,
               data: {
                 category: PushCategory.CAJA_DESCUADRE,
                 screen: "cash_register_detail",
@@ -7176,6 +7271,112 @@ export class OfflineBatchService {
         } catch (err: any) {
           this.logger.warn(
             `[dispatchOfflineBatchPushes] Error en ABONO_RECIBIDO: ${err?.message || "desconocido"}`,
+          );
+        }
+      }
+      // 5) VENTA_GRANDE offline (agrupado por sincronización usando la venta mayor del lote)
+      if (collector.salesApplied.length > 0) {
+        try {
+          const sortedByTotal = [...collector.salesApplied].sort(
+            (a, b) => b.total - a.total,
+          );
+          const biggest = sortedByTotal[0];
+          const uniqueActors = new Set(
+            collector.salesApplied.map((s) => s.actorId).filter(Boolean),
+          );
+          const singleActorId =
+            uniqueActors.size === 1 ? Array.from(uniqueActors)[0] : null;
+          const sortedSaleIds = collector.salesApplied
+            .map((s) => s.saleId)
+            .sort()
+            .join(",");
+          await this.pushService.notifyLargeSale({
+            businessId,
+            saleId: biggest.saleId,
+            invoiceNumber: biggest.invoiceNumber,
+            total: biggest.total,
+            actorId: singleActorId,
+            actorName: biggest.actorName,
+            occurredAt: biggest.occurredAt,
+            syncedOffline: true,
+            salesCount: collector.salesApplied.length > 1 ? collector.salesApplied.length : 1,
+            dedupeKey:
+              collector.salesApplied.length === 1
+                ? `venta_grande:${biggest.saleId}`
+                : `offline_ventas_grandes:${this.shortDeterministicHash(sortedSaleIds)}`,
+          });
+        } catch (err: any) {
+          this.logger.warn(
+            `[dispatchOfflineBatchPushes] Error en VENTA_GRANDE: ${err?.message || "desconocido"}`,
+          );
+        }
+      }
+
+      // 6) 424a (Ajuste #13): guardar anulaciones, devoluciones y cierres con descuadre > 24 h
+      // para que salgan UNA sola vez en el aviso de las 8:00 siguiente con su fecha real.
+      if (collector.deferredEvents.length > 0) {
+        try {
+          const tolerance = new Prisma.Decimal(
+            policies?.cashCloseTolerance != null
+              ? policies.cashCloseTolerance.toString()
+              : policies?.cashDifferenceTolerance != null
+                ? policies.cashDifferenceTolerance.toString()
+                : 0,
+          );
+          let activeRateNum = 0;
+          const needsRate =
+            tolerance.greaterThan(0) &&
+            collector.deferredEvents.some(
+              (ev) =>
+                ev.eventType === "OFFLINE_SHIFT_DISCREPANCY" &&
+                ev.differenceUsd != null &&
+                Math.abs(ev.differenceUsd) > 0,
+            );
+          if (needsRate) {
+            const activeRate = await this.exchangeRateService
+              .getCurrentRate(businessId)
+              .catch(() => null);
+            activeRateNum = Number(activeRate?.rate || 0);
+          }
+
+          for (const ev of collector.deferredEvents) {
+            if (ev.eventType === "OFFLINE_SHIFT_DISCREPANCY") {
+              const absNio = new Prisma.Decimal(Math.abs(ev.differenceNio || 0).toFixed(2));
+              const nioAbove = absNio.greaterThan(tolerance);
+              let usdAbove = false;
+              const absUsd =
+                ev.differenceUsd != null
+                  ? new Prisma.Decimal(Math.abs(ev.differenceUsd).toFixed(2))
+                  : null;
+              if (absUsd != null && absUsd.greaterThan(0)) {
+                if (tolerance.lte(0)) {
+                  usdAbove = true;
+                } else if (activeRateNum > 0) {
+                  usdAbove = absUsd
+                    .mul(new Prisma.Decimal(activeRateNum.toString()))
+                    .greaterThan(tolerance);
+                } else {
+                  usdAbove = true;
+                }
+              }
+              if (!nioAbove && !usdAbove) continue;
+            }
+
+            const id = crypto.randomUUID();
+            await this.prisma.$executeRaw`
+              INSERT INTO "pos_push_deferred_offline_events" (
+                "id", "businessId", "eventType", "entityId", "occurredAt",
+                "actorId", "approvedById", "includedInDigestDate", "createdAt"
+              ) VALUES (
+                ${id}, ${businessId}, ${ev.eventType}, ${ev.entityId}, ${ev.occurredAt},
+                ${ev.actorId}, ${ev.approvedById}, NULL, NOW()
+              )
+              ON CONFLICT ("businessId", "eventType", "entityId") DO NOTHING
+            `;
+          }
+        } catch (err: any) {
+          this.logger.warn(
+            `[dispatchOfflineBatchPushes] Error guardando eventos diferidos >24h: ${err?.message || "desconocido"}`,
           );
         }
       }
