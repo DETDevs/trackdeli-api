@@ -49,9 +49,9 @@ function round2(n: number): number {
   return Math.round((Number(n) || 0) * 100) / 100;
 }
 
-export function formatDamagedUnit(u: any) {
+export function formatDamagedUnit(u: any, hideCost = false) {
   if (!u) return u;
-  return {
+  const formatted: Record<string, any> = {
     id: u.id,
     businessId: u.businessId,
     claimId: u.claimId,
@@ -82,9 +82,15 @@ export function formatDamagedUnit(u: any) {
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
+  if (hideCost) {
+    delete formatted.unitCost;
+    delete formatted.lossAmount;
+    delete formatted.creditAmount;
+  }
+  return formatted;
 }
 
-export function formatClaimSummary(c: any) {
+export function formatClaimSummary(c: any, hideCost = false) {
   if (!c) return c;
   let replacementSummaryText: string | null = null;
   if (c.decision === 'APPROVED' && c.warranty?.warrantyNumber) {
@@ -149,7 +155,7 @@ export function formatClaimSummary(c: any) {
     replacementWarranty: c.replacementWarranty
       ? formatWarrantySummary(c.replacementWarranty)
       : null,
-    damagedUnit: c.damagedUnit ? formatDamagedUnit(c.damagedUnit) : null,
+    damagedUnit: c.damagedUnit ? formatDamagedUnit(c.damagedUnit, hideCost) : null,
     createdAt: c.createdAt,
     updatedAt: c.updatedAt,
   };
@@ -792,6 +798,7 @@ export class WarrantyClaimsService {
     claimId: string,
     dto: ApproveWarrantyClaimDto,
     actor: JwtPayload,
+    hideCost = false,
   ) {
     await this.warrantiesService.assertModuleEnabled(businessId);
     const policies = await this.policiesService.get(businessId);
@@ -1302,7 +1309,7 @@ export class WarrantyClaimsService {
     });
 
     return {
-      ...formatClaimSummary(updatedClaim.savedClaim),
+      ...formatClaimSummary(updatedClaim.savedClaim, hideCost),
       replacementsOnThisUnit: updatedClaim.replacementsOnThisUnit,
       maxReplacementsPerUnit: updatedClaim.maxReplacementsPerUnit,
       limitReached: updatedClaim.limitReached,
@@ -1320,6 +1327,7 @@ export class WarrantyClaimsService {
     claimId: string,
     dto: RejectWarrantyClaimDto,
     actor: JwtPayload,
+    hideCost = false,
   ) {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
@@ -1392,14 +1400,18 @@ export class WarrantyClaimsService {
       return claim;
     });
 
-    return formatClaimSummary(updated);
+    return formatClaimSummary(updated, hideCost);
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // 5. UNIDADES DAÑADAS Y DEVOLUCIÓN AL PROVEEDOR (POR LOTE)
   // ═══════════════════════════════════════════════════════════════════════════
 
-  async findAllDamagedUnits(businessId: string, query: ListDamagedUnitsQueryDto) {
+  async findAllDamagedUnits(
+    businessId: string,
+    query: ListDamagedUnitsQueryDto,
+    hideCost = false,
+  ) {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
     const page = Math.max(1, Number(query.page) || 1);
@@ -1466,7 +1478,7 @@ export class WarrantyClaimsService {
     ]);
 
     return {
-      data: items.map((u) => formatDamagedUnit(u)),
+      data: items.map((u) => formatDamagedUnit(u, hideCost)),
       total,
       page,
       limit,
@@ -1478,6 +1490,7 @@ export class WarrantyClaimsService {
     businessId: string,
     dto: SendDamagedUnitsDto,
     actor: JwtPayload,
+    hideCost = false,
   ) {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
@@ -1575,7 +1588,7 @@ export class WarrantyClaimsService {
 
     return {
       updatedCount: updated.length,
-      units: updated.map((u) => formatDamagedUnit(u)),
+      units: updated.map((u) => formatDamagedUnit(u, hideCost)),
     };
   }
 
@@ -1583,6 +1596,7 @@ export class WarrantyClaimsService {
     businessId: string,
     dto: ResolveDamagedUnitsDto,
     actor: JwtPayload,
+    hideCost = false,
   ) {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
@@ -1840,7 +1854,7 @@ export class WarrantyClaimsService {
     return {
       resolvedCount: updated.length,
       resolution: dto.resolution,
-      units: updated.map((u) => formatDamagedUnit(u)),
+      units: updated.map((u) => formatDamagedUnit(u, hideCost)),
     };
   }
 
