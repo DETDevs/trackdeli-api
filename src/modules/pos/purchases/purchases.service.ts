@@ -2948,6 +2948,7 @@ export class PurchasesService {
           quantity: number;
           baseQty: number;
           unitCostDec: Prisma.Decimal;
+          unitCostEdited: boolean;
           baseUnitCostDec: Prisma.Decimal;
           subtotalDec: Prisma.Decimal;
           lotNumber: string | null;
@@ -3118,7 +3119,7 @@ export class PurchasesService {
 
           const baseQty = round3(validQty * conversionFactor);
           const factorDec = new Prisma.Decimal(conversionFactor);
-          const unitCostDec = new Prisma.Decimal(item.unitCost);
+          const unitCostDec = new Prisma.Decimal(item.unitCost).toDecimalPlaces(4);
           const baseUnitCostDec =
             conversionFactor !== 1
               ? unitCostDec.dividedBy(factorDec).toDecimalPlaces(4)
@@ -3138,6 +3139,7 @@ export class PurchasesService {
             quantity: validQty,
             baseQty,
             unitCostDec,
+            unitCostEdited: Boolean(item.unitCostEdited),
             baseUnitCostDec,
             subtotalDec,
             lotNumber: rawLot || null,
@@ -3204,6 +3206,49 @@ export class PurchasesService {
           }
         }
         const removedItems = remainingOld;
+
+        // 6b (419a): Proteger líneas emparejadas cuando un cliente instalado reenvía el costo
+        // redondeado a 2 decimales sin haberlo editado. Con unitCostEdited=true se respeta siempre.
+        for (const { oldItem, newLine } of matchedPairs) {
+          const oldCost4 = new Prisma.Decimal(oldItem.unitCost.toString()).toDecimalPlaces(4);
+          const oldCost2 = oldCost4.toDecimalPlaces(2);
+          const incomingCost4 = newLine.unitCostDec.toDecimalPlaces(4);
+
+          if (
+            !newLine.unitCostEdited &&
+            !oldCost4.equals(oldCost2) &&
+            incomingCost4.equals(oldCost2)
+          ) {
+            newLine.unitCostDec = oldCost4;
+          } else {
+            newLine.unitCostDec = incomingCost4;
+          }
+
+          const factorDec = new Prisma.Decimal(newLine.conversionFactor);
+          newLine.baseUnitCostDec =
+            newLine.conversionFactor !== 1
+              ? newLine.unitCostDec.dividedBy(factorDec).toDecimalPlaces(4)
+              : newLine.unitCostDec;
+
+          const qtyUnchanged = Math.abs(newLine.quantity - Number(oldItem.quantity)) <= 0.0005;
+          const costUnchanged = newLine.unitCostDec.equals(oldCost4);
+          newLine.subtotalDec =
+            qtyUnchanged && costUnchanged
+              ? new Prisma.Decimal(oldItem.subtotal.toString()).toDecimalPlaces(2)
+              : new Prisma.Decimal(newLine.quantity)
+                  .times(newLine.unitCostDec)
+                  .toDecimalPlaces(2);
+        }
+
+        // Recalcular total final sobre los costos/subtotales efectivos reconciliados
+        newTotalDec = new Prisma.Decimal(0);
+        for (const { newLine } of matchedPairs) {
+          newTotalDec = newTotalDec.plus(newLine.subtotalDec);
+        }
+        for (const added of addedLines) {
+          newTotalDec = newTotalDec.plus(added.subtotalDec);
+        }
+        newTotalDec = newTotalDec.toDecimalPlaces(2);
 
         // 7. Detectar si no hubo cambios reales (400 PURCHASE_NO_CHANGES)
         const toYmd = (d: Date | null | undefined) =>
@@ -3280,7 +3325,7 @@ export class PurchasesService {
               productName: newLine.product.name,
               before: {
                 quantity: oldQty,
-                unitCost: round3(oldUnitCost),
+                unitCost: Number(new Prisma.Decimal(oldItem.unitCost.toString()).toDecimalPlaces(4)),
                 subtotal: Number(new Prisma.Decimal(oldItem.subtotal.toString()).toDecimalPlaces(2)),
                 presentationId: oldPresId,
                 presentationName: oldPresName,
@@ -3291,7 +3336,7 @@ export class PurchasesService {
               },
               after: {
                 quantity: newLine.quantity,
-                unitCost: Number(newLine.unitCostDec),
+                unitCost: Number(newLine.unitCostDec.toDecimalPlaces(4)),
                 subtotal: Number(newLine.subtotalDec),
                 presentationId: newLine.presentationId,
                 presentationName: newLine.presentationName,
@@ -4505,6 +4550,7 @@ export class PurchasesService {
           ...i,
           quantity: qty,
           unitCost: Number(new Prisma.Decimal(i.unitCost != null ? i.unitCost.toString() : 0).toDecimalPlaces(2)),
+          unitCostExact: Number(new Prisma.Decimal(i.unitCost != null ? i.unitCost.toString() : 0).toDecimalPlaces(4)),
           subtotal: Number(new Prisma.Decimal(i.subtotal != null ? i.subtotal.toString() : 0).toDecimalPlaces(2)),
           batchNumber: i.lotNumber ?? null,
           presentationId: i.presentationId ?? null,
