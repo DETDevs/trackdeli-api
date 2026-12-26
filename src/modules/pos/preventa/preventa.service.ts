@@ -15,6 +15,10 @@ import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { CreateRouteSellerDto } from './dto/create-route-seller.dto';
 import { UpdateRouteSellerDto } from './dto/update-route-seller.dto';
 import { UpdatePreventaSettingsDto } from './dto/update-preventa-settings.dto';
+import {
+  findConflictingUserByEmail,
+  normalizeUserEmail,
+} from '../../../common/utils/user-email.util';
 
 const DEFAULT_MAX_ROUTE_SELLERS = 4;
 
@@ -108,7 +112,7 @@ export class PreventaService {
     const quota = await this.getQuota(businessId);
     this.assertQuotaAvailable(quota.used, quota.max);
 
-    const email = (dto.email || '').trim().toLowerCase();
+    const email = normalizeUserEmail(dto.email || '');
     const name = (dto.name || '').trim();
     if (!name) {
       throw new BadRequestException({
@@ -119,10 +123,7 @@ export class PreventaService {
       });
     }
 
-    const existing = await this.prisma.user.findUnique({
-      where: { email },
-      select: { id: true },
-    });
+    const existing = await findConflictingUserByEmail(this.prisma, email);
     if (existing) {
       throw new ConflictException({
         statusCode: 409,
@@ -217,13 +218,14 @@ export class PreventaService {
     }
 
     if (dto.email !== undefined) {
-      const cleanEmail = dto.email.trim().toLowerCase();
+      const cleanEmail = normalizeUserEmail(dto.email);
       if (cleanEmail !== existing.email) {
-        const conflict = await this.prisma.user.findUnique({
-          where: { email: cleanEmail },
-          select: { id: true },
-        });
-        if (conflict && conflict.id !== existing.id) {
+        const conflict = await findConflictingUserByEmail(
+          this.prisma,
+          cleanEmail,
+          existing.id,
+        );
+        if (conflict) {
           throw new ConflictException({
             statusCode: 409,
             error: 'Conflict',

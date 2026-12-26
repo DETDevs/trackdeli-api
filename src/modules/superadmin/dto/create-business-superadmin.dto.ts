@@ -1,5 +1,5 @@
 import { IsArray, IsBoolean, IsDateString, IsEmail, IsEnum, IsIn, IsInt, IsNotEmpty, IsNumber, IsObject, IsOptional, IsString, Max, Min, MinLength, ValidateIf, ValidateNested } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { BusinessProductType, BusinessType, PosVertical, PaymentMethod } from '@prisma/client';
 import { SanitizeText } from '../../../common/decorators/sanitize-text.decorator';
 import {
@@ -64,6 +64,7 @@ export class EncargadoDto {
   @IsNotEmpty()
   name: string;
 
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsEmail()
   @IsNotEmpty()
   email: string;

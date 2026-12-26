@@ -22,6 +22,10 @@ import {
   assertCanAssignRole,
   assertCanManageUser,
 } from '../../common/utils/user-hierarchy.util';
+import {
+  findConflictingUserByEmail,
+  normalizeUserEmail,
+} from '../../common/utils/user-email.util';
 
 const USER_SELECT_FIELDS = {
   id: true,
@@ -88,10 +92,8 @@ export class AdminUsersService {
       await this.userQuotaService.checkQuota(targetBusinessId);
     }
 
-    const normalizedEmail = dto.email.trim().toLowerCase();
-    const existing = await this.prisma.user.findUnique({
-      where: { email: normalizedEmail },
-    });
+    const normalizedEmail = normalizeUserEmail(dto.email);
+    const existing = await findConflictingUserByEmail(this.prisma, normalizedEmail);
 
     if (existing) {
       throw new ConflictException('Email ya registrado');

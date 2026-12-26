@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import { IsEmail, IsNotEmpty, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { SanitizeText } from '../../../common/decorators/sanitize-text.decorator';
 
@@ -8,6 +9,7 @@ export class CreateUserDto {
   @MaxLength(100)
   name: string;
 
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsEmail()
   @IsNotEmpty()
   email: string;

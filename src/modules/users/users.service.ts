@@ -11,6 +11,10 @@ import { UploadService } from '../upload/upload.service';
 import { PushService } from '../pos/push/push.service';
 import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { assertCanManageUser } from '../../common/utils/user-hierarchy.util';
+import {
+  findConflictingUserByEmail,
+  normalizeUserEmail,
+} from '../../common/utils/user-email.util';
 
 @Injectable()
 export class UsersService {
@@ -54,9 +58,8 @@ export class UsersService {
   }
 
   async create(dto: CreateUserDto, businessId: string): Promise<UserResponseDto> {
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-    });
+    const normalizedEmail = normalizeUserEmail(dto.email);
+    const existingUser = await findConflictingUserByEmail(this.prisma, normalizedEmail);
 
     if (existingUser) {
       throw new ConflictException('Email ya registrado');
@@ -67,7 +70,7 @@ export class UsersService {
     const user = await this.prisma.user.create({
       data: {
         name: dto.name,
-        email: dto.email,
+        email: normalizedEmail,
         phone: dto.phone,
         passwordHash,
         role: UserRole.REPARTIDOR,

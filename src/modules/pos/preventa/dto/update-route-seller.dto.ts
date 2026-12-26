@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import {
   IsBoolean,
   IsEmail,
@@ -16,6 +17,7 @@ export class UpdateRouteSellerDto {
   name?: string;
 
   @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsEmail({}, { message: 'El correo electrónico no es válido.' })
   @MaxLength(150, { message: 'El correo no puede superar los 150 caracteres.' })
   email?: string;
