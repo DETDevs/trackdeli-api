@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import {
   IsEmail,
   IsNotEmpty,
@@ -15,6 +16,7 @@ export class CreateRouteSellerDto {
   @MaxLength(100, { message: 'El nombre no puede superar los 100 caracteres.' })
   name: string;
 
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsEmail({}, { message: 'El correo electrónico no es válido.' })
   @IsNotEmpty({ message: 'El correo electrónico es obligatorio.' })
   @MaxLength(150, { message: 'El correo no puede superar los 150 caracteres.' })

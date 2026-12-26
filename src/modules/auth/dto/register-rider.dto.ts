@@ -1,8 +1,10 @@
+import { Transform } from 'class-transformer';
 import { IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { VehicleType } from '@prisma/client';
 import { SanitizeText } from '../../../common/decorators/sanitize-text.decorator';
 
 export class RegisterRiderDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsEmail()
   email: string;
   

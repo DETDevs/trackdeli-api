@@ -29,6 +29,10 @@ import { UpdatePosSubscriptionDto } from '../pos/devices/dto/update-pos-subscrip
 import { getSalonLabels } from '../pos/salon/salon-profile.util';
 import { normalizeCobrosVertical } from '../../common/utils/cobros.util';
 import {
+  findConflictingUserByEmail,
+  normalizeUserEmail,
+} from '../../common/utils/user-email.util';
+import {
   normalizeOfflineCapabilities,
   normalizeSeriesPrefix,
 } from '../pos/offline/offline-capabilities.util';
@@ -1928,7 +1932,9 @@ export class SuperAdminService {
         ? dto.productsMode || (dto.branchMode === 'EXISTING_GROUP' ? 'SHARED' : 'EMPTY')
         : 'EMPTY';
 
-    let email: string | null = dto.encargado?.email || null;
+    let email: string | null = dto.encargado?.email
+      ? normalizeUserEmail(dto.encargado.email)
+      : null;
     let plainPassword: string | null = dto.encargado?.password || null;
     let encargadoName: string | null = dto.encargado?.name || `Encargado ${dto.name}`;
     let passwordHash: string | null = null;
@@ -1936,13 +1942,13 @@ export class SuperAdminService {
     if (shouldCreateEncargado) {
       if (!email || !plainPassword) {
         const generated = generateBusinessCredentials(dto.name);
-        email = email || generated.email;
+        email = email || normalizeUserEmail(generated.email);
         plainPassword = plainPassword || generated.password;
+      } else {
+        email = normalizeUserEmail(email);
       }
 
-      const existingUser = await this.prisma.user.findUnique({
-        where: { email },
-      });
+      const existingUser = await findConflictingUserByEmail(this.prisma, email);
 
       if (existingUser) {
         throw new ConflictException(`El correo '${email}' ya está registrado`);

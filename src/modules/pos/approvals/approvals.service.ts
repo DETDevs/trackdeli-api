@@ -8,6 +8,7 @@ import { CreateApprovalDto } from './dto/create-approval.dto';
 import { resolveBranchAccess } from '../../../common/utils/branch-access.util';
 import { resolveUsersPermissionsForBusiness } from '../../../common/utils/user-permissions.util';
 import { PosAction } from '../permissions/permissions.service';
+import { findUserByEmailSafe } from '../../../common/utils/user-email.util';
 
 @Injectable()
 export class ApprovalsService {
@@ -50,16 +51,19 @@ export class ApprovalsService {
       this.throwError('APPROVAL_LOCKED', 'Demasiados intentos fallidos. Intente más tarde.');
     }
 
-    // 346c: Resolver aprobador usando resolveBranchAccess (soporta sucursal local, dueño del grupo y acceso multi-sucursal)
+    // 346c / 431a: Resolver aprobador sin distinguir mayúsculas y evitando cuentas ambiguas
     const cleanApproverEmail = (dto.approverEmail || '').trim();
-    const candidate = cleanApproverEmail
-      ? await this.prisma.user.findFirst({
-          where: {
-            email: { equals: cleanApproverEmail, mode: 'insensitive' },
-            isActive: true,
-          },
-        })
-      : null;
+    let candidate: Awaited<ReturnType<typeof findUserByEmailSafe>>['user'] = null;
+    if (cleanApproverEmail) {
+      const lookup = await findUserByEmailSafe(this.prisma, cleanApproverEmail);
+      if (lookup.ambiguous) {
+        this.logger.warn(
+          `[createToken] WARN correo de aprobador ambiguo (múltiples cuentas): ${maskedEmail}`,
+        );
+      } else if (lookup.user && lookup.user.isActive) {
+        candidate = lookup.user;
+      }
+    }
 
     let approver: typeof candidate = null;
     let approverEffectiveRole: UserRole = UserRole.ENCARGADO;

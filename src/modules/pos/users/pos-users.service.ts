@@ -17,6 +17,10 @@ import {
   resolveBranchAccess,
 } from '../../../common/utils/branch-access.util';
 import {
+  findConflictingUserByEmail,
+  normalizeUserEmail,
+} from '../../../common/utils/user-email.util';
+import {
   computePermissionOverrides,
   getModuleMaxLevel,
   getRolePermissionsTemplate,
@@ -197,10 +201,10 @@ export class PosUsersService {
     const tempPassword = this.generateTempPassword();
     const passwordHash = await bcrypt.hash(tempPassword, 10);
     const pinHash = dto.pin ? await this.validateAndHashPin(businessId, dto.pin) : null;
-    const email = dto.email?.trim().toLowerCase();
+    const email = dto.email ? normalizeUserEmail(dto.email) : undefined;
 
     if (email) {
-      const existing = await this.prisma.user.findUnique({ where: { email } });
+      const existing = await findConflictingUserByEmail(this.prisma, email);
       if (existing) throw new UnprocessableEntityException('El email ya está en uso');
     }
 

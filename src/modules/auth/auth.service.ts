@@ -23,6 +23,11 @@ import {
   ResolvedBranchAccess,
 } from '../../common/utils/branch-access.util';
 import { resolveUserPermissions } from '../../common/utils/user-permissions.util';
+import {
+  findConflictingUserByEmail,
+  findUserByEmailSafe,
+  normalizeUserEmail,
+} from '../../common/utils/user-email.util';
 
 export type { ResolvedBranchAccess };
 
@@ -115,12 +120,16 @@ export class AuthService {
   }
 
   async validateUser(email: string, password: string): Promise<User | null> {
-    const user = await this.prisma.user.findUnique({
-      where: { email },
-    });
+    const trimmedEmail = (email || '').trim();
+    const { user, ambiguous } = await findUserByEmailSafe(this.prisma, email);
+
+    if (ambiguous) {
+      this.logger.warn(`[validateUser] WARN correo ambiguo (múltiples cuentas con distintas mayúsculas): ${trimmedEmail}`);
+      return null;
+    }
 
     if (!user) {
-      this.logger.warn(`[validateUser] WARN usuario no encontrado: ${email}`);
+      this.logger.warn(`[validateUser] WARN usuario no encontrado: ${trimmedEmail}`);
       return null;
     }
 
@@ -1200,22 +1209,27 @@ export class AuthService {
   async socialLogin(dto: SocialLoginDto): Promise<TokenResponseDto> {
     try {
       const decodedToken = await this.firebaseService.verifyIdToken(dto.idToken);
-      const email = decodedToken.email;
+      const rawEmail = decodedToken.email?.trim();
       const name = decodedToken.name || 'Usuario';
 
-      if (!email) {
+      if (!rawEmail) {
         throw new BadRequestException('El token de autenticación no contiene un correo electrónico');
       }
 
-      let user = await this.prisma.user.findUnique({
-        where: { email },
-      });
+      const lookup = await findUserByEmailSafe(this.prisma, rawEmail);
+      if (lookup.ambiguous) {
+        this.logger.warn(`[socialLogin] WARN correo ambiguo (múltiples cuentas con distintas mayúsculas): ${rawEmail}`);
+        throw new UnauthorizedException('No se pudo identificar la cuenta de forma única.');
+      }
+
+      let user = lookup.user;
 
       if (!user) {
+        const normalizedEmail = normalizeUserEmail(rawEmail);
         // Create new user
         user = await this.prisma.user.create({
           data: {
-            email,
+            email: normalizedEmail,
             name,
             authProvider: AuthProvider[dto.provider],
             role: 'REPARTIDOR',
@@ -1223,10 +1237,10 @@ export class AuthService {
             isAvailable: true,
           },
         });
-        this.logger.log(`[socialLogin] OK nuevo usuario: ${email} via ${dto.provider}`);
+        this.logger.log(`[socialLogin] OK nuevo usuario: ${normalizedEmail} via ${dto.provider}`);
       } else {
         // Update provider if it was email (implicit link) or just allow login
-        this.logger.log(`[socialLogin] OK usuario existente: ${email} via ${dto.provider}`);
+        this.logger.log(`[socialLogin] OK usuario existente: ${user.email} via ${dto.provider}`);
       }
 
       const payload: JwtPayload = {
@@ -1302,12 +1316,19 @@ export class AuthService {
         businessId = inviteCodeRecord.businessId;
       }
 
+      const normalizedEmail = normalizeUserEmail(dto.email);
+      const existingByEmail = await findConflictingUserByEmail(this.prisma, normalizedEmail);
+      if (existingByEmail) {
+        this.logger.warn(`[register] WARN email ya existe: ${normalizedEmail}`);
+        throw new ConflictException('El correo electrónico ya está en uso');
+      }
+
       const passwordHash = await bcrypt.hash(dto.password, 10);
 
       const user = await this.prisma.$transaction(async (tx) => {
         const newUser = await tx.user.create({
           data: {
-            email: dto.email,
+            email: normalizedEmail,
             passwordHash,
             name: dto.name,
             phone: dto.phone,
