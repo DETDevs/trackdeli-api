@@ -2507,6 +2507,7 @@ WHERE a."customerId" = c."id"
       await this.ensureUserModulePermissionsSchema();
       await this.ensurePushUsefulAlertsSchema();
       await this.ensurePushUserSchedulesSchema();
+      await this.ensureSupplierReturnsSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10731,6 +10732,271 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 430a - Tablas de horarios por aviso programado sincronizadas (pos_push_user_schedules, pos_push_schedule_deliveries).',
+        );
+      },
+    );
+  }
+
+  /**
+   * 443a - Devoluciones a proveedor:
+   * - Enum StockMovementType += DEVOLUCION_PROVEEDOR
+   * - pos_payable_accounts.returnedAmount DECIMAL(12,2) NOT NULL DEFAULT 0
+   * - Tablas: pos_supplier_return_counters, pos_supplier_returns, pos_supplier_return_items,
+   *   pos_supplier_return_replacements, pos_supplier_return_replacement_items, pos_supplier_credit_applications.
+   * DDL idempotente con withAdvisoryLock(340039).
+   */
+  private async ensureSupplierReturnsSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340039,
+      'ensureSupplierReturnsSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TYPE "StockMovementType" ADD VALUE IF NOT EXISTS 'DEVOLUCION_PROVEEDOR';
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_payable_accounts"
+          ADD COLUMN IF NOT EXISTS "returnedAmount" DECIMAL(12, 2) NOT NULL DEFAULT 0;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_supplier_return_counters" (
+            "businessId" TEXT NOT NULL,
+            "lastNumber" INTEGER NOT NULL DEFAULT 0,
+            CONSTRAINT "pos_supplier_return_counters_pkey" PRIMARY KEY ("businessId")
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_supplier_returns" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "returnNumber" VARCHAR(30) NOT NULL,
+            "purchaseId" TEXT,
+            "supplierId" TEXT NOT NULL,
+            "reason" VARCHAR(30) NOT NULL,
+            "notes" TEXT,
+            "resolution" VARCHAR(30) NOT NULL,
+            "excessResolution" VARCHAR(30),
+            "totalAmount" DECIMAL(12, 2) NOT NULL,
+            "appliedToPayableAmount" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+            "payableAccountId" TEXT,
+            "supplierCreditAmount" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+            "supplierCreditRemaining" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+            "refundAmount" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+            "refundMethod" "PosPaymentMethod",
+            "cashMovementId" TEXT,
+            "replacementStatus" VARCHAR(20),
+            "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+            "returnDate" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "createdById" TEXT NOT NULL,
+            "voidedAt" TIMESTAMP(3),
+            "voidedById" TEXT,
+            "voidReason" VARCHAR(500),
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_supplier_returns_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_supplier_returns_businessId_fkey"
+              FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_returns_purchaseId_fkey"
+              FOREIGN KEY ("purchaseId") REFERENCES "pos_purchases"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_returns_supplierId_fkey"
+              FOREIGN KEY ("supplierId") REFERENCES "pos_suppliers"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_returns_payableAccountId_fkey"
+              FOREIGN KEY ("payableAccountId") REFERENCES "pos_payable_accounts"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_returns_cashMovementId_fkey"
+              FOREIGN KEY ("cashMovementId") REFERENCES "pos_cash_movements"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_returns_createdById_fkey"
+              FOREIGN KEY ("createdById") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_returns_voidedById_fkey"
+              FOREIGN KEY ("voidedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_returnNumber_key"
+          ON "pos_supplier_returns"("businessId", "returnNumber");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_supplier_returns_cashMovementId_key"
+          ON "pos_supplier_returns"("cashMovementId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_returnDate_idx"
+          ON "pos_supplier_returns"("businessId", "returnDate");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_supplierId_idx"
+          ON "pos_supplier_returns"("businessId", "supplierId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_purchaseId_idx"
+          ON "pos_supplier_returns"("businessId", "purchaseId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_status_idx"
+          ON "pos_supplier_returns"("businessId", "status");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_supplier_return_items" (
+            "id" TEXT NOT NULL,
+            "supplierReturnId" TEXT NOT NULL,
+            "purchaseItemId" TEXT,
+            "productId" TEXT NOT NULL,
+            "batchId" TEXT,
+            "batchNumber" VARCHAR(100),
+            "presentationId" TEXT,
+            "presentationName" VARCHAR(100),
+            "conversionFactor" DECIMAL(12, 3) NOT NULL DEFAULT 1,
+            "quantity" DECIMAL(12, 3) NOT NULL,
+            "baseQuantity" DECIMAL(12, 3) NOT NULL,
+            "unitCost" DECIMAL(12, 4) NOT NULL,
+            "baseUnitCost" DECIMAL(12, 4) NOT NULL,
+            "subtotal" DECIMAL(12, 2) NOT NULL,
+            "reason" VARCHAR(30),
+            "notes" VARCHAR(300),
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_supplier_return_items_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_supplier_return_items_supplierReturnId_fkey"
+              FOREIGN KEY ("supplierReturnId") REFERENCES "pos_supplier_returns"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_items_purchaseItemId_fkey"
+              FOREIGN KEY ("purchaseItemId") REFERENCES "pos_purchase_items"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_items_productId_fkey"
+              FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_items_batchId_fkey"
+              FOREIGN KEY ("batchId") REFERENCES "pos_product_batches"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_items_presentationId_fkey"
+              FOREIGN KEY ("presentationId") REFERENCES "pos_product_presentations"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_return_items_supplierReturnId_idx"
+          ON "pos_supplier_return_items"("supplierReturnId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_return_items_purchaseItemId_idx"
+          ON "pos_supplier_return_items"("purchaseItemId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_return_items_productId_idx"
+          ON "pos_supplier_return_items"("productId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_supplier_return_replacements" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "supplierReturnId" TEXT NOT NULL,
+            "receivedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "notes" VARCHAR(500),
+            "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+            "receivedById" TEXT NOT NULL,
+            "voidedAt" TIMESTAMP(3),
+            "voidedById" TEXT,
+            "voidReason" VARCHAR(500),
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_supplier_return_replacements_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_supplier_return_replacements_supplierReturnId_fkey"
+              FOREIGN KEY ("supplierReturnId") REFERENCES "pos_supplier_returns"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_replacements_receivedById_fkey"
+              FOREIGN KEY ("receivedById") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_replacements_voidedById_fkey"
+              FOREIGN KEY ("voidedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_return_replacements_supplierReturnId_idx"
+          ON "pos_supplier_return_replacements"("supplierReturnId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_return_replacements_businessId_receivedAt_idx"
+          ON "pos_supplier_return_replacements"("businessId", "receivedAt");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_supplier_return_replacement_items" (
+            "id" TEXT NOT NULL,
+            "replacementId" TEXT NOT NULL,
+            "returnItemId" TEXT NOT NULL,
+            "productId" TEXT NOT NULL,
+            "batchId" TEXT,
+            "batchNumber" VARCHAR(100),
+            "expiryDate" DATE,
+            "conversionFactor" DECIMAL(12, 3) NOT NULL DEFAULT 1,
+            "quantity" DECIMAL(12, 3) NOT NULL,
+            "baseQuantity" DECIMAL(12, 3) NOT NULL,
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_supplier_return_replacement_items_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_supplier_return_replacement_items_replacementId_fkey"
+              FOREIGN KEY ("replacementId") REFERENCES "pos_supplier_return_replacements"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_replacement_items_returnItemId_fkey"
+              FOREIGN KEY ("returnItemId") REFERENCES "pos_supplier_return_items"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_replacement_items_productId_fkey"
+              FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_return_replacement_items_batchId_fkey"
+              FOREIGN KEY ("batchId") REFERENCES "pos_product_batches"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_return_replacement_items_replacementId_idx"
+          ON "pos_supplier_return_replacement_items"("replacementId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_return_replacement_items_returnItemId_idx"
+          ON "pos_supplier_return_replacement_items"("returnItemId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_supplier_credit_applications" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "supplierReturnId" TEXT NOT NULL,
+            "payableAccountId" TEXT NOT NULL,
+            "supplierId" TEXT NOT NULL,
+            "amount" DECIMAL(12, 2) NOT NULL,
+            "notes" VARCHAR(500),
+            "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+            "appliedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            "appliedById" TEXT NOT NULL,
+            "voidedAt" TIMESTAMP(3),
+            "voidedById" TEXT,
+            "voidReason" VARCHAR(500),
+            "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT "pos_supplier_credit_applications_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_supplier_credit_applications_businessId_fkey"
+              FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_credit_applications_supplierReturnId_fkey"
+              FOREIGN KEY ("supplierReturnId") REFERENCES "pos_supplier_returns"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_credit_applications_payableAccountId_fkey"
+              FOREIGN KEY ("payableAccountId") REFERENCES "pos_payable_accounts"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_credit_applications_supplierId_fkey"
+              FOREIGN KEY ("supplierId") REFERENCES "pos_suppliers"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_credit_applications_appliedById_fkey"
+              FOREIGN KEY ("appliedById") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_supplier_credit_applications_voidedById_fkey"
+              FOREIGN KEY ("voidedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_credit_applications_supplierReturnId_idx"
+          ON "pos_supplier_credit_applications"("supplierReturnId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_credit_applications_payableAccountId_idx"
+          ON "pos_supplier_credit_applications"("payableAccountId");
+        `);
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_supplier_credit_applications_businessId_supplierId_idx"
+          ON "pos_supplier_credit_applications"("businessId", "supplierId");
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 443a - Esquema de devoluciones a proveedor sincronizado (DEVOLUCION_PROVEEDOR, returnedAmount y tablas pos_supplier_returns*).',
         );
       },
     );

@@ -182,6 +182,7 @@ enum StockMovementType {
   GARANTIA
   REPOSICION_GARANTIA
   CORRECCION_COMPRA
+  DEVOLUCION_PROVEEDOR
 }
 
 enum PurchaseStatus {
@@ -524,6 +525,9 @@ model Business {
   // 400a - Permisos por usuario (opt-in por negocio desde Superadmin, apagado por defecto)
   userPermissionsEnabled       Boolean                 @default(false)
   userModulePermissions        UserModulePermission[]
+  // 443a - Devoluciones a proveedor
+  supplierReturns              SupplierReturn[]
+  supplierCreditApplications   SupplierCreditApplication[]
 
   @@index([accountType])
   @@index([lastActivityAt])
@@ -693,6 +697,13 @@ model User {
   // 400a - Excepciones de permisos por módulo y sucursal
   modulePermissions            UserModulePermission[] @relation("UserModulePermissionsTarget")
   modulePermissionsUpdated     UserModulePermission[] @relation("UserModulePermissionsUpdater")
+  // 443a - Devoluciones a proveedor
+  createdSupplierReturns            SupplierReturn[]            @relation("SupplierReturnCreatedBy")
+  voidedSupplierReturns             SupplierReturn[]            @relation("SupplierReturnVoidedBy")
+  receivedSupplierReplacements      SupplierReturnReplacement[] @relation("SupplierReplacementReceivedBy")
+  voidedSupplierReplacements        SupplierReturnReplacement[] @relation("SupplierReplacementVoidedBy")
+  appliedSupplierCredits            SupplierCreditApplication[] @relation("SupplierCreditAppliedBy")
+  voidedSupplierCredits             SupplierCreditApplication[] @relation("SupplierCreditVoidedBy")
 
   @@map("users")
 }
@@ -1197,6 +1208,8 @@ model Supplier {
   warrantyDamagedUnits PosWarrantyDamagedUnit[]
   supplierProductCodes      SupplierProductCode[]
   supplierProductPackagings SupplierProductPackaging[]
+  supplierReturns           SupplierReturn[]
+  supplierCreditApplications SupplierCreditApplication[]
   createdAt  DateTime   @default(now())
   updatedAt  DateTime   @default(now()) @updatedAt
 
@@ -1291,6 +1304,8 @@ model Product {
   warrantyDamagedUnits        PosWarrantyDamagedUnit[]
   supplierProductCodes        SupplierProductCode[]
   supplierProductPackagings   SupplierProductPackaging[]
+  supplierReturnItems         SupplierReturnItem[]
+  supplierReplacementItems    SupplierReturnReplacementItem[]
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -1537,6 +1552,7 @@ model ProductPresentation {
   preorderItems             PosPreorderItem[]
   supplierProductCodes      SupplierProductCode[]
   supplierProductPackagings SupplierProductPackaging[]
+  supplierReturnItems       SupplierReturnItem[]
 
   @@unique([businessId, barcode])
   @@index([businessId, productId, isActive, sortOrder])
@@ -2025,6 +2041,7 @@ model CashMovement {
 
   supplierPayment SupplierPayment?
   expense         Expense?
+  supplierReturn  SupplierReturn?
 
   @@map("pos_cash_movements")
 }
@@ -2073,6 +2090,7 @@ model Purchase {
   revisions     PurchaseRevision[]
   costHistories ProductCostHistory[]
   payableAccount PayableAccount?
+  supplierReturns SupplierReturn[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
@@ -2119,6 +2137,7 @@ model PurchaseItem {
   createdAt        DateTime             @default(now())
 
   batches    ProductBatch[]
+  supplierReturnItems SupplierReturnItem[]
 
   @@index([purchaseId])
   @@index([presentationId])
@@ -2151,13 +2170,16 @@ model PayableAccount {
   supplier       Supplier             @relation(fields: [supplierId], references: [id])
   originalAmount Decimal              @db.Decimal(12, 2)
   balance        Decimal              @db.Decimal(12, 2)
+  returnedAmount Decimal              @default(0) @db.Decimal(12, 2)
   status         PayableAccountStatus @default(PENDING)
   dueDate        DateTime
   notes          String?
   createdAt      DateTime             @default(now())
   updatedAt      DateTime             @updatedAt
 
-  payments       SupplierPayment[]
+  payments                  SupplierPayment[]
+  supplierReturns           SupplierReturn[]
+  supplierCreditApplications SupplierCreditApplication[]
 
   @@index([businessId, status, dueDate])
   @@index([businessId, supplierId])
@@ -3327,6 +3349,8 @@ model ProductBatch {
 
   saleAllocations SaleItemBatch[]
   stockMovements  StockMovement[]
+  supplierReturnItems      SupplierReturnItem[]
+  supplierReplacementItems SupplierReturnReplacementItem[]
 
   @@unique([businessId, productId, batchNumber])
   @@index([businessId, expiryDate])
@@ -4791,4 +4815,157 @@ model UserModulePermission {
   @@unique([userId, businessId])
   @@index([businessId])
   @@map("user_module_permissions")
+}
+
+// 443a - Devoluciones a proveedor
+model SupplierReturn {
+  id                     String            @id @default(uuid())
+  businessId             String
+  business               Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  returnNumber           String            @db.VarChar(30)
+  purchaseId             String?
+  purchase               Purchase?         @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  supplierId             String
+  supplier               Supplier          @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  reason                 String            @db.VarChar(30) // EXPIRING | EXPIRED | DAMAGED | WRONG_ITEM | OTHER
+  notes                  String?           @db.Text
+  resolution             String            @db.VarChar(30) // DEBT_DISCOUNT | SUPPLIER_CREDIT | PENDING_REPLACEMENT | CASH_REFUND
+  excessResolution       String?           @db.VarChar(30) // SUPPLIER_CREDIT | CASH_REFUND
+  totalAmount            Decimal           @db.Decimal(12, 2)
+  appliedToPayableAmount Decimal           @default(0) @db.Decimal(12, 2)
+  payableAccountId       String?
+  payableAccount         PayableAccount?   @relation(fields: [payableAccountId], references: [id], onDelete: SetNull)
+  supplierCreditAmount   Decimal           @default(0) @db.Decimal(12, 2)
+  supplierCreditRemaining Decimal          @default(0) @db.Decimal(12, 2)
+  refundAmount           Decimal           @default(0) @db.Decimal(12, 2)
+  refundMethod           PosPaymentMethod?
+  cashMovementId         String?           @unique
+  cashMovement           CashMovement?     @relation(fields: [cashMovementId], references: [id], onDelete: SetNull)
+  replacementStatus      String?           @db.VarChar(20) // PENDING | PARTIAL | RECEIVED | CANCELLED
+  status                 String            @default("ACTIVE") @db.VarChar(20) // ACTIVE | VOIDED
+  returnDate             DateTime          @default(now())
+  createdById            String
+  createdBy              User              @relation("SupplierReturnCreatedBy", fields: [createdById], references: [id])
+  voidedAt               DateTime?
+  voidedById             String?
+  voidedBy               User?             @relation("SupplierReturnVoidedBy", fields: [voidedById], references: [id], onDelete: SetNull)
+  voidReason             String?           @db.VarChar(500)
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+
+  items              SupplierReturnItem[]
+  replacements       SupplierReturnReplacement[]
+  creditApplications SupplierCreditApplication[]
+
+  @@unique([businessId, returnNumber])
+  @@index([businessId, returnDate])
+  @@index([businessId, supplierId])
+  @@index([businessId, purchaseId])
+  @@index([businessId, status])
+  @@map("pos_supplier_returns")
+}
+
+model SupplierReturnItem {
+  id               String               @id @default(uuid())
+  supplierReturnId String
+  supplierReturn   SupplierReturn       @relation(fields: [supplierReturnId], references: [id], onDelete: Cascade)
+  purchaseItemId   String?
+  purchaseItem     PurchaseItem?        @relation(fields: [purchaseItemId], references: [id], onDelete: SetNull)
+  productId        String
+  product          Product              @relation(fields: [productId], references: [id])
+  batchId          String?
+  batch            ProductBatch?        @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  batchNumber      String?              @db.VarChar(100)
+  presentationId   String?
+  presentation     ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  presentationName String?              @db.VarChar(100)
+  conversionFactor Decimal              @default(1) @db.Decimal(12, 3)
+  quantity         Decimal              @db.Decimal(12, 3)
+  baseQuantity     Decimal              @db.Decimal(12, 3)
+  unitCost         Decimal              @db.Decimal(12, 4)
+  baseUnitCost     Decimal              @db.Decimal(12, 4)
+  subtotal         Decimal              @db.Decimal(12, 2)
+  reason           String?              @db.VarChar(30)
+  notes            String?              @db.VarChar(300)
+  createdAt        DateTime             @default(now())
+
+  replacementItems SupplierReturnReplacementItem[]
+
+  @@index([supplierReturnId])
+  @@index([purchaseItemId])
+  @@index([productId])
+  @@map("pos_supplier_return_items")
+}
+
+model SupplierReturnReplacement {
+  id               String         @id @default(uuid())
+  businessId       String
+  supplierReturnId String
+  supplierReturn   SupplierReturn @relation(fields: [supplierReturnId], references: [id], onDelete: Cascade)
+  receivedAt       DateTime       @default(now())
+  notes            String?        @db.VarChar(500)
+  status           String         @default("ACTIVE") @db.VarChar(20) // ACTIVE | VOIDED
+  receivedById     String
+  receivedBy       User           @relation("SupplierReplacementReceivedBy", fields: [receivedById], references: [id])
+  voidedAt         DateTime?
+  voidedById       String?
+  voidedBy         User?          @relation("SupplierReplacementVoidedBy", fields: [voidedById], references: [id], onDelete: SetNull)
+  voidReason       String?        @db.VarChar(500)
+  createdAt        DateTime       @default(now())
+
+  items SupplierReturnReplacementItem[]
+
+  @@index([supplierReturnId])
+  @@index([businessId, receivedAt])
+  @@map("pos_supplier_return_replacements")
+}
+
+model SupplierReturnReplacementItem {
+  id               String                    @id @default(uuid())
+  replacementId    String
+  replacement      SupplierReturnReplacement @relation(fields: [replacementId], references: [id], onDelete: Cascade)
+  returnItemId     String
+  returnItem       SupplierReturnItem        @relation(fields: [returnItemId], references: [id], onDelete: Restrict)
+  productId        String
+  product          Product                   @relation(fields: [productId], references: [id])
+  batchId          String?
+  batch            ProductBatch?             @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  batchNumber      String?                   @db.VarChar(100)
+  expiryDate       DateTime?                 @db.Date
+  conversionFactor Decimal                   @default(1) @db.Decimal(12, 3)
+  quantity         Decimal                   @db.Decimal(12, 3)
+  baseQuantity     Decimal                   @db.Decimal(12, 3)
+  createdAt        DateTime                  @default(now())
+
+  @@index([replacementId])
+  @@index([returnItemId])
+  @@map("pos_supplier_return_replacement_items")
+}
+
+model SupplierCreditApplication {
+  id               String         @id @default(uuid())
+  businessId       String
+  business         Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  supplierReturnId String
+  supplierReturn   SupplierReturn @relation(fields: [supplierReturnId], references: [id], onDelete: Restrict)
+  payableAccountId String
+  payableAccount   PayableAccount @relation(fields: [payableAccountId], references: [id], onDelete: Restrict)
+  supplierId       String
+  supplier         Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  amount           Decimal        @db.Decimal(12, 2)
+  notes            String?        @db.VarChar(500)
+  status           String         @default("ACTIVE") @db.VarChar(20) // ACTIVE | VOIDED
+  appliedAt        DateTime       @default(now())
+  appliedById      String
+  appliedBy        User           @relation("SupplierCreditAppliedBy", fields: [appliedById], references: [id])
+  voidedAt         DateTime?
+  voidedById       String?
+  voidedBy         User?          @relation("SupplierCreditVoidedBy", fields: [voidedById], references: [id], onDelete: SetNull)
+  voidReason       String?        @db.VarChar(500)
+  createdAt        DateTime       @default(now())
+
+  @@index([supplierReturnId])
+  @@index([payableAccountId])
+  @@index([businessId, supplierId])
+  @@map("pos_supplier_credit_applications")
 }

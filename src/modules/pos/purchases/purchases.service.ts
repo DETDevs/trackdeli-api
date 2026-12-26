@@ -2810,6 +2810,38 @@ export class PurchasesService {
           });
         }
 
+        // 443a: Bloquear corrección si la compra tiene devoluciones a proveedor o créditos aplicados activos
+        const activeReturnsCount = await tx.supplierReturn.count({
+          where: { purchaseId: id, businessId, status: 'ACTIVE' },
+        });
+        if (activeReturnsCount > 0) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'PURCHASE_HAS_ACTIVE_RETURNS',
+            message:
+              'No podés corregir esta compra porque tiene devoluciones al proveedor activas. Anulá las devoluciones primero.',
+          });
+        }
+        if (purchase.payableAccount) {
+          const activeCreditAppsCount = await tx.supplierCreditApplication.count({
+            where: {
+              payableAccountId: purchase.payableAccount.id,
+              businessId,
+              status: 'ACTIVE',
+            },
+          });
+          if (activeCreditAppsCount > 0) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'PURCHASE_HAS_ACTIVE_CREDIT_APPLICATIONS',
+              message:
+                'No podés corregir esta compra porque su cuenta por pagar tiene saldos a favor aplicados. Anulá esas aplicaciones primero.',
+            });
+          }
+        }
+
         // 2. Validar que condición de pago y anticipo no cambien
         const isCredit = Boolean(purchase.payableAccount);
         const currentCondition = isCredit ? 'CREDITO' : 'CONTADO';
@@ -4163,6 +4195,20 @@ export class PurchasesService {
         });
       }
 
+      // 443a: Bloquear anulación si la compra tiene devoluciones a proveedor activas
+      const activeReturnsCount = await tx.supplierReturn.count({
+        where: { purchaseId: id, businessId, status: 'ACTIVE' },
+      });
+      if (activeReturnsCount > 0) {
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'PURCHASE_HAS_ACTIVE_RETURNS',
+          message:
+            'No podés anular esta compra porque tiene devoluciones al proveedor activas. Anulá las devoluciones primero.',
+        });
+      }
+
       // Check if purchase has an associated payable account
       const payable = await tx.payableAccount.findUnique({
         where: { purchaseId: id },
@@ -4180,6 +4226,19 @@ export class PurchasesService {
             error: 'Unprocessable Entity',
             code: 'PURCHASE_HAS_ACTIVE_PAYMENTS',
             message: 'No se puede anular una compra con abonos activos en cuentas por pagar. Anule los abonos primero.',
+          });
+        }
+
+        const activeCreditAppsCount = await tx.supplierCreditApplication.count({
+          where: { payableAccountId: payable.id, businessId, status: 'ACTIVE' },
+        });
+        if (activeCreditAppsCount > 0) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'PURCHASE_HAS_ACTIVE_CREDIT_APPLICATIONS',
+            message:
+              'No podés anular esta compra porque su cuenta por pagar tiene saldos a favor aplicados. Anulá esas aplicaciones primero.',
           });
         }
 
@@ -4561,16 +4620,42 @@ export class PurchasesService {
         };
       }),
       payableAccount: purchase.payableAccount
-        ? {
-            ...purchase.payableAccount,
-            originalAmount: Number(new Prisma.Decimal(purchase.payableAccount.originalAmount != null ? purchase.payableAccount.originalAmount.toString() : 0).toDecimalPlaces(2)),
-            balance: Number(new Prisma.Decimal(purchase.payableAccount.balance != null ? purchase.payableAccount.balance.toString() : 0).toDecimalPlaces(2)),
-            payments: (purchase.payableAccount.payments || []).map((p: any) => ({
-              ...p,
-              amount: Number(new Prisma.Decimal(p.amount != null ? p.amount.toString() : 0).toDecimalPlaces(2)),
-              paidBy: p.paidByUser,
-            })),
-          }
+        ? (() => {
+            const orig = Number(
+              new Prisma.Decimal(
+                purchase.payableAccount.originalAmount != null
+                  ? purchase.payableAccount.originalAmount.toString()
+                  : 0,
+              ).toDecimalPlaces(2),
+            );
+            const ret = Number(
+              new Prisma.Decimal(
+                purchase.payableAccount.returnedAmount != null
+                  ? purchase.payableAccount.returnedAmount.toString()
+                  : 0,
+              ).toDecimalPlaces(2),
+            );
+            return {
+              ...purchase.payableAccount,
+              originalAmount: orig,
+              returnedAmount: ret,
+              grossOriginalAmount: Math.round((orig + ret) * 100) / 100,
+              balance: Number(
+                new Prisma.Decimal(
+                  purchase.payableAccount.balance != null
+                    ? purchase.payableAccount.balance.toString()
+                    : 0,
+                ).toDecimalPlaces(2),
+              ),
+              payments: (purchase.payableAccount.payments || []).map((p: any) => ({
+                ...p,
+                amount: Number(
+                  new Prisma.Decimal(p.amount != null ? p.amount.toString() : 0).toDecimalPlaces(2),
+                ),
+                paidBy: p.paidByUser,
+              })),
+            };
+          })()
         : null,
     };
   }

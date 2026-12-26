@@ -24,6 +24,7 @@ import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { resolveBusinessId } from '../pos.utils';
 import { IdempotencyInterceptor } from '../idempotency/idempotency.interceptor';
 import { PurchasesService } from './purchases.service';
+import { SupplierReturnsService } from './supplier-returns.service';
 import { CreatePurchaseDto } from './dto/create-purchase.dto';
 import { VoidPurchaseDto } from './dto/void-purchase.dto';
 import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
@@ -43,6 +44,7 @@ export class PurchasesController {
   constructor(
     private readonly service: PurchasesService,
     private readonly invoiceScanService: InvoiceScanService,
+    private readonly supplierReturnsService: SupplierReturnsService,
   ) {}
 
   @Get()
@@ -143,6 +145,19 @@ export class PurchasesController {
     @Query('businessId') qBid?: string,
   ) {
     return this.service.getRevisions(id, resolveBusinessId(user, qBid));
+  }
+
+  @Get(':id/returnable-items')
+  @RequirePermission('purchases', 'VIEW')
+  getReturnableItems(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.supplierReturnsService.getReturnableItemsForPurchase(
+      id,
+      resolveBusinessId(user, qBid),
+    );
   }
 
   @Put(':id')
