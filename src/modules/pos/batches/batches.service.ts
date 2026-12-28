@@ -1620,6 +1620,7 @@ export class BatchesService {
     let totalAdjusted = 0;
     let totalRegularized = 0;
     let totalPurchaseCorrections = 0;
+    let totalSupplierReturns = 0;
 
     for (const m of movements) {
       const mq = Number(m.quantity);
@@ -1627,6 +1628,8 @@ export class BatchesService {
         totalReturned += mq;
       } else if (m.type === StockMovementType.CORRECCION_COMPRA) {
         totalPurchaseCorrections += mq;
+      } else if (m.type === StockMovementType.DEVOLUCION_PROVEEDOR) {
+        totalSupplierReturns += mq;
       } else if (m.type === StockMovementType.REGULARIZACION) {
         totalRegularized += mq;
         // Excluir REGULARIZACION de totalAdjusted cuando el stock del producto no cambió
@@ -1647,6 +1650,7 @@ export class BatchesService {
     totalAdjusted = round3(totalAdjusted);
     totalRegularized = round3(totalRegularized);
     totalPurchaseCorrections = round3(totalPurchaseCorrections);
+    totalSupplierReturns = round3(totalSupplierReturns);
 
     const currentBalance = round3(Number(batch.quantity));
 
@@ -1655,14 +1659,27 @@ export class BatchesService {
           Number(batch.purchaseItem.quantity) *
             Number((batch.purchaseItem as any).conversionFactor ?? 1),
         )
-      : round3(currentBalance + totalSold - totalReturned + totalExpired - totalAdjusted);
+      : round3(
+          currentBalance +
+            totalSold -
+            totalReturned +
+            totalExpired -
+            totalAdjusted -
+            totalSupplierReturns,
+        );
 
     if (totalReceived < 0) {
       totalReceived = currentBalance;
     }
 
     const balanceDiff = round3(
-      currentBalance - (totalReceived - totalSold + totalReturned - totalExpired + totalAdjusted),
+      currentBalance -
+        (totalReceived -
+          totalSold +
+          totalReturned -
+          totalExpired +
+          totalAdjusted +
+          totalSupplierReturns),
     );
     if (balanceDiff !== 0) {
       totalReceived = round3(totalReceived + balanceDiff);

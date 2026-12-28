@@ -94,6 +94,8 @@ export class CashRegisterController {
       shiftId: current?.id ?? null,
       openedAt: current?.openedAt ?? null,
       cashierName: current?.cashier?.name ?? current?.openedBy?.name ?? null,
+      openHours: current ? (current.openHours ?? 0) : null,
+      isStale: current ? Boolean(current.isStale) : false,
       shift: current,
       otherOpenWebRegisters: Array.isArray(current?.otherOpenWebRegisters) ? current.otherOpenWebRegisters : [],
     };

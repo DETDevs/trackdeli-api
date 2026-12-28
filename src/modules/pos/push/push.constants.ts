@@ -14,6 +14,7 @@ export enum PushCategory {
   AVISO_NEXOL = 'AVISO_NEXOL',
   PEDIDO_PREVENTA_NUEVO = 'PEDIDO_PREVENTA_NUEVO',
   VENTA_GRANDE = 'VENTA_GRANDE',
+  CAJA_SIN_CERRAR = 'CAJA_SIN_CERRAR',
 }
 
 export const ALL_PUSH_CATEGORIES: PushCategory[] = Object.values(PushCategory);
@@ -52,6 +53,7 @@ export const SCHEDULED_ALERT_KEYS = [
   'CREDIT_DUE_TOMORROW',
   'PAYABLE_DUE_SOON',
   'DAILY_SUMMARY',
+  'STALE_CASH_REGISTER',
 ] as const;
 
 export type ScheduledAlertKey = (typeof SCHEDULED_ALERT_KEYS)[number];
@@ -144,6 +146,14 @@ export const DEFAULT_SCHEDULED_ALERTS: ReadonlyArray<ScheduledAlertDefaultConfig
     frequency: 'DAILY',
     daysOfWeek: [1, 2, 3, 4, 5, 6, 7],
     timeOfDay: '20:00',
+    usesMilestones: false,
+  },
+  {
+    key: 'STALE_CASH_REGISTER',
+    category: PushCategory.CAJA_SIN_CERRAR,
+    frequency: 'DAILY',
+    daysOfWeek: [1, 2, 3, 4, 5, 6, 7],
+    timeOfDay: '10:00',
     usesMilestones: false,
   },
 ];

@@ -108,6 +108,8 @@ export class PayablesService {
     const formattedItems = items.map((acc) => {
       const { daysToDue, isOverdue } = this.calculateDueMetrics(acc);
       const originalAmount = Number(acc.originalAmount);
+      const returnedAmount = Number((acc as any).returnedAmount ?? 0);
+      const grossOriginalAmount = Math.round((originalAmount + returnedAmount) * 100) / 100;
       const balance = Number(acc.balance);
       const paidAmount = Math.round((originalAmount - balance) * 100) / 100;
 
@@ -119,6 +121,8 @@ export class PayablesService {
         purchaseDate: acc.purchase.purchaseDate,
         dueDate: acc.dueDate,
         originalAmount,
+        returnedAmount,
+        grossOriginalAmount,
         paidAmount,
         balance,
         status: acc.status,
@@ -204,6 +208,14 @@ export class PayablesService {
             voidedBy: { select: { id: true, name: true, email: true } },
           },
         },
+        supplierCreditApplications: {
+          orderBy: { appliedAt: 'desc' },
+          include: {
+            supplierReturn: { select: { id: true, returnNumber: true } },
+            appliedBy: { select: { id: true, name: true, email: true } },
+            voidedBy: { select: { id: true, name: true, email: true } },
+          },
+        },
       },
     });
 
@@ -218,6 +230,8 @@ export class PayablesService {
 
     const { daysToDue, isOverdue } = this.calculateDueMetrics(account);
     const originalAmount = Number(account.originalAmount);
+    const returnedAmount = Number((account as any).returnedAmount ?? 0);
+    const grossOriginalAmount = Math.round((originalAmount + returnedAmount) * 100) / 100;
     const balance = Number(account.balance);
     const paidAmount = Math.round((originalAmount - balance) * 100) / 100;
 
@@ -239,6 +253,8 @@ export class PayablesService {
       purchaseDate: account.purchase.purchaseDate,
       dueDate: account.dueDate,
       originalAmount,
+      returnedAmount,
+      grossOriginalAmount,
       paidAmount,
       balance,
       status: account.status,
@@ -260,6 +276,19 @@ export class PayablesService {
         voidedBy: p.voidedBy,
         hasCashMovement: Boolean(p.cashMovementId),
         createdAt: p.createdAt,
+      })),
+      creditApplications: (account.supplierCreditApplications || []).map((app) => ({
+        id: app.id,
+        supplierReturnId: app.supplierReturnId,
+        returnNumber: app.supplierReturn?.returnNumber ?? null,
+        amount: Number(app.amount),
+        notes: app.notes,
+        status: app.status,
+        appliedAt: app.appliedAt,
+        appliedBy: app.appliedBy,
+        voidedAt: app.voidedAt,
+        voidedBy: app.voidedBy,
+        voidReason: app.voidReason,
       })),
     };
   }

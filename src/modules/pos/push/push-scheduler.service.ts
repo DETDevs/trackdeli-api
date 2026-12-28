@@ -44,6 +44,7 @@ import {
   ScheduledAlertKey,
 } from './push.constants';
 import { withDedicatedTryAdvisoryLock } from '../../../common/utils/advisory-lock.util';
+import { computeCashRegisterStaleInfo } from '../cash-register/cash-register-platform.util';
 import { PushService } from './push.service';
 
 export interface SchedulerRunSummary {
@@ -126,6 +127,15 @@ interface DailySummaryBusinessData {
   businessName: string;
   totalSales: number;
   totalRevenue: number;
+}
+
+interface StaleCashShiftItem {
+  id: string;
+  businessId: string;
+  businessName: string;
+  openedAt: Date;
+  deviceName: string | null;
+  cashierName: string | null;
 }
 
 interface UserScheduleDbRow {
@@ -582,6 +592,7 @@ export class PushSchedulerService {
       async () => {
         const activeSlots = prevSlot ? [currentSlot, prevSlot] : [currentSlot];
         const includesDefaultMorning = activeSlots.includes('08:00');
+        const includesDefaultStaleCash = activeSlots.includes('10:00');
         const includesDefaultEvening = activeSlots.includes('20:00');
 
         // 1) Consulta liviana: detectar si hay horarios personalizados en este slot (o el anterior por recuperación)
@@ -605,8 +616,12 @@ export class PushSchedulerService {
         const hasCustomMorningTypeInSlot = eligibleCustomRows.some((r) =>
           MORNING_SCHEDULE_KEY_SET.has(r.scheduleKey as ScheduledAlertKey),
         );
+        const hasCustomStaleCashInSlot = eligibleCustomRows.some(
+          (r) => r.scheduleKey === 'STALE_CASH_REGISTER',
+        );
         const hasAnyWork =
           includesDefaultMorning ||
+          includesDefaultStaleCash ||
           includesDefaultEvening ||
           eligibleCustomRows.length > 0;
 
@@ -634,7 +649,12 @@ export class PushSchedulerService {
 
         // 3) Determinar qué negocios hay que procesar en este slot (eficiencia)
         let scopedBusinessIds: string[] | undefined = targetBusinessIds;
-        if (!scopedBusinessIds && !includesDefaultMorning && !includesDefaultEvening) {
+        if (
+          !scopedBusinessIds &&
+          !includesDefaultMorning &&
+          !includesDefaultStaleCash &&
+          !includesDefaultEvening
+        ) {
           const customUserIds = Array.from(
             new Set(eligibleCustomRows.map((r) => r.userId)),
           );
@@ -645,8 +665,11 @@ export class PushSchedulerService {
 
         const needFullReconciliation =
           includesDefaultMorning || hasCustomMorningTypeInSlot;
+        const needStaleCashCheck =
+          includesDefaultStaleCash || hasCustomStaleCashInSlot;
 
         const snapshotsByBusiness = new Map<string, BusinessMorningSnapshot>();
+        const staleShiftsByBusiness = new Map<string, StaleCashShiftItem[]>();
         const businessMetaById = new Map<
           string,
           {
@@ -696,6 +719,18 @@ export class PushSchedulerService {
               }
             }
 
+            if (needStaleCashCheck && businessMetaById.has(businessId)) {
+              const meta = businessMetaById.get(businessId)!;
+              const staleShifts = await this.findStaleOpenShiftsForBusiness(
+                businessId,
+                meta.businessName,
+                referenceDate,
+              );
+              if (staleShifts.length > 0) {
+                staleShiftsByBusiness.set(businessId, staleShifts);
+              }
+            }
+
             // Aviso obligatorio de suscripción a 3 días (CUENTA_DISPOSITIVO) una vez en la mañana
             if (ranDailyMaintenanceNow) {
               await this.checkSubscriptionDueIn3Days(businessId, referenceDate, summary);
@@ -710,11 +745,12 @@ export class PushSchedulerService {
           return summary;
         }
 
-        // 4) Evaluar por persona y despachar a lo sumo 1 aviso consolidado por persona en este slot
+        // 4) Evaluar por persona y despachar avisos programados en este slot
         const { usersNotified, consumedDeferredIds } =
           await this.dispatchScheduledDigestsForSlot({
             businessMetaById,
             snapshotsByBusiness,
+            staleShiftsByBusiness,
             referenceDate,
             todayManagua,
             currentSlot,
@@ -738,7 +774,12 @@ export class PushSchedulerService {
           }
         }
 
-        if (summary.usersNotified > 0 || includesDefaultMorning || includesDefaultEvening) {
+        if (
+          summary.usersNotified > 0 ||
+          includesDefaultMorning ||
+          includesDefaultStaleCash ||
+          includesDefaultEvening
+        ) {
           this.logger.log(
             `[PushSchedulerService] Tick ${todayManagua} ${currentSlot} completado: negocios=${summary.businessesProcessed}, personas=${summary.usersNotified}, reconciliación=${summary.reconcileDurationMs}ms, errores=${summary.errors}`,
           );
@@ -1195,6 +1236,67 @@ export class PushSchedulerService {
   }
 
   /**
+   * 449a: Busca turnos OPEN de un negocio que superan las 24 h (misma función que isStale).
+   * Excluye negocios suspendidos o bloqueados por cobro/membresía vencida.
+   */
+  private async findStaleOpenShiftsForBusiness(
+    businessId: string,
+    businessName: string,
+    referenceDate: Date,
+  ): Promise<StaleCashShiftItem[]> {
+    const openShifts = await this.prisma.cashRegister.findMany({
+      where: {
+        businessId,
+        status: 'OPEN',
+      },
+      select: {
+        id: true,
+        openedAt: true,
+        deviceName: true,
+        cashier: { select: { name: true } },
+      },
+      orderBy: { openedAt: 'asc' },
+    });
+
+    const stale = openShifts.filter(
+      (s) =>
+        computeCashRegisterStaleInfo(s.openedAt, {
+          status: 'OPEN',
+          now: referenceDate,
+        }).isStale,
+    );
+    if (stale.length === 0) {
+      return [];
+    }
+
+    const coverage = await resolveBusinessCoverage(
+      this.prisma,
+      businessId,
+      referenceDate,
+    );
+    if (coverage.isCommercialBlocked || !coverage.isCovered) {
+      return [];
+    }
+
+    return stale.map((s) => ({
+      id: s.id,
+      businessId,
+      businessName,
+      openedAt: s.openedAt,
+      deviceName: s.deviceName ?? null,
+      cashierName: s.cashier?.name ?? null,
+    }));
+  }
+
+  private formatManaguaDayMonth(date: Date): string {
+    const ymd = formatDateInTimezone(date, DEFAULT_BUSINESS_TIMEZONE);
+    const [, mmStr, ddStr] = ymd.split('-');
+    const day = Number(ddStr);
+    const monthName = SPANISH_MONTHS[Number(mmStr) - 1] || '';
+    return `${day} de ${monthName}`;
+  }
+
+  /**
    * 430a: Evalúa todos los avisos programados que coinciden con el slot actual (o el anterior en recuperación),
    * agrupa en un solo aviso por persona si varios coinciden en la misma hora, y respeta horario silencioso (#2)
    * y entregas previas (#3) sin duplicar ni generar ráfagas al publicar.
@@ -1210,6 +1312,7 @@ export class PushSchedulerService {
       }
     >;
     snapshotsByBusiness: Map<string, BusinessMorningSnapshot>;
+    staleShiftsByBusiness: Map<string, StaleCashShiftItem[]>;
     referenceDate: Date;
     todayManagua: string;
     currentSlot: string;
@@ -1220,6 +1323,7 @@ export class PushSchedulerService {
     const {
       businessMetaById,
       snapshotsByBusiness,
+      staleShiftsByBusiness,
       referenceDate,
       todayManagua,
       currentSlot,
@@ -1611,10 +1715,15 @@ export class PushSchedulerService {
         userId,
         PushCategory.RESUMEN_DIA,
       );
+      const wantStaleCash = isCategoryEnabledForUser(
+        userId,
+        PushCategory.CAJA_SIN_CERRAR,
+      );
 
       const memo = new Map<string, boolean>();
       const triggeredScheduleKeys = new Set<ScheduledAlertKey>();
       let includedDeferredForUser = false;
+      let userWasNotified = false;
 
       const schedOutOfStock = scheduleMap.get('OUT_OF_STOCK');
       const schedLowStock = scheduleMap.get('LOW_STOCK');
@@ -1624,6 +1733,7 @@ export class PushSchedulerService {
       const schedCreditTomorrow = scheduleMap.get('CREDIT_DUE_TOMORROW');
       const schedPayableSoon = scheduleMap.get('PAYABLE_DUE_SOON');
       const schedDailySummary = scheduleMap.get('DAILY_SUMMARY');
+      const schedStaleCash = scheduleMap.get('STALE_CASH_REGISTER');
 
       const outOfStockDays = new Set(schedOutOfStock?.daysOfWeek || []);
       const lowStockDays = new Set(schedLowStock?.daysOfWeek || []);
@@ -1633,6 +1743,111 @@ export class PushSchedulerService {
       const creditTomorrowDays = new Set(schedCreditTomorrow?.daysOfWeek || []);
       const payableSoonDays = new Set(schedPayableSoon?.daysOfWeek || []);
       const dailySummaryDays = new Set(schedDailySummary?.daysOfWeek || []);
+      const staleCashDays = new Set(schedStaleCash?.daysOfWeek || []);
+
+      // 449a: Aviso independiente de caja sin cerrar (> 24 h), máximo 1 por persona al día,
+      // separado del resumen de stock/créditos. Solo cuenta negocios donde la persona tiene permiso de caja.
+      const staleCashDue =
+        activeKeySet.has('STALE_CASH_REGISTER') &&
+        wantStaleCash &&
+        schedStaleCash != null &&
+        this.isNonPersistentKeyDueToday(
+          todayManagua,
+          schedStaleCash.frequency,
+          staleCashDays,
+          lastPriorDateMap.get(`${userId}:STALE_CASH_REGISTER`),
+        );
+
+      if (staleCashDue) {
+        const userStaleShifts: StaleCashShiftItem[] = [];
+        const staleBranchIds = new Set<string>();
+        for (const bid of candidateBranchIds) {
+          const meta = businessMetaById.get(bid);
+          if (!meta) continue;
+          const isOwnerOfBranch = access.ownerBranches.has(bid);
+          if (
+            !isModuleAllowed(
+              userId,
+              bid,
+              meta.userPermissionsEnabled,
+              isOwnerOfBranch,
+              'cash_register',
+            )
+          ) {
+            continue;
+          }
+          const branchStale = staleShiftsByBusiness.get(bid);
+          if (branchStale && branchStale.length > 0) {
+            staleBranchIds.add(bid);
+            userStaleShifts.push(...branchStale);
+          }
+        }
+
+        if (userStaleShifts.length > 0) {
+          userStaleShifts.sort(
+            (a, b) => a.openedAt.getTime() - b.openedAt.getTime(),
+          );
+          const claimedStale = await this.prisma.$executeRaw`
+            INSERT INTO "pos_push_schedule_deliveries" (
+              "id", "userId", "scheduleKey", "dateManagua", "slotTime", "sentAt"
+            ) VALUES (
+              ${crypto.randomUUID()}, ${userId}, 'STALE_CASH_REGISTER',
+              ${todayManagua}, ${currentSlot}, ${referenceDate}
+            )
+            ON CONFLICT ("userId", "scheduleKey", "dateManagua") DO NOTHING
+          `;
+
+          if (Number(claimedStale) > 0) {
+            const oldest = userStaleShifts[0];
+            const oldestDateStr = this.formatManaguaDayMonth(oldest.openedAt);
+            const totalShifts = userStaleShifts.length;
+            const branchesCount = staleBranchIds.size;
+
+            let title: string;
+            let body: string;
+            if (totalShifts === 1) {
+              const label =
+                oldest.deviceName?.trim() ||
+                oldest.cashierName?.trim() ||
+                'Una caja';
+              title = 'Caja sin cerrar';
+              body = `Caja sin cerrar: ${label} está abierta desde el ${oldestDateStr}.`;
+            } else if (branchesCount === 1) {
+              title = 'Cajas sin cerrar';
+              body = `Tenés ${totalShifts} cajas sin cerrar. La más antigua es del ${oldestDateStr}.`;
+            } else {
+              title = 'Cajas sin cerrar';
+              body = `Tenés ${totalShifts} cajas sin cerrar en ${branchesCount} sucursales. La más antigua es del ${oldestDateStr}.`;
+            }
+
+            const isMultiBranchStale = branchesCount > 1;
+            const staleRes = await this.pushService.send({
+              businessId: oldest.businessId,
+              userIds: [userId],
+              category: PushCategory.CAJA_SIN_CERRAR,
+              title,
+              body,
+              data: {
+                category: PushCategory.CAJA_SIN_CERRAR,
+                screen: 'cash',
+                id: todayManagua,
+                scope: isMultiBranchStale ? 'all' : 'branch',
+              },
+              dedupeKey: `stale_cash:${userId}:${todayManagua}`,
+              dedupeWindowMinutes: 1440,
+              skipBranchTitlePrefix: isMultiBranchStale,
+              skipCategoryPreferenceCheck: true,
+              ignoreQuietHours: schedStaleCash.isCustom === true,
+              referenceDate,
+              ...(isMultiBranchStale && hasV2Token
+                ? { minChannelVersion: PUSH_CHANNEL_VERSION_V2 }
+                : {}),
+            });
+            this.trackResult(summary, PushCategory.CAJA_SIN_CERRAR, staleRes);
+            userWasNotified = true;
+          }
+        }
+      }
 
       const creditTomorrowDue =
         activeKeySet.has('CREDIT_DUE_TOMORROW') &&
@@ -1919,6 +2134,7 @@ export class PushSchedulerService {
       }
 
       if (triggeredScheduleKeys.size === 0 && !includedDeferredForUser) {
+        if (userWasNotified) usersNotified++;
         continue;
       }
 
@@ -1956,6 +2172,7 @@ export class PushSchedulerService {
         newlyClaimedCount += Number(inserted) || 0;
       }
       if (newlyClaimedCount === 0) {
+        if (userWasNotified) usersNotified++;
         continue;
       }
 

@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { PurchasesController } from './purchases.controller';
 import { PurchasesService } from './purchases.service';
+import { SupplierReturnsController } from './supplier-returns.controller';
+import { SupplierReturnsService } from './supplier-returns.service';
 import { PrismaModule } from '../../../prisma/prisma.module';
 import { PoliciesModule } from '../policies/policies.module';
 import { AuditModule } from '../audit/audit.module';
@@ -22,13 +24,14 @@ import { ClaudeInvoiceReader } from './ai/claude-invoice.reader';
     BatchesModule,
     SharedCatalogModule,
   ],
-  controllers: [PurchasesController],
+  controllers: [PurchasesController, SupplierReturnsController],
   providers: [
     PurchasesService,
+    SupplierReturnsService,
     InvoiceScanService,
     GeminiInvoiceReader,
     ClaudeInvoiceReader,
   ],
-  exports: [PurchasesService],
+  exports: [PurchasesService, SupplierReturnsService],
 })
 export class PurchasesModule {}

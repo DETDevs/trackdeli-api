@@ -74,6 +74,7 @@ const PUSH_CATEGORY_REQUIRED_MODULE: Partial<Record<PushCategory, UserPermission
   [PushCategory.STOCK_BAJO]: 'inventory',
   [PushCategory.POR_VENCER]: 'inventory',
   [PushCategory.CAJA_DESCUADRE]: 'cash_register',
+  [PushCategory.CAJA_SIN_CERRAR]: 'cash_register',
   [PushCategory.VENTA_ANULADA]: 'pos',
   [PushCategory.RESUMEN_DIA]: 'reports',
   [PushCategory.CREDITO_POR_VENCER]: 'customers_credit',

@@ -16,6 +16,7 @@ import { PushCategory } from '../push/push.constants';
 import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
 import { parsePresaleReservedComponents } from '../../../common/utils/recipe.util';
 import {
+  computeCashRegisterStaleInfo,
   isWebClientPlatform,
   NON_WEB_REGISTER_SOURCE_WHERE,
 } from './cash-register-platform.util';
@@ -283,6 +284,10 @@ export class CashRegisterService {
 
     const isClosed = register.status === 'CLOSED' || !!register.closedAt;
     const closedBy = isClosed ? cashierInfo : null;
+    const staleInfo = computeCashRegisterStaleInfo(register.openedAt, {
+      status: register.status,
+      closedAt: register.closedAt,
+    });
 
     const initialAmount = Number(decInitialAmount.toDecimalPlaces(2));
     const expectedCash = Number(expectedCashDec.toDecimalPlaces(2));
@@ -388,6 +393,8 @@ export class CashRegisterService {
       deviceId: register.deviceId ?? null,
       deviceName: register.deviceName ?? null,
       registerSource: register.registerSource || 'DESKTOP',
+      openHours: staleInfo.openHours,
+      isStale: staleInfo.isStale,
     };
   }
 
@@ -396,16 +403,26 @@ export class CashRegisterService {
   }
 
   private formatOtherOpenWebRegisters(registers: any[]) {
-    return (registers || []).map((r) => ({
-      id: r.id,
-      openedAt: r.openedAt,
-      openingCash: Number(
-        new Prisma.Decimal(r.openingCash != null ? r.openingCash.toString() : 0).toDecimalPlaces(2),
-      ),
-      deviceName: r.deviceName ?? null,
-      registerSource: r.registerSource || 'WEB',
-      salesCount: r._count?.sales ?? (Array.isArray(r.sales) ? r.sales.length : 0),
-    }));
+    const now = new Date();
+    return (registers || []).map((r) => {
+      const staleInfo = computeCashRegisterStaleInfo(r.openedAt, {
+        status: r.status || 'OPEN',
+        closedAt: r.closedAt,
+        now,
+      });
+      return {
+        id: r.id,
+        openedAt: r.openedAt,
+        openingCash: Number(
+          new Prisma.Decimal(r.openingCash != null ? r.openingCash.toString() : 0).toDecimalPlaces(2),
+        ),
+        deviceName: r.deviceName ?? null,
+        registerSource: r.registerSource || 'WEB',
+        salesCount: r._count?.sales ?? (Array.isArray(r.sales) ? r.sales.length : 0),
+        openHours: staleInfo.openHours,
+        isStale: staleInfo.isStale,
+      };
+    });
   }
 
   private resolveRegisterSource(clientPlatform?: string | null, deviceCategory?: string | null): 'WEB' | 'DESKTOP' | 'MOBILE' {
@@ -513,6 +530,18 @@ export class CashRegisterService {
         deviceId: reg.deviceId ?? null,
         deviceName: reg.deviceName ?? null,
         registerSource: reg.registerSource || 'DESKTOP',
+        openHours:
+          reg.openHours ??
+          computeCashRegisterStaleInfo(reg.openedAt, {
+            status: reg.status,
+            closedAt: reg.closedAt,
+          }).openHours,
+        isStale:
+          reg.isStale ??
+          computeCashRegisterStaleInfo(reg.openedAt, {
+            status: reg.status,
+            closedAt: reg.closedAt,
+          }).isStale,
         ...(reg.alreadyOpen !== undefined ? { alreadyOpen: Boolean(reg.alreadyOpen) } : {}),
         ...(Array.isArray(reg.otherOpenWebRegisters)
           ? { otherOpenWebRegisters: reg.otherOpenWebRegisters }
@@ -1074,21 +1103,36 @@ export class CashRegisterService {
     }
 
     const policies = await this.policiesService.get(businessId);
-    let closingCashDec = new Prisma.Decimal(0);
 
     const denominations = dto.denominations || dto.counted?.denominations || null;
     const countMode = dto.countMode || dto.counted?.countMode || (denominations?.length ? 'DENOMINATIONS' : 'TOTAL');
 
+    let closingCashRawDec: Prisma.Decimal | null = null;
     if (typeof (dto as any).counted === 'number') {
-      closingCashDec = new Prisma.Decimal((dto as any).counted);
-    } else if (dto.counted && dto.counted.CASH !== undefined) {
-      closingCashDec = new Prisma.Decimal(dto.counted.CASH);
-    } else if (dto.closingCash !== undefined || dto.actualAmount !== undefined || dto.amount !== undefined) {
-      closingCashDec = new Prisma.Decimal(dto.closingCash ?? dto.actualAmount ?? dto.amount ?? 0);
+      closingCashRawDec = new Prisma.Decimal((dto as any).counted);
+    } else if (dto.counted && dto.counted.CASH !== undefined && dto.counted.CASH !== null) {
+      closingCashRawDec = new Prisma.Decimal(dto.counted.CASH);
+    } else if (
+      (dto.closingCash !== undefined && dto.closingCash !== null) ||
+      (dto.actualAmount !== undefined && dto.actualAmount !== null) ||
+      (dto.amount !== undefined && dto.amount !== null)
+    ) {
+      closingCashRawDec = new Prisma.Decimal(dto.closingCash ?? dto.actualAmount ?? dto.amount ?? 0);
     } else if (denominations && denominations.length > 0) {
       const dTotal = denominations.reduce((sum: number, d: any) => sum + (Number(d.value) * Number(d.qty)), 0);
-      closingCashDec = new Prisma.Decimal(dTotal);
+      closingCashRawDec = new Prisma.Decimal(dTotal);
     }
+
+    if (closingCashRawDec === null) {
+      throw new BadRequestException({
+        statusCode: 400,
+        code: 'CLOSING_CASH_REQUIRED',
+        message: 'Debés ingresar el efectivo contado para cerrar el turno.',
+        error: 'Bad Request',
+      });
+    }
+
+    const closingCashDec = closingCashRawDec.toDecimalPlaces(2);
 
     if (countMode === 'DENOMINATIONS' || (denominations && denominations.length > 0)) {
       const denomTotal = (denominations || []).reduce(
@@ -1106,9 +1150,9 @@ export class CashRegisterService {
 
     let closingCashUsdDec: Prisma.Decimal | null = null;
     if (dto.closingCashUsd !== undefined && dto.closingCashUsd !== null) {
-      closingCashUsdDec = new Prisma.Decimal(dto.closingCashUsd.toString());
-    } else if (dto.counted && dto.counted.CASH_USD !== undefined) {
-      closingCashUsdDec = new Prisma.Decimal(dto.counted.CASH_USD.toString());
+      closingCashUsdDec = new Prisma.Decimal(dto.closingCashUsd.toString()).toDecimalPlaces(2);
+    } else if (dto.counted && dto.counted.CASH_USD !== undefined && dto.counted.CASH_USD !== null) {
+      closingCashUsdDec = new Prisma.Decimal(dto.counted.CASH_USD.toString()).toDecimalPlaces(2);
     }
 
     let totalSalesDec = new Prisma.Decimal(0);
@@ -1153,7 +1197,7 @@ export class CashRegisterService {
     let movementsOutUsdDec = new Prisma.Decimal(0);
 
     for (const m of register.movements) {
-      const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0);
+      const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0).toDecimalPlaces(2);
       const isUsd = (m.currency || '').toUpperCase() === 'USD';
       if (isUsd) {
         if (m.type === "ENTRADA" || (m as any).type === "IN") {
@@ -1173,19 +1217,20 @@ export class CashRegisterService {
     }
 
     const closeTipsCalc = this.computeTipsBreakdown((register as any).tips || []);
-    const openingCashDec = new Prisma.Decimal(register.openingCash != null ? register.openingCash.toString() : 0);
-    const expectedCashDec = openingCashDec.plus(totalCashDec).plus(closeTipsCalc.allCashNioDec).plus(movementsInNioDec).minus(movementsOutNioDec);
-    const differenceDec = closingCashDec.minus(expectedCashDec);
+    const openingCashDec = new Prisma.Decimal(register.openingCash != null ? register.openingCash.toString() : 0).toDecimalPlaces(2);
+    const expectedCashRawDec = openingCashDec.plus(totalCashDec).plus(closeTipsCalc.allCashNioDec).plus(movementsInNioDec).minus(movementsOutNioDec);
+    const expectedCashDec = expectedCashRawDec.toDecimalPlaces(2);
+    const differenceDec = closingCashDec.minus(expectedCashDec).toDecimalPlaces(2);
 
-    const expectedCashUsdDec = totalCashUsdDec.plus(closeTipsCalc.allCashUsdDec).plus(movementsInUsdDec).minus(movementsOutUsdDec);
-    const differenceUsdDec = closingCashUsdDec != null ? closingCashUsdDec.minus(expectedCashUsdDec) : null;
+    const expectedCashUsdDec = totalCashUsdDec.plus(closeTipsCalc.allCashUsdDec).plus(movementsInUsdDec).minus(movementsOutUsdDec).toDecimalPlaces(2);
+    const differenceUsdDec = closingCashUsdDec != null ? closingCashUsdDec.minus(expectedCashUsdDec).toDecimalPlaces(2) : null;
 
     const discrepancyPolicy = (policies as any).cashCloseDiscrepancyPolicy || 'AUTORIZACION';
     const tolerance = new Prisma.Decimal(
       (policies as any).cashCloseTolerance != null
         ? (policies as any).cashCloseTolerance.toString()
         : (policies.cashDifferenceTolerance != null ? policies.cashDifferenceTolerance.toString() : 0)
-    );
+    ).toDecimalPlaces(2);
     const maxRecounts = (policies as any).cashCloseMaxRecounts != null ? (policies as any).cashCloseMaxRecounts : 1;
 
     const isAboveTolerance = differenceDec.abs().greaterThan(tolerance);
@@ -1195,6 +1240,12 @@ export class CashRegisterService {
     let authorizedById: string | null = null;
     let authorizedAt: Date | null = null;
     let currentRecounts = register.recountAttempts ?? 0;
+
+    const logDiscrepancyRejection = (code: string, status: number) => {
+      this.logger.warn(
+        `[close][discrepancy-rejected] id=${register.id} source=${register.registerSource || 'DESKTOP'} status=${status} code=${code} role=${userRole || 'UNKNOWN'} policy=${discrepancyPolicy} expectedRaw=${expectedCashRawDec.toString()} expected=${expectedCashDec.toFixed(2)} closingRaw=${closingCashRawDec.toString()} closing=${closingCashDec.toFixed(2)} diff=${differenceDec.toFixed(2)} tolerance=${tolerance.toFixed(2)} sales=${register.sales.length} movements=${register.movements.length} recount=${currentRecounts}/${maxRecounts}`,
+      );
+    };
 
     if (dto.discrepancyReason) {
       if (!ALLOWED_DISCREPANCY_REASONS.includes(dto.discrepancyReason as any)) {
@@ -1225,6 +1276,7 @@ export class CashRegisterService {
             where: { id: register.id },
             data: { recountAttempts: { increment: 1 } },
           });
+          logDiscrepancyRejection('CASH_CLOSE_COUNT_MISMATCH', 409);
           throw new ConflictException({
             statusCode: 409,
             error: 'Conflict',
@@ -1244,6 +1296,7 @@ export class CashRegisterService {
         const hasPin = Boolean(dto.authorizerPin && dto.authorizerPin.trim());
 
         if (!hasReason || !hasNote || !hasPin) {
+          logDiscrepancyRejection('CASH_CLOSE_AUTH_REQUIRED', 403);
           throw new ForbiddenException({
             statusCode: 403,
             error: 'Forbidden',
@@ -1278,6 +1331,7 @@ export class CashRegisterService {
             entityId: register.id,
             reason: 'Intento de cierre de caja bloqueado por exceder el límite de intentos de PIN',
           });
+          logDiscrepancyRejection('CASH_CLOSE_PIN_LOCKED', HttpStatus.TOO_MANY_REQUESTS);
           throw new HttpException(
             {
               statusCode: HttpStatus.TOO_MANY_REQUESTS,
@@ -1314,6 +1368,7 @@ export class CashRegisterService {
             entityId: register.id,
             reason: 'PIN de autorización incorrecto o usuario sin permisos al intentar cerrar caja con descuadre',
           });
+          logDiscrepancyRejection('CASH_CLOSE_AUTH_REQUIRED', 403);
           throw new ForbiddenException({
             statusCode: 403,
             error: 'Forbidden',
@@ -1328,6 +1383,7 @@ export class CashRegisterService {
         const hasReason = Boolean(dto.discrepancyReason && dto.discrepancyReason.trim()) || Boolean(dto.reason && dto.reason.trim());
         const hasNote = Boolean((dto.discrepancyNote && dto.discrepancyNote.trim()) || (dto.notes && dto.notes.trim()));
         if (!hasReason || !hasNote) {
+          logDiscrepancyRejection('CASH_DIFFERENCE_NOTE_REQUIRED', 400);
           throw new BadRequestException({
             statusCode: 400,
             error: 'Bad Request',
@@ -1340,6 +1396,7 @@ export class CashRegisterService {
       }
     } else if (isAboveTolerance) {
       if (!dto.notes && !dto.reason && !dto.discrepancyNote) {
+        logDiscrepancyRejection('CASH_DIFFERENCE_NOTE_REQUIRED', 400);
         throw new BadRequestException({
           statusCode: 400,
           error: 'Bad Request',
@@ -2520,6 +2577,7 @@ export class CashRegisterService {
     const deviceById = new Map(devices.map((d) => [d.deviceId, d]));
     const terminalById = new Map(terminals.map((t) => [t.deviceIdentifier, t]));
 
+    const now = new Date();
     return openShifts.map((s) => {
       const dev = s.deviceId ? deviceById.get(s.deviceId) : undefined;
       const term = s.deviceId ? terminalById.get(s.deviceId) : undefined;
@@ -2542,6 +2600,11 @@ export class CashRegisterService {
       const hasPendingOfflineSales = isDesktop
         ? Boolean(term?.hasPendingOfflineSales || pendingOfflineSalesCount > 0)
         : false;
+      const staleInfo = computeCashRegisterStaleInfo(s.openedAt, {
+        status: s.status,
+        closedAt: s.closedAt,
+        now,
+      });
 
       return {
         id: s.id,
@@ -2554,6 +2617,8 @@ export class CashRegisterService {
         openedAt: s.openedAt,
         openingCash: Number(s.openingCash),
         status: s.status,
+        openHours: staleInfo.openHours,
+        isStale: staleInfo.isStale,
         lastSeenAt,
         hasPendingOfflineSales,
         pendingOfflineSalesCount,

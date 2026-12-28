@@ -11,6 +11,7 @@ export const STOCK_MOVEMENT_TYPE_LABELS: Record<string, string> = {
   REGULARIZACION: 'Regularización',
   GARANTIA: 'Garantía',
   REPOSICION_GARANTIA: 'Reposición de garantía',
+  DEVOLUCION_PROVEEDOR: 'Devolución a proveedor',
 };
 
 export function getStockMovementTypeLabel(type: string | null | undefined): string {
