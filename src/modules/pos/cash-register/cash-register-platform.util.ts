@@ -48,3 +48,36 @@ export function isWebBillingAllowedForSub(
   }
   return true;
 }
+
+export const STALE_CASH_REGISTER_HOURS = 24;
+export const STALE_CASH_REGISTER_MS = STALE_CASH_REGISTER_HOURS * 60 * 60 * 1000;
+
+/**
+ * 449a (#4) — Regla única de antigüedad de un turno abierto (compartida entre API de caja y avisos push):
+ * - `openHours`: horas completas abierto (entero hacia abajo, >= 0).
+ * - `isStale`: true cuando lleva estrictamente más de 24 horas abierto.
+ * Para turnos cerrados devuelve `{ openHours: 0, isStale: false }`.
+ */
+export function computeCashRegisterStaleInfo(
+  openedAt: Date | string | null | undefined,
+  options?: {
+    status?: string | null;
+    closedAt?: Date | string | null;
+    now?: Date;
+  },
+): { openHours: number; isStale: boolean } {
+  const isClosed = options?.status === 'CLOSED' || Boolean(options?.closedAt);
+  if (isClosed || !openedAt) {
+    return { openHours: 0, isStale: false };
+  }
+  const openedDate = openedAt instanceof Date ? openedAt : new Date(openedAt);
+  if (Number.isNaN(openedDate.getTime())) {
+    return { openHours: 0, isStale: false };
+  }
+  const nowMs = (options?.now ?? new Date()).getTime();
+  const elapsedMs = Math.max(0, nowMs - openedDate.getTime());
+  return {
+    openHours: Math.floor(elapsedMs / (60 * 60 * 1000)),
+    isStale: elapsedMs > STALE_CASH_REGISTER_MS,
+  };
+}

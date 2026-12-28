@@ -16,6 +16,7 @@ import { PushCategory } from '../push/push.constants';
 import { getBranchAuthorizedUsers } from '../../../common/utils/branch-access.util';
 import { parsePresaleReservedComponents } from '../../../common/utils/recipe.util';
 import {
+  computeCashRegisterStaleInfo,
   isWebClientPlatform,
   NON_WEB_REGISTER_SOURCE_WHERE,
 } from './cash-register-platform.util';
@@ -283,6 +284,10 @@ export class CashRegisterService {
 
     const isClosed = register.status === 'CLOSED' || !!register.closedAt;
     const closedBy = isClosed ? cashierInfo : null;
+    const staleInfo = computeCashRegisterStaleInfo(register.openedAt, {
+      status: register.status,
+      closedAt: register.closedAt,
+    });
 
     const initialAmount = Number(decInitialAmount.toDecimalPlaces(2));
     const expectedCash = Number(expectedCashDec.toDecimalPlaces(2));
@@ -388,6 +393,8 @@ export class CashRegisterService {
       deviceId: register.deviceId ?? null,
       deviceName: register.deviceName ?? null,
       registerSource: register.registerSource || 'DESKTOP',
+      openHours: staleInfo.openHours,
+      isStale: staleInfo.isStale,
     };
   }
 
@@ -396,16 +403,26 @@ export class CashRegisterService {
   }
 
   private formatOtherOpenWebRegisters(registers: any[]) {
-    return (registers || []).map((r) => ({
-      id: r.id,
-      openedAt: r.openedAt,
-      openingCash: Number(
-        new Prisma.Decimal(r.openingCash != null ? r.openingCash.toString() : 0).toDecimalPlaces(2),
-      ),
-      deviceName: r.deviceName ?? null,
-      registerSource: r.registerSource || 'WEB',
-      salesCount: r._count?.sales ?? (Array.isArray(r.sales) ? r.sales.length : 0),
-    }));
+    const now = new Date();
+    return (registers || []).map((r) => {
+      const staleInfo = computeCashRegisterStaleInfo(r.openedAt, {
+        status: r.status || 'OPEN',
+        closedAt: r.closedAt,
+        now,
+      });
+      return {
+        id: r.id,
+        openedAt: r.openedAt,
+        openingCash: Number(
+          new Prisma.Decimal(r.openingCash != null ? r.openingCash.toString() : 0).toDecimalPlaces(2),
+        ),
+        deviceName: r.deviceName ?? null,
+        registerSource: r.registerSource || 'WEB',
+        salesCount: r._count?.sales ?? (Array.isArray(r.sales) ? r.sales.length : 0),
+        openHours: staleInfo.openHours,
+        isStale: staleInfo.isStale,
+      };
+    });
   }
 
   private resolveRegisterSource(clientPlatform?: string | null, deviceCategory?: string | null): 'WEB' | 'DESKTOP' | 'MOBILE' {
@@ -513,6 +530,18 @@ export class CashRegisterService {
         deviceId: reg.deviceId ?? null,
         deviceName: reg.deviceName ?? null,
         registerSource: reg.registerSource || 'DESKTOP',
+        openHours:
+          reg.openHours ??
+          computeCashRegisterStaleInfo(reg.openedAt, {
+            status: reg.status,
+            closedAt: reg.closedAt,
+          }).openHours,
+        isStale:
+          reg.isStale ??
+          computeCashRegisterStaleInfo(reg.openedAt, {
+            status: reg.status,
+            closedAt: reg.closedAt,
+          }).isStale,
         ...(reg.alreadyOpen !== undefined ? { alreadyOpen: Boolean(reg.alreadyOpen) } : {}),
         ...(Array.isArray(reg.otherOpenWebRegisters)
           ? { otherOpenWebRegisters: reg.otherOpenWebRegisters }
@@ -2548,6 +2577,7 @@ export class CashRegisterService {
     const deviceById = new Map(devices.map((d) => [d.deviceId, d]));
     const terminalById = new Map(terminals.map((t) => [t.deviceIdentifier, t]));
 
+    const now = new Date();
     return openShifts.map((s) => {
       const dev = s.deviceId ? deviceById.get(s.deviceId) : undefined;
       const term = s.deviceId ? terminalById.get(s.deviceId) : undefined;
@@ -2570,6 +2600,11 @@ export class CashRegisterService {
       const hasPendingOfflineSales = isDesktop
         ? Boolean(term?.hasPendingOfflineSales || pendingOfflineSalesCount > 0)
         : false;
+      const staleInfo = computeCashRegisterStaleInfo(s.openedAt, {
+        status: s.status,
+        closedAt: s.closedAt,
+        now,
+      });
 
       return {
         id: s.id,
@@ -2582,6 +2617,8 @@ export class CashRegisterService {
         openedAt: s.openedAt,
         openingCash: Number(s.openingCash),
         status: s.status,
+        openHours: staleInfo.openHours,
+        isStale: staleInfo.isStale,
         lastSeenAt,
         hasPendingOfflineSales,
         pendingOfflineSalesCount,
