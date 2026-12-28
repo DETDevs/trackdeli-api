@@ -2508,6 +2508,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePushUsefulAlertsSchema();
       await this.ensurePushUserSchedulesSchema();
       await this.ensureSupplierReturnsSchema();
+      await this.ensurePreorderReceiptLinksConstraintSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10997,6 +10998,57 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 443a - Esquema de devoluciones a proveedor sincronizado (DEVOLUCION_PROVEEDOR, returnedAmount y tablas pos_supplier_returns*).',
+        );
+      },
+    );
+  }
+
+  /**
+   * 447b - Actualizar constraint pos_receipt_links_document_target_check para aceptar PREORDER
+   * (preorderId NOT NULL, saleId NULL y quoteId NULL), preservando exactamente las ramas SALE y QUOTE.
+   * Si la definición actual ya incluye PREORDER, no hace nada; si no, hace DROP + ADD en la misma transacción.
+   * DDL idempotente con withAdvisoryLock(340040).
+   */
+  private async ensurePreorderReceiptLinksConstraintSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340040,
+      'ensurePreorderReceiptLinksConstraintSchema',
+      async (tx) => {
+        const rows = await tx.$queryRaw<Array<{ def: string }>>`
+          SELECT pg_get_constraintdef(c.oid) AS def
+          FROM pg_constraint c
+          JOIN pg_class t ON t.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = t.relnamespace
+          WHERE n.nspname = current_schema()
+            AND t.relname = 'pos_receipt_links'
+            AND c.conname = 'pos_receipt_links_document_target_check'
+          LIMIT 1
+        `;
+
+        const currentDef = rows[0]?.def || '';
+        if (currentDef.includes('PREORDER')) {
+          return;
+        }
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_receipt_links"
+            DROP CONSTRAINT IF EXISTS "pos_receipt_links_document_target_check";
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_receipt_links"
+            ADD CONSTRAINT "pos_receipt_links_document_target_check"
+            CHECK (
+              ("documentKind" = 'SALE' AND "saleId" IS NOT NULL AND "quoteId" IS NULL)
+              OR
+              ("documentKind" = 'QUOTE' AND "quoteId" IS NOT NULL AND "saleId" IS NULL)
+              OR
+              ("documentKind" = 'PREORDER' AND "preorderId" IS NOT NULL AND "saleId" IS NULL AND "quoteId" IS NULL)
+            );
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 447b - Constraint pos_receipt_links_document_target_check actualizado para aceptar PREORDER.',
         );
       },
     );

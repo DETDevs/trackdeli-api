@@ -120,6 +120,10 @@ export class UpdatePreorderDto {
   @IsString()
   @MaxLength(1000)
   notes?: string | null;
+
+  @IsOptional()
+  @IsString({ message: 'expectedUpdatedAt debe ser una fecha ISO válida.' })
+  expectedUpdatedAt?: string;
 }
 
 export class CancelPreorderDto {
@@ -160,6 +164,10 @@ export class ShortagePreorderDto {
   @ValidateNested({ each: true })
   @Type(() => ShortageItemInputDto)
   items: ShortageItemInputDto[];
+
+  @IsOptional()
+  @IsString({ message: 'expectedUpdatedAt debe ser una fecha ISO válida.' })
+  expectedUpdatedAt?: string;
 }
 
 export class DeliverPreorderItemInputDto {
