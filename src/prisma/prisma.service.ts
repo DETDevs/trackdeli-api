@@ -2511,6 +2511,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePreorderReceiptLinksConstraintSchema();
       await this.ensurePurchaseFinancialsSchema();
       await this.ensurePerformanceAndSnapshotSchema();
+      await this.ensurePreventaOverDispatchSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -11158,6 +11159,40 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 458a - businesses.catalogUpdatedAt e índices de rendimiento sincronizados.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 462a - Despachar más de lo pedido (cobradas y/o regalía) en preventa:
+   * - pos_preventa_settings."allowOverDispatch" (apagado por defecto)
+   * - pos_preorder_items."deliveredBonusQty" (regalía efectivamente entregada)
+   * - pos_sale_items."isBonus" (marca explícita de líneas de regalía en ventas/comprobantes/devoluciones)
+   * DDL idempotente con withAdvisoryLock(340043).
+   */
+  private async ensurePreventaOverDispatchSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340043,
+      'ensurePreventaOverDispatchSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_preventa_settings"
+            ADD COLUMN IF NOT EXISTS "allowOverDispatch" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_preorder_items"
+            ADD COLUMN IF NOT EXISTS "deliveredBonusQty" DECIMAL(12, 3);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_sale_items"
+            ADD COLUMN IF NOT EXISTS "isBonus" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 462a - Columnas allowOverDispatch, deliveredBonusQty e isBonus sincronizadas.',
         );
       },
     );

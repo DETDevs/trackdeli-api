@@ -340,6 +340,7 @@ export class PreventaService {
         allowSellerCreditPayments: settings.allowSellerCreditPayments,
         allowSellerCreateCustomers: settings.allowSellerCreateCustomers,
         requireGpsOnVisit: settings.requireGpsOnVisit,
+        allowOverDispatch: settings.allowOverDispatch,
         preorderNumberPrefix: settings.preorderNumberPrefix,
       };
     }
@@ -381,6 +382,9 @@ export class PreventaService {
     }
     if (dto.allowCreditDeliveryWithoutShift !== undefined) {
       updateData.allowCreditDeliveryWithoutShift = dto.allowCreditDeliveryWithoutShift;
+    }
+    if (dto.allowOverDispatch !== undefined) {
+      updateData.allowOverDispatch = dto.allowOverDispatch;
     }
     if (dto.preorderNumberPrefix !== undefined) {
       const cleanPrefix = dto.preorderNumberPrefix.trim().toUpperCase();

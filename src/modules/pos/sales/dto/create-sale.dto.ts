@@ -72,6 +72,11 @@ export class CreateSaleItemDto {
   @IsArray()
   @IsString({ each: true })
   serialNumbers?: string[];
+
+  // 462a: Línea de regalía (solo honrado internamente cuando allowFixedPrices = true y unitPrice = 0)
+  @IsOptional()
+  @IsBoolean()
+  isBonus?: boolean;
 }
 
 export class PaymentDto {

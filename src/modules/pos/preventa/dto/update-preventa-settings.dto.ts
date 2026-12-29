@@ -56,6 +56,10 @@ export class UpdatePreventaSettingsDto {
   allowCreditDeliveryWithoutShift?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  allowOverDispatch?: boolean;
+
+  @IsOptional()
   @SanitizeText()
   @IsString({ message: 'El prefijo del pedido debe ser texto.' })
   @IsNotEmpty({ message: 'El prefijo del pedido no puede estar vacío.' })

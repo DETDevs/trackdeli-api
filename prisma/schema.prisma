@@ -1511,6 +1511,9 @@ model SaleItem {
   // 356a: Snapshot de componentes consumidos al vender un combo/receta
   recipeBreakdown     Json?
 
+  // 462a: Línea de regalía (precio C$0, descuenta inventario y registra costo en utilidad)
+  isBonus             Boolean              @default(false)
+
   returnItems      SaleReturnItem[]
   batchAllocations SaleItemBatch[]
   warranties       PosWarranty[]
@@ -2653,6 +2656,7 @@ model PosPreventaSettings {
   allowSellerCreateCustomers    Boolean  @default(true)
   requireGpsOnVisit             Boolean  @default(false)
   allowCreditDeliveryWithoutShift Boolean @default(true)
+  allowOverDispatch             Boolean  @default(false)
   preorderNumberPrefix          String   @default("PV") @db.VarChar(10)
   reservationExpireDays         Int?
   createdAt                     DateTime @default(now())
@@ -2778,6 +2782,7 @@ model PosPreorderItem {
   preparedQty          Decimal              @db.Decimal(12, 3)
   deliveredQty         Decimal?             @db.Decimal(12, 3)
   bonusQty             Decimal              @default(0) @db.Decimal(12, 3)
+  deliveredBonusQty    Decimal?             @db.Decimal(12, 3)
   reservedBaseQty      Decimal              @default(0) @db.Decimal(12, 3)
   unitPrice            Decimal              @db.Decimal(12, 2)
   priceTierApplied     String               @default("RETAIL") @db.VarChar(20)

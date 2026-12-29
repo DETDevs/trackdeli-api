@@ -152,6 +152,12 @@ export class ShortageItemInputDto {
   preparedQty: number;
 
   @IsOptional()
+  @Type(() => Number)
+  @IsNumber({}, { message: 'La cantidad de regalía debe ser un número.' })
+  @Min(0, { message: 'La cantidad de regalía no puede ser negativa.' })
+  bonusQty?: number;
+
+  @IsOptional()
   @SanitizeText()
   @IsString()
   @MaxLength(300)
@@ -179,6 +185,12 @@ export class DeliverPreorderItemInputDto {
   @IsNumber({}, { message: 'La cantidad entregada debe ser un número.' })
   @Min(0, { message: 'La cantidad entregada no puede ser negativa.' })
   deliveredQty: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({}, { message: 'La cantidad de regalía entregada debe ser un número.' })
+  @Min(0, { message: 'La cantidad de regalía entregada no puede ser negativa.' })
+  deliveredBonusQty?: number;
 }
 
 export class DeliverPreorderDto {
