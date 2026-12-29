@@ -154,7 +154,7 @@ export class OfflineController {
   }
 
   @Patch("terminals/:id")
-  @RequirePermission('settings', 'EDIT')
+  @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   updateTerminal(
     @Param("id") id: string,

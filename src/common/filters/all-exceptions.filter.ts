@@ -9,6 +9,7 @@ import {
 import { Prisma } from '@prisma/client';
 import * as Sentry from '@sentry/nestjs';
 import { isRetryableInvoiceAiErrorCode } from '../../modules/pos/purchases/ai/invoice-reader.interface';
+import { stripUrlQuery } from '../utils/url-sanitize.util';
 
 /**
  * 383b — Construye etiquetas seguras para Sentry a partir del request HTTP.
@@ -42,7 +43,7 @@ export function buildSentryErrorTags(request: any): Record<string, string> {
     const base = typeof request.baseUrl === 'string' ? request.baseUrl : '';
     route = `${base}${request.route.path}`;
   } else if (typeof request?.originalUrl === 'string' || typeof request?.url === 'string') {
-    route = String(request.originalUrl || request.url).split('?')[0] || 'unknown';
+    route = stripUrlQuery(request.originalUrl || request.url) || 'unknown';
   }
 
   return {
@@ -144,6 +145,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const msgObj = isObject ? (message as Record<string, any>) : {};
     const errCode = typeof msgObj.code === 'string' ? msgObj.code : null;
 
+    const safeLogUrl = stripUrlQuery(request.url || request.originalUrl);
+
     if (status >= 500) {
       const sentryTags = buildSentryErrorTags(request);
       // 383b: Enviar exactamente un evento a Sentry solo para 5xx / excepciones no HTTP.
@@ -162,12 +165,12 @@ export class AllExceptionsFilter implements ExceptionFilter {
       }
 
       this.logger.error(
-        `${request.method} ${request.url} → ${status} | businessId=${sentryTags.businessId} | userRole=${sentryTags.userRole} | body=${bodyStr} | userId=${userId}${technicalLogDetail ? ` | ${technicalLogDetail}` : ''}`,
+        `${request.method} ${safeLogUrl} → ${status} | businessId=${sentryTags.businessId} | userRole=${sentryTags.userRole} | body=${bodyStr} | userId=${userId}${technicalLogDetail ? ` | ${technicalLogDetail}` : ''}`,
         exception instanceof Error ? exception.stack : String(exception)
       );
     } else if (status >= 400) {
       this.logger.warn(
-        `${request.method} ${request.url} → ${status} | err=${JSON.stringify(
+        `${request.method} ${safeLogUrl} → ${status} | err=${JSON.stringify(
           message
         )} | userId=${userId} | body=${bodyStr}${technicalLogDetail ? ` | detail=${technicalLogDetail}` : ''}`
       );

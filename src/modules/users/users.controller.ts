@@ -87,7 +87,7 @@ export class UsersController {
   }
 
   @Post()
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Throttle({ default: { limit: 5, ttl: 60000 } })
   create(@Body() dto: CreateUserDto, @CurrentUser() user: JwtPayload) {
@@ -95,7 +95,7 @@ export class UsersController {
   }
 
   @Patch(':id')
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   update(
     @Param('id') id: string,
@@ -106,7 +106,7 @@ export class UsersController {
   }
 
   @Delete(':id')
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   deactivate(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
     return this.service.deactivate(id, user.businessId, user);

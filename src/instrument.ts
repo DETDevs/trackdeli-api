@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import * as Sentry from '@sentry/nestjs';
 import { setupGlobalRedisSafety } from './common/utils/redis.util';
+import { stripUrlQuery } from './common/utils/url-sanitize.util';
 
 // 193: Proteger el proceso contra excepciones no capturadas de Redis
 setupGlobalRedisSafety();
@@ -27,6 +28,24 @@ Sentry.init({
         return null; // no enviar a Sentry — es un rechazo de negocio esperado
       }
     }
+
+    // 457a: Quitar query strings de URLs y breadcrumbs para no filtrar datos personales (?q=...)
+    if (event.request) {
+      if (typeof event.request.url === 'string') {
+        event.request.url = stripUrlQuery(event.request.url);
+      }
+      if ('query_string' in event.request) {
+        delete event.request.query_string;
+      }
+    }
+    if (Array.isArray(event.breadcrumbs)) {
+      for (const bc of event.breadcrumbs) {
+        if (bc?.data && typeof bc.data.url === 'string') {
+          bc.data.url = stripUrlQuery(bc.data.url);
+        }
+      }
+    }
+
     return event;
   },
 });

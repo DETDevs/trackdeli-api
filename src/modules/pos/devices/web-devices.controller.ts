@@ -60,7 +60,7 @@ export class WebDevicesController {
 
   @Patch('web-devices/:id/revoke')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('settings', 'EDIT')
+  @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
   revoke(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,

@@ -60,7 +60,7 @@ export class PosDevicesController {
 
   @Patch(':id')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('settings', 'EDIT')
+  @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
   updateDevice(
     @Param('id') id: string,
     @Body() dto: UpdateDeviceDto,
@@ -73,7 +73,7 @@ export class PosDevicesController {
 
   @Patch(':id/revoke')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('settings', 'EDIT')
+  @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
   revokeDevice(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,

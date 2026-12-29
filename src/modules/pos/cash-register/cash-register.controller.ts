@@ -50,7 +50,7 @@ export class CashRegisterController {
   }
 
   @Get("open-list")
-  @RequirePermission('cash_register', 'VIEW')
+  @RequirePermission('cash_register', 'VIEW', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   getOpenList(
     @CurrentUser() user: JwtPayload,

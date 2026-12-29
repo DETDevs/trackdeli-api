@@ -430,7 +430,7 @@ export class CobrosController {
   }
 
   @Get('students/export')
-  @Roles(UserRole.ENCARGADO, UserRole.CAJERO, UserRole.SUPERADMIN)
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   async exportStudents(
     @CurrentUser() user: JwtPayload,
     @Query() query: ExportCobrosStudentsQueryDto,

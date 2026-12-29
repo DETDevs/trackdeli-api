@@ -20,11 +20,14 @@ export interface PermissionRequirement {
   bypass?: 'BOOTSTRAP' | 'OFFLINE_SYNC';
   anyOf?: readonly ModulePermissionOption[];
   requireFlag?: UserPermissionFlagKey;
+  /** 457a: Cuando es true, una excepción de módulo nunca omite @Roles (solo puede denegar a un rol ya autorizado). */
+  noRoleBypass?: boolean;
 }
 
 export function RequirePermission(
   module: UserPermissionModuleKey,
   level: RequiredModuleLevel,
+  opts?: { noRoleBypass?: boolean },
 ): MethodDecorator & ClassDecorator;
 export function RequirePermission(
   requirement: PermissionRequirement,
@@ -32,10 +35,14 @@ export function RequirePermission(
 export function RequirePermission(
   moduleOrReq: UserPermissionModuleKey | PermissionRequirement,
   level?: RequiredModuleLevel,
+  opts?: { noRoleBypass?: boolean },
 ): MethodDecorator & ClassDecorator {
   const requirement: PermissionRequirement =
     typeof moduleOrReq === 'string'
-      ? { anyOf: [{ module: moduleOrReq, level: level ?? 'VIEW' }] }
+      ? {
+          anyOf: [{ module: moduleOrReq, level: level ?? 'VIEW' }],
+          ...(opts?.noRoleBypass ? { noRoleBypass: true } : {}),
+        }
       : moduleOrReq;
   return SetMetadata(PERMISSION_REQUIREMENT_KEY, requirement);
 }
