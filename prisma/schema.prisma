@@ -1761,10 +1761,15 @@ model CreditPayment {
   bankName         String?          @db.VarChar(100)
   bank             PosBank?         @relation(fields: [bankId], references: [id], onDelete: Restrict)
 
+  // 463a: Movimiento de entrada en caja cuando el abono en efectivo entra al turno abierto
+  cashMovementId   String?
+  cashMovement     CashMovement?    @relation(fields: [cashMovementId], references: [id], onDelete: SetNull)
+
   createdAt        DateTime         @default(now())
 
   @@index([creditAccountId])
   @@index([bankId])
+  @@index([cashMovementId])
   @@map("pos_credit_payments")
 }
 
@@ -2041,12 +2046,15 @@ model CashMovement {
   currency       String       @default("NIO") @db.VarChar(10)
   exchangeRate   Decimal      @default(1) @db.Decimal(10,4)
   amountBase     Decimal      @default(0) @db.Decimal(12,2)
+  // 463a: Origen estructurado del movimiento (ej. 'CREDIT_PAYMENT'); NULL para movimientos manuales/históricos
+  source         String?      @db.VarChar(40)
 
   createdAt      DateTime     @default(now())
 
   supplierPayment SupplierPayment?
   expense         Expense?
   supplierReturn  SupplierReturn?
+  creditPayments  CreditPayment[]
 
   @@map("pos_cash_movements")
 }

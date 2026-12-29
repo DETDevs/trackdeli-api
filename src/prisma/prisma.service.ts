@@ -2512,6 +2512,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePurchaseFinancialsSchema();
       await this.ensurePerformanceAndSnapshotSchema();
       await this.ensurePreventaOverDispatchSchema();
+      await this.ensureCreditPaymentCashRegisterSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10836,8 +10837,6 @@ WHERE a."customerId" = c."id"
         await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_purchaseId_idx"
           ON "pos_supplier_returns"("businessId", "purchaseId");
-        `);
-        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_status_idx"
           ON "pos_supplier_returns"("businessId", "status");
         `);
@@ -11193,6 +11192,55 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 462a - Columnas allowOverDispatch, deliveredBonusQty e isBonus sincronizadas.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 463a - Abonos de clientes en efectivo ligados al cierre de caja:
+   * - pos_cash_movements."source" VARCHAR(40) para separar "Abonos de clientes" de otras entradas
+   * - pos_credit_payments."cashMovementId" (N:1, sin UNIQUE, para permitir 1 movimiento por corte/abono FIFO)
+   * DDL idempotente con withAdvisoryLock(340044).
+   */
+  private async ensureCreditPaymentCashRegisterSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340044,
+      'ensureCreditPaymentCashRegisterSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_cash_movements"
+            ADD COLUMN IF NOT EXISTS "source" VARCHAR(40);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_credit_payments"
+            ADD COLUMN IF NOT EXISTS "cashMovementId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_credit_payments_cashMovementId_idx"
+            ON "pos_credit_payments"("cashMovementId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint WHERE conname = 'pos_credit_payments_cashMovementId_fkey'
+            ) THEN
+              ALTER TABLE "pos_credit_payments"
+                ADD CONSTRAINT "pos_credit_payments_cashMovementId_fkey"
+                FOREIGN KEY ("cashMovementId")
+                REFERENCES "pos_cash_movements"("id")
+                ON DELETE SET NULL
+                ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 463a - Columnas pos_cash_movements.source y pos_credit_payments.cashMovementId sincronizadas.',
         );
       },
     );

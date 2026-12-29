@@ -8,8 +8,12 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { BusinessProductType, CreditAccountStatus, CreditInstallmentStatus, PosPaymentMethod, Prisma, UserRole } from '@prisma/client';
+import { BusinessProductType, CreditAccountStatus, CreditInstallmentStatus, MovementType, PosPaymentMethod, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import {
+  isWebClientPlatform,
+  NON_WEB_REGISTER_SOURCE_WHERE,
+} from '../cash-register/cash-register-platform.util';
 import { TrackingGateway } from '../../tracking/tracking.gateway';
 import { BusinessProductsService } from '../../business-products/business-products.service';
 import { AuditService } from '../audit/audit.service';
@@ -99,13 +103,92 @@ export class CreditService {
     };
   }
 
+  /**
+   * 463a — Resuelve el turno de caja abierto para registrar una entrada de efectivo por abono:
+   * - Web (X-Client-Platform empieza con "web"): turno WEB abierto del usuario.
+   * - Desktop / App móvil: primero turno abierto del equipo (X-Device-Id) no-web; si no hay o no viene, turno abierto del usuario no-web.
+   */
+  private async resolveOpenShiftForCashCreditPayment(
+    tx: Prisma.TransactionClient,
+    businessId: string,
+    userId: string,
+    clientInfo?: { deviceId?: string; clientPlatform?: string },
+  ): Promise<{ id: string }> {
+    const isWeb = isWebClientPlatform(clientInfo?.clientPlatform);
+    const cleanDeviceId = clientInfo?.deviceId?.trim() || null;
+    let openShift: { id: string } | null = null;
+
+    if (isWeb) {
+      openShift = await tx.cashRegister.findFirst({
+        where: {
+          businessId,
+          cashierId: userId,
+          status: 'OPEN',
+          registerSource: 'WEB',
+        },
+        select: { id: true },
+        orderBy: { openedAt: 'desc' },
+      });
+    } else {
+      if (cleanDeviceId) {
+        openShift = await tx.cashRegister.findFirst({
+          where: {
+            businessId,
+            deviceId: cleanDeviceId,
+            status: 'OPEN',
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
+          },
+          select: { id: true },
+          orderBy: { openedAt: 'desc' },
+        });
+      }
+      if (!openShift) {
+        openShift = await tx.cashRegister.findFirst({
+          where: {
+            businessId,
+            cashierId: userId,
+            status: 'OPEN',
+            ...NON_WEB_REGISTER_SOURCE_WHERE,
+          },
+          select: { id: true },
+          orderBy: { openedAt: 'desc' },
+        });
+      }
+    }
+
+    if (!openShift) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: isWeb ? 'NO_OPEN_SHIFT' : 'NO_OPEN_CASH_REGISTER',
+        message: isWeb
+          ? 'No tenés una caja abierta para registrar este abono en efectivo. Abrí un turno primero.'
+          : 'No hay una caja abierta para registrar este abono en efectivo. Abrí un turno primero.',
+      });
+    }
+
+    return openShift;
+  }
+
   async registerPayment(
     creditAccountId: string,
     dto: RegisterCreditPaymentDto,
     userId: string,
     businessId: string,
+    clientInfo?: { deviceId?: string; clientPlatform?: string },
   ) {
     await this.ensureCarteraActive(businessId);
+
+    const addToCurrentShift = dto.addToCurrentShift === true;
+    if (addToCurrentShift && dto.paymentMethod !== PosPaymentMethod.EFECTIVO) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'CASH_MOVEMENT_REQUIRES_CASH_METHOD',
+        message: 'El ingreso a caja solo aplica cuando el método de pago es efectivo.',
+      });
+    }
+
     const txResult = await this.prisma.$transaction(async (tx) => {
       const account = await tx.creditAccount.findFirst({
         where: { id: creditAccountId, businessId },
@@ -152,6 +235,19 @@ export class CreditService {
       }
       const principalPortion = Math.round((amountToDeduct - interestPortion) * 100) / 100;
 
+      // 463a: Validar caja abierta antes de descontar saldo si el abono entra a caja
+      let cashRegisterId: string | null = null;
+      let cashMovementId: string | null = null;
+      if (addToCurrentShift) {
+        const openShift = await this.resolveOpenShiftForCashCreditPayment(
+          tx,
+          businessId,
+          userId,
+          clientInfo,
+        );
+        cashRegisterId = openShift.id;
+      }
+
       // Actualización atómica con validación de saldo para evitar race conditions
       const updatedCount = await tx.$executeRaw`
         UPDATE "pos_credit_accounts"
@@ -165,6 +261,27 @@ export class CreditService {
         throw new BadRequestException(
           `El abono (${amountToDeduct.toFixed(2)}) excede el saldo pendiente actual (${account.balance.toFixed(2)}) o la cuenta ya fue liquidada`,
         );
+      }
+
+      if (addToCurrentShift && cashRegisterId) {
+        const amountDec = new Prisma.Decimal(amountToDeduct.toFixed(2));
+        const docRef = account.sale?.invoiceNumber || creditAccountId.slice(0, 8);
+        const rawConcept = `Abono cliente ${account.customer?.name || 'Cliente'} · ${docRef}`;
+        const movement = await tx.cashMovement.create({
+          data: {
+            businessId,
+            cashRegisterId,
+            userId,
+            type: MovementType.ENTRADA,
+            amount: amountDec,
+            concept: rawConcept.slice(0, 300),
+            currency: 'NIO',
+            exchangeRate: new Prisma.Decimal(1),
+            amountBase: amountDec,
+            source: 'CREDIT_PAYMENT',
+          },
+        });
+        cashMovementId = movement.id;
       }
 
       let resolvedBankId: string | null = null;
@@ -198,6 +315,7 @@ export class CreditService {
           paymentMethod: dto.paymentMethod,
           bankId: resolvedBankId,
           bankName: resolvedBankName,
+          cashMovementId,
           receivedByUserId: userId,
           notes: dto.notes ? dto.notes.trim() : null,
           receivedAt: new Date(),
@@ -317,6 +435,9 @@ export class CreditService {
           amount: Number(payment.amount),
           interestPortion: payment.interestPortion != null ? Number(payment.interestPortion) : 0,
           principalPortion: payment.principalPortion != null ? Number(payment.principalPortion) : Number(payment.amount),
+          cashMovementId: payment.cashMovementId ?? null,
+          cashRegisterId,
+          hasCashMovement: Boolean(payment.cashMovementId),
         },
         account: formattedAccount,
       };
@@ -1768,11 +1889,34 @@ export class CreditService {
     dto: SettleCreditStatementDto,
     userId: string,
     userRole: string,
+    clientInfo?: { deviceId?: string; clientPlatform?: string },
   ) {
     await this.ensureCarteraActive(businessId);
 
+    const addToCurrentShift = dto.addToCurrentShift === true;
+    if (addToCurrentShift && dto.method !== PosPaymentMethod.EFECTIVO) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'CASH_MOVEMENT_REQUIRES_CASH_METHOD',
+        message: 'El ingreso a caja solo aplica cuando el método de pago es efectivo.',
+      });
+    }
+
     const txResult = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM pos_credit_statements WHERE id = ${statementId} FOR UPDATE`;
+
+      let cashRegisterId: string | null = null;
+      let cashMovementId: string | null = null;
+      if (addToCurrentShift) {
+        const openShift = await this.resolveOpenShiftForCashCreditPayment(
+          tx,
+          businessId,
+          userId,
+          clientInfo,
+        );
+        cashRegisterId = openShift.id;
+      }
 
       const statement = await tx.creditStatement.findFirst({
         where: { id: statementId, businessId },
@@ -1889,6 +2033,35 @@ export class CreditService {
       }
 
       const totalActuallySettled = Math.round((requestedAmount - unallocated) * 100) / 100;
+
+      // 463a: Crear 1 solo movimiento de entrada en caja por el total liquidado y enlazarlo a los CreditPayment
+      if (addToCurrentShift && cashRegisterId && totalActuallySettled > 0) {
+        const amountDec = new Prisma.Decimal(totalActuallySettled.toFixed(2));
+        const rawConcept = `Liquidación corte ${statement.statementNumber || statement.id} · ${statement.group?.name || 'Empresa'}`;
+        const movement = await tx.cashMovement.create({
+          data: {
+            businessId,
+            cashRegisterId,
+            userId,
+            type: MovementType.ENTRADA,
+            amount: amountDec,
+            concept: rawConcept.slice(0, 300),
+            currency: 'NIO',
+            exchangeRate: new Prisma.Decimal(1),
+            amountBase: amountDec,
+            source: 'CREDIT_PAYMENT',
+          },
+        });
+        cashMovementId = movement.id;
+        const appliedPaymentIds = appliedPayments.map((p) => p.paymentId);
+        if (appliedPaymentIds.length > 0) {
+          await tx.creditPayment.updateMany({
+            where: { id: { in: appliedPaymentIds } },
+            data: { cashMovementId: movement.id },
+          });
+        }
+      }
+
       const newStatementSettledTotal = Math.round((currentSettled + totalActuallySettled) * 100) / 100;
       const isFullySettled = newStatementSettledTotal >= totalAmount - 0.005;
       const newStatementStatus = isFullySettled ? 'SETTLED' : 'PARTIALLY_SETTLED';
@@ -1940,6 +2113,9 @@ export class CreditService {
           status: newStatementStatus,
           paymentsAppliedCount: appliedPayments.length,
           appliedPayments,
+          cashMovementId,
+          cashRegisterId,
+          hasCashMovement: Boolean(cashMovementId),
         },
       };
     });

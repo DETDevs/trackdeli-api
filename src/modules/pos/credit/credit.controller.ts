@@ -57,17 +57,21 @@ export class CreditController {
   @UseGuards(WebBillingGuard)
   @RequirePosAction(PosAction.ABONAR_CREDITO)
   @RequirePermission('customers_credit', 'EDIT')
+  @UseInterceptors(IdempotencyInterceptor)
   registerPayment(
     @Param('id') id: string,
     @Body() dto: RegisterCreditPaymentDto,
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-client-platform') clientPlatform?: string,
   ) {
     return this.service.registerPayment(
       id,
       dto,
       user.sub,
       resolveBusinessId(user, qBid),
+      { deviceId, clientPlatform },
     );
   }
 
@@ -323,12 +327,16 @@ export class CreditController {
       throw new BadRequestException('El encabezado Idempotency-Key es obligatorio para liquidar cortes');
     }
 
+    const deviceId = headers['x-device-id'] || headers['X-Device-Id'];
+    const clientPlatform = headers['x-client-platform'] || headers['X-Client-Platform'];
+
     return this.service.settleStatement(
       resolveBusinessId(user, qBid),
       id,
       dto,
       user.sub,
       user.role,
+      { deviceId, clientPlatform },
     );
   }
 

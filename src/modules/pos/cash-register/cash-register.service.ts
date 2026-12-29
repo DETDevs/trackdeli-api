@@ -191,6 +191,7 @@ export class CashRegisterService {
       ...m,
       type: m.type === 'SALIDA' ? 'OUT' : (m.type === 'ENTRADA' ? 'IN' : m.type),
       rawType: m.type,
+      source: m.source ?? null,
       reason: m.concept || m.reason || 'Movimiento de caja',
       concept: m.concept || m.reason || 'Movimiento de caja',
       amount: Number(new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0).toDecimalPlaces(2)),
@@ -244,15 +245,34 @@ export class CashRegisterService {
     let decMovementsOutNio = new Prisma.Decimal(0);
     let decMovementsInUsd = new Prisma.Decimal(0);
     let decMovementsOutUsd = new Prisma.Decimal(0);
+    let decCreditPaymentsInNio = new Prisma.Decimal(0);
+    let decOtherMovementsInNio = new Prisma.Decimal(0);
+    let decCreditPaymentsInUsd = new Prisma.Decimal(0);
+    let decOtherMovementsInUsd = new Prisma.Decimal(0);
 
     for (const m of movements) {
       const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0);
       const isUsd = (m.currency || '').toUpperCase() === 'USD';
+      const isCreditPayment = m.source === 'CREDIT_PAYMENT';
       if (isUsd) {
-        if (m.type === 'IN') decMovementsInUsd = decMovementsInUsd.plus(amt);
+        if (m.type === 'IN') {
+          decMovementsInUsd = decMovementsInUsd.plus(amt);
+          if (isCreditPayment) {
+            decCreditPaymentsInUsd = decCreditPaymentsInUsd.plus(amt);
+          } else {
+            decOtherMovementsInUsd = decOtherMovementsInUsd.plus(amt);
+          }
+        }
         if (m.type === 'OUT') decMovementsOutUsd = decMovementsOutUsd.plus(amt);
       } else {
-        if (m.type === 'IN') decMovementsInNio = decMovementsInNio.plus(amt);
+        if (m.type === 'IN') {
+          decMovementsInNio = decMovementsInNio.plus(amt);
+          if (isCreditPayment) {
+            decCreditPaymentsInNio = decCreditPaymentsInNio.plus(amt);
+          } else {
+            decOtherMovementsInNio = decOtherMovementsInNio.plus(amt);
+          }
+        }
         if (m.type === 'OUT') decMovementsOutNio = decMovementsOutNio.plus(amt);
       }
     }
@@ -319,6 +339,27 @@ export class CashRegisterService {
     const movementsOutUsd = Number(decMovementsOutUsd.toDecimalPlaces(2));
 
     const closingBreakdown = (register.closingBreakdown as any) || {};
+    const hasLoadedMovements = Array.isArray(register.movements) && register.movements.length > 0;
+    const creditPaymentsIn = hasLoadedMovements
+      ? Number(decCreditPaymentsInNio.toDecimalPlaces(2))
+      : Number(new Prisma.Decimal(closingBreakdown.creditPaymentsIn ?? 0).toDecimalPlaces(2));
+    const creditPaymentsInUsd = hasLoadedMovements
+      ? Number(decCreditPaymentsInUsd.toDecimalPlaces(2))
+      : Number(new Prisma.Decimal(closingBreakdown.creditPaymentsInUsd ?? 0).toDecimalPlaces(2));
+    const otherMovementsIn = hasLoadedMovements
+      ? Number(decOtherMovementsInNio.toDecimalPlaces(2))
+      : Number(
+          new Prisma.Decimal(
+            closingBreakdown.otherMovementsIn ?? Math.max(0, movementsIn - creditPaymentsIn),
+          ).toDecimalPlaces(2),
+        );
+    const otherMovementsInUsd = hasLoadedMovements
+      ? Number(decOtherMovementsInUsd.toDecimalPlaces(2))
+      : Number(
+          new Prisma.Decimal(
+            closingBreakdown.otherMovementsInUsd ?? Math.max(0, movementsInUsd - creditPaymentsInUsd),
+          ).toDecimalPlaces(2),
+        );
     const byMethodAndBank = closingBreakdown.byMethodAndBank || (closingBreakdown.CARD || closingBreakdown.TRANSFER || closingBreakdown.CASH ? closingBreakdown : this.calculateByMethodAndBank(register));
     const denominations = closingBreakdown.denominations || null;
     const countMode = closingBreakdown.countMode || (denominations?.length ? 'DENOMINATIONS' : 'TOTAL');
@@ -364,6 +405,10 @@ export class CashRegisterService {
       movementsOut,
       movementsInUsd,
       movementsOutUsd,
+      creditPaymentsIn,
+      creditPaymentsInUsd,
+      otherMovementsIn,
+      otherMovementsInUsd,
       salesCount: activeSales.length || register._count?.sales || 0,
       salesByChannel,
       openedById: register.cashierId || register.openedById,
@@ -568,6 +613,10 @@ export class CashRegisterService {
         movementsOut: null,
         movementsInUsd: null,
         movementsOutUsd: null,
+        creditPaymentsIn: null,
+        creditPaymentsInUsd: null,
+        otherMovementsIn: null,
+        otherMovementsInUsd: null,
         salesByChannel: null,
         tipsSummary: null,
       };
@@ -588,6 +637,10 @@ export class CashRegisterService {
           movementsOut: null,
           movementsInUsd: null,
           movementsOutUsd: null,
+          creditPaymentsIn: null,
+          creditPaymentsInUsd: null,
+          otherMovementsIn: null,
+          otherMovementsInUsd: null,
           tipsSummary: null,
         },
       };
@@ -1304,13 +1357,23 @@ export class CashRegisterService {
     let movementsOutNioDec = new Prisma.Decimal(0);
     let movementsInUsdDec = new Prisma.Decimal(0);
     let movementsOutUsdDec = new Prisma.Decimal(0);
+    let creditPaymentsInNioDec = new Prisma.Decimal(0);
+    let otherMovementsInNioDec = new Prisma.Decimal(0);
+    let creditPaymentsInUsdDec = new Prisma.Decimal(0);
+    let otherMovementsInUsdDec = new Prisma.Decimal(0);
 
     for (const m of register.movements) {
       const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0).toDecimalPlaces(2);
       const isUsd = (m.currency || '').toUpperCase() === 'USD';
+      const isCreditPayment = (m as any).source === 'CREDIT_PAYMENT';
       if (isUsd) {
         if (m.type === "ENTRADA" || (m as any).type === "IN") {
           movementsInUsdDec = movementsInUsdDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInUsdDec = creditPaymentsInUsdDec.plus(amt);
+          } else {
+            otherMovementsInUsdDec = otherMovementsInUsdDec.plus(amt);
+          }
         }
         if (m.type === "SALIDA" || (m as any).type === "OUT") {
           movementsOutUsdDec = movementsOutUsdDec.plus(amt);
@@ -1318,6 +1381,11 @@ export class CashRegisterService {
       } else {
         if (m.type === "ENTRADA" || (m as any).type === "IN") {
           movementsInNioDec = movementsInNioDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInNioDec = creditPaymentsInNioDec.plus(amt);
+          } else {
+            otherMovementsInNioDec = otherMovementsInNioDec.plus(amt);
+          }
         }
         if (m.type === "SALIDA" || (m as any).type === "OUT") {
           movementsOutNioDec = movementsOutNioDec.plus(amt);
@@ -1554,6 +1622,10 @@ export class CashRegisterService {
       denominations,
       countMode,
       tipsSummary: closeTipsCalc.tipsSummary,
+      creditPaymentsIn: Number(creditPaymentsInNioDec.toDecimalPlaces(2)),
+      creditPaymentsInUsd: Number(creditPaymentsInUsdDec.toDecimalPlaces(2)),
+      otherMovementsIn: Number(otherMovementsInNioDec.toDecimalPlaces(2)),
+      otherMovementsInUsd: Number(otherMovementsInUsdDec.toDecimalPlaces(2)),
     };
 
     const updateResult = await this.prisma.cashRegister.updateMany({
@@ -1907,6 +1979,7 @@ export class CashRegisterService {
         cashRegisterId: register.id,
         userId,
         type: movementType,
+        source: null,
         amount: amountDec,
         concept,
         currency,
@@ -1932,6 +2005,7 @@ export class CashRegisterService {
       ...movement,
       type: movement.type === 'SALIDA' ? 'OUT' : 'IN',
       rawType: movement.type,
+      source: movement.source ?? null,
       reason: movement.concept,
       amount: Number(movement.amount),
       currency: movement.currency,
@@ -1991,15 +2065,34 @@ export class CashRegisterService {
     let movementsOutNioDec = new Prisma.Decimal(0);
     let movementsInUsdDec = new Prisma.Decimal(0);
     let movementsOutUsdDec = new Prisma.Decimal(0);
+    let creditPaymentsInNioDec = new Prisma.Decimal(0);
+    let otherMovementsInNioDec = new Prisma.Decimal(0);
+    let creditPaymentsInUsdDec = new Prisma.Decimal(0);
+    let otherMovementsInUsdDec = new Prisma.Decimal(0);
 
     for (const m of register.movements) {
       const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0);
       const isUsd = (m.currency || '').toUpperCase() === 'USD';
+      const isCreditPayment = (m as any).source === 'CREDIT_PAYMENT';
       if (isUsd) {
-        if (m.type === "ENTRADA" || (m as any).type === "IN") movementsInUsdDec = movementsInUsdDec.plus(amt);
+        if (m.type === "ENTRADA" || (m as any).type === "IN") {
+          movementsInUsdDec = movementsInUsdDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInUsdDec = creditPaymentsInUsdDec.plus(amt);
+          } else {
+            otherMovementsInUsdDec = otherMovementsInUsdDec.plus(amt);
+          }
+        }
         if (m.type === "SALIDA" || (m as any).type === "OUT") movementsOutUsdDec = movementsOutUsdDec.plus(amt);
       } else {
-        if (m.type === "ENTRADA" || (m as any).type === "IN") movementsInNioDec = movementsInNioDec.plus(amt);
+        if (m.type === "ENTRADA" || (m as any).type === "IN") {
+          movementsInNioDec = movementsInNioDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInNioDec = creditPaymentsInNioDec.plus(amt);
+          } else {
+            otherMovementsInNioDec = otherMovementsInNioDec.plus(amt);
+          }
+        }
         if (m.type === "SALIDA" || (m as any).type === "OUT") movementsOutNioDec = movementsOutNioDec.plus(amt);
       }
     }
@@ -2037,6 +2130,10 @@ export class CashRegisterService {
         movementsOut: Number(movementsOutNioDec.toDecimalPlaces(2)),
         movementsInUsd: Number(movementsInUsdDec.toDecimalPlaces(2)),
         movementsOutUsd: Number(movementsOutUsdDec.toDecimalPlaces(2)),
+        creditPaymentsIn: Number(creditPaymentsInNioDec.toDecimalPlaces(2)),
+        creditPaymentsInUsd: Number(creditPaymentsInUsdDec.toDecimalPlaces(2)),
+        otherMovementsIn: Number(otherMovementsInNioDec.toDecimalPlaces(2)),
+        otherMovementsInUsd: Number(otherMovementsInUsdDec.toDecimalPlaces(2)),
         currentCash: Number(currentCashDec.toDecimalPlaces(2)),
         currentCashUsd: Number(currentCashUsdDec.toDecimalPlaces(2)),
         salesCount: register.sales.length,
