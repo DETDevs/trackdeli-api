@@ -2509,6 +2509,7 @@ WHERE a."customerId" = c."id"
       await this.ensurePushUserSchedulesSchema();
       await this.ensureSupplierReturnsSchema();
       await this.ensurePreorderReceiptLinksConstraintSchema();
+      await this.ensurePurchaseFinancialsSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -11049,6 +11050,42 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 447b - Constraint pos_receipt_links_document_target_check actualizado para aceptar PREORDER.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 452a - Desglose financiero real en compras (subtotal y descuento siempre sin IVA,
+   * IVA total/por línea, exento y bandera costIncludesTax). Todas nullable para no tocar
+   * compras históricas. DDL idempotente con withAdvisoryLock(340041).
+   */
+  private async ensurePurchaseFinancialsSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340041,
+      'ensurePurchaseFinancialsSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_purchases"
+            ADD COLUMN IF NOT EXISTS "subtotal" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "discountAmount" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "discountPct" DECIMAL(7, 4),
+            ADD COLUMN IF NOT EXISTS "taxAmount" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "taxRate" DECIMAL(5, 4),
+            ADD COLUMN IF NOT EXISTS "costIncludesTax" BOOLEAN;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_purchase_items"
+            ADD COLUMN IF NOT EXISTS "grossUnitCost" DECIMAL(12, 4),
+            ADD COLUMN IF NOT EXISTS "lineDiscountPct" DECIMAL(7, 4),
+            ADD COLUMN IF NOT EXISTS "lineDiscountAmount" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "taxExempt" BOOLEAN,
+            ADD COLUMN IF NOT EXISTS "taxAmount" DECIMAL(12, 2);
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 452a - Columnas financieras de compras (pos_purchases y pos_purchase_items) sincronizadas.',
         );
       },
     );

@@ -22,6 +22,8 @@ export interface InvoiceTaxDetection {
   difference: number | null;
   source: InvoiceTaxDetectionSource;
   message: string | null;
+  /** 452a: true si el descuento general parece aplicado después del IVA en vez de antes */
+  discountOrderWarning?: boolean;
   /** 392a: Solo presente cuando linePrices === 'MISMATCH' */
   suspectLines?: InvoiceSuspectLine[];
   /** 392a: Presente cuando linePrices === 'MISMATCH' y no hay líneas anómalas */
@@ -32,8 +34,12 @@ export interface DetectInvoiceTaxInput {
   lines: Array<{
     quantity: number;
     unitCost: number | null;
+    lineTotal?: number | null;
+    taxExempt?: boolean | null;
   }>;
   subtotal: number | null;
+  discountAmount?: number | null;
+  discountPct?: number | null;
   tax: number | null;
   total: number | null;
   headerTaxRate?: number | null;
@@ -97,6 +103,9 @@ export function detectInvoiceTaxInclusion(
   const lines = Array.isArray(input.lines) ? input.lines : [];
   const sumLines = round2(
     lines.reduce((acc, l) => {
+      if (l.lineTotal != null && Number.isFinite(Number(l.lineTotal))) {
+        return acc + Number(l.lineTotal);
+      }
       const qty = Number(l.quantity);
       const uc = l.unitCost != null ? Number(l.unitCost) : NaN;
       if (!Number.isFinite(qty) || !Number.isFinite(uc)) return acc;
@@ -105,37 +114,97 @@ export function detectInvoiceTaxInclusion(
   );
 
   const subtotal = toFiniteOrNull(input.subtotal);
+  const rawDiscAmt = toFiniteOrNull(input.discountAmount);
+  const rawDiscPct = toFiniteOrNull(input.discountPct);
   const tax = toFiniteOrNull(input.tax);
   const total = toFiniteOrNull(input.total);
 
-  // Referencia efectiva de subtotal cuando falta subtotal explícito pero vienen total y tax
+  const generalDiscount =
+    rawDiscAmt != null && rawDiscAmt > 0
+      ? round2(rawDiscAmt)
+      : rawDiscPct != null && rawDiscPct > 0 && subtotal != null && subtotal > 0
+        ? round2(subtotal * (rawDiscPct / 100))
+        : 0;
+
+  // Referencia efectiva de subtotal (antes del descuento general si se conoce)
   const effectiveSubtotal =
     subtotal != null && subtotal > 0
       ? subtotal
       : total != null && tax != null && tax >= 0 && total > tax
-        ? round2(total - tax)
+        ? round2(total - tax + generalDiscount)
         : null;
+
+  const effectiveNetSubtotal =
+    effectiveSubtotal != null
+      ? round2(Math.max(0, effectiveSubtotal - generalDiscount))
+      : null;
 
   // Referencia efectiva de total cuando falta total explícito pero vienen subtotal y tax
   const effectiveTotal =
     total != null && total > 0
       ? total
-      : effectiveSubtotal != null && tax != null && tax >= 0
-        ? round2(effectiveSubtotal + tax)
+      : effectiveNetSubtotal != null && tax != null && tax >= 0
+        ? round2(effectiveNetSubtotal + tax)
         : null;
 
+  // 452a (HACER A.6): Si hay líneas marcadas como exentas, calcular tasa sobre la base gravada
+  const hasExemptLines = lines.some((l) => l.taxExempt === true);
+  const headerRateNorm = normalizeHeaderTaxRate(input.headerTaxRate);
+
   let taxRate: number | null = null;
-  if (tax != null && tax > 0 && effectiveSubtotal != null && effectiveSubtotal > 0) {
-    taxRate = round2(tax / effectiveSubtotal);
+  if (hasExemptLines && headerRateNorm != null) {
+    taxRate = headerRateNorm;
+  } else if (
+    tax != null &&
+    tax > 0 &&
+    effectiveNetSubtotal != null &&
+    effectiveNetSubtotal > 0
+  ) {
+    const derived = round2(tax / effectiveNetSubtotal);
+    taxRate = hasExemptLines && derived < 0.14 ? headerRateNorm ?? derived : derived;
   } else if (
     effectiveTotal != null &&
-    effectiveSubtotal != null &&
-    effectiveSubtotal > 0 &&
-    effectiveTotal > effectiveSubtotal
+    effectiveNetSubtotal != null &&
+    effectiveNetSubtotal > 0 &&
+    effectiveTotal > effectiveNetSubtotal
   ) {
-    taxRate = round2(effectiveTotal / effectiveSubtotal - 1);
+    taxRate = round2(effectiveTotal / effectiveNetSubtotal - 1);
   } else {
-    taxRate = normalizeHeaderTaxRate(input.headerTaxRate);
+    taxRate = headerRateNorm;
+  }
+
+  // 452a (HACER B.3): Detectar si el descuento general parece aplicado DESPUÉS del IVA
+  if (generalDiscount > 0 && tax != null && tax > 0 && effectiveSubtotal != null) {
+    const rateToCheck = headerRateNorm ?? (taxRate != null && taxRate <= 0.3 ? taxRate : null);
+    const exceedsMaxAfterDisc =
+      rateToCheck != null &&
+      effectiveNetSubtotal != null &&
+      tax > round2(effectiveNetSubtotal * rateToCheck) + 1.0;
+    const pctComputedAfterTax =
+      rawDiscPct != null &&
+      rawDiscPct > 0 &&
+      rawDiscAmt != null &&
+      Math.abs(rawDiscAmt - round2((effectiveSubtotal + tax) * (rawDiscPct / 100))) <= 1.0 &&
+      Math.abs(rawDiscAmt - round2(effectiveSubtotal * (rawDiscPct / 100))) > 1.0;
+
+    if (exceedsMaxAfterDisc || pctComputedAfterTax) {
+      return {
+        linePrices: 'MISMATCH',
+        taxRate: rateToCheck,
+        sumLines,
+        subtotal: subtotal ?? effectiveSubtotal,
+        tax,
+        total: total ?? effectiveTotal,
+        difference:
+          effectiveTotal != null && effectiveNetSubtotal != null
+            ? round2(effectiveNetSubtotal + tax - effectiveTotal)
+            : null,
+        source: 'TOTALS',
+        discountOrderWarning: true,
+        message:
+          'El descuento general parece aplicado después del IVA en lugar de antes del IVA. Revisá los montos manualmente antes de registrar.',
+      };
+    }
   }
 
   const hasEnoughTotals =
@@ -148,10 +217,24 @@ export function detectInvoiceTaxInclusion(
     const tol = Math.max(1, Math.abs(effectiveTotal!) * 0.001);
     const diffTotal = round2(sumLines - effectiveTotal!);
     const diffSubtotal = round2(sumLines - effectiveSubtotal!);
+    const diffNetSubtotal =
+      effectiveNetSubtotal != null ? round2(sumLines - effectiveNetSubtotal) : diffSubtotal;
     const matchesTotal = Math.abs(diffTotal) <= tol;
-    const matchesSubtotal = Math.abs(diffSubtotal) <= tol;
+    const matchesSubtotal =
+      Math.abs(diffSubtotal) <= tol ||
+      (generalDiscount > 0 && Math.abs(diffNetSubtotal) <= tol);
+    // Si la factura trae precios con IVA incluido y descuento general antes de IVA,
+    // sumLines puede coincidir con total + descuentoConIva
+    const discWithTax =
+      generalDiscount > 0 && taxRate != null && taxRate > 0
+        ? round2(generalDiscount * (1 + taxRate))
+        : generalDiscount;
+    const diffTotalBeforeGeneralDisc =
+      generalDiscount > 0 ? round2(sumLines - (effectiveTotal! + discWithTax)) : diffTotal;
+    const matchesIncludedBeforeGeneralDisc =
+      generalDiscount > 0 && Math.abs(diffTotalBeforeGeneralDisc) <= tol;
 
-    if (matchesTotal && !matchesSubtotal) {
+    if ((matchesTotal || matchesIncludedBeforeGeneralDisc) && !matchesSubtotal) {
       const pctLabel =
         taxRate != null && taxRate > 0 ? ` (${Math.round(taxRate * 100)} %)` : '';
       return {
@@ -161,7 +244,7 @@ export function detectInvoiceTaxInclusion(
         subtotal: subtotal ?? effectiveSubtotal,
         tax,
         total: total ?? effectiveTotal,
-        difference: diffTotal,
+        difference: matchesTotal ? diffTotal : diffTotalBeforeGeneralDisc,
         source: 'TOTALS',
         message: `Los precios de esta factura ya incluyen IVA${pctLabel}.`,
       };
@@ -170,6 +253,8 @@ export function detectInvoiceTaxInclusion(
     if (matchesSubtotal) {
       const pctLabel =
         taxRate != null && taxRate > 0 ? ` (${Math.round(taxRate * 100)} % aparte)` : '';
+      const bestDiff =
+        Math.abs(diffSubtotal) <= Math.abs(diffNetSubtotal) ? diffSubtotal : diffNetSubtotal;
       return {
         linePrices: 'EXCLUDED',
         taxRate,
@@ -177,7 +262,7 @@ export function detectInvoiceTaxInclusion(
         subtotal: subtotal ?? effectiveSubtotal,
         tax,
         total: total ?? effectiveTotal,
-        difference: diffSubtotal,
+        difference: bestDiff,
         source: 'TOTALS',
         message: `Los precios de esta factura no incluyen IVA${pctLabel}.`,
       };

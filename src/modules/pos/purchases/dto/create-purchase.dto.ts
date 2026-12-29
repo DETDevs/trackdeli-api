@@ -5,6 +5,7 @@ import {
   ValidateNested,
   IsNumber,
   Min,
+  Max,
   IsBoolean,
   ArrayMinSize,
   ArrayMaxSize,
@@ -130,6 +131,53 @@ export class PurchaseItemDto {
   @IsString()
   @MaxLength(100)
   supplierCode?: string;
+
+  /** 452a: Total impreso de la línea (si viene, se usa para el cuadre contra subtotal) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El total de línea debe ser un número.' })
+  @Min(0)
+  lineTotal?: number | null;
+
+  /** 452a: Costo unitario bruto impreso antes de descuentos (opcional) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El costo unitario bruto debe ser un número.' })
+  @Min(0)
+  grossUnitCost?: number | null;
+
+  /** 452a: Porcentaje de descuento de línea (0–100) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El porcentaje de descuento de línea debe ser un número.' })
+  @Min(0)
+  @Max(100)
+  lineDiscountPct?: number | null;
+
+  /** 452a: Monto de descuento de línea */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El monto de descuento de línea debe ser un número.' })
+  @Min(0)
+  lineDiscountAmount?: number | null;
+
+  /** 452a: true si el producto/línea está exento de IVA */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsBoolean()
+  taxExempt?: boolean | null;
+
+  /** 452a: IVA explícito de la línea (opcional; si se omite y la factura tiene IVA, se prorratea) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El IVA de línea debe ser un número.' })
+  @Min(0)
+  taxAmount?: number | null;
 }
 
 export class CreatePurchaseDto {
@@ -188,6 +236,67 @@ export class CreatePurchaseDto {
   @IsOptional()
   @IsIn(['INCLUDED', 'EXCLUDED', 'MISMATCH', 'UNKNOWN'])
   taxLinePrices?: 'INCLUDED' | 'EXCLUDED' | 'MISMATCH' | 'UNKNOWN';
+
+  /** 452a: Subtotal de la factura SIEMPRE sin IVA y antes del descuento general */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El subtotal debe ser un número.' })
+  @Min(0)
+  subtotal?: number | null;
+
+  /** 452a: Descuento general al pie SIEMPRE sin IVA */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El descuento general debe ser un número.' })
+  @Min(0)
+  discountAmount?: number | null;
+
+  /** 452a: Porcentaje de descuento general (0–100) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El porcentaje de descuento general debe ser un número.' })
+  @Min(0)
+  @Max(100)
+  discountPct?: number | null;
+
+  /** 452a: IVA total de la factura */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El monto de IVA debe ser un número.' })
+  @Min(0)
+  taxAmount?: number | null;
+
+  /** 452a: Tasa de IVA (decimal 0–1, ej. 0.15) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'La tasa de IVA debe ser un número.' })
+  @Min(0)
+  @Max(100)
+  taxRate?: number | null;
+
+  /** 452a: Total real de la factura (siempre con IVA y con descuentos) */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @Type(() => Number)
+  @IsNumber({}, { message: 'El total de la factura debe ser un número.' })
+  @Min(0)
+  invoiceTotal?: number | null;
+
+  /** 452a: true si los costos del inventario se guardan con IVA; false si sin IVA */
+  @IsOptional()
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsBoolean()
+  costIncludesTax?: boolean | null;
+
+  /** 452a: true si los unitCost enviados aún no tienen repartido el descuento general */
+  @IsOptional()
+  @IsBoolean()
+  applyGeneralDiscountToItems?: boolean;
 
   @IsArray()
   @ArrayMinSize(1)

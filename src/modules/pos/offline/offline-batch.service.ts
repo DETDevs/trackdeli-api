@@ -42,6 +42,7 @@ import {
   RawSaleItemCalculationInput,
 } from "../sales/utils/sale-calculation.util";
 import { round3, validateProductQuantity } from "../products/product-unit.util";
+import { resolvePurchaseFinancials } from "../purchases/purchase-financials.util";
 import {
   isPharmacyIndustry,
   parsePharmacyItemType,
@@ -5436,6 +5437,47 @@ export class OfflineBatchService {
       });
     }
 
+    // 452a: Soportar campos financieros opcionales en compras offline; si no vienen, comportamiento idéntico a hoy
+    let offlineFinancials: ReturnType<typeof resolvePurchaseFinancials>;
+    try {
+      offlineFinancials = resolvePurchaseFinancials(
+        {
+          subtotal: payload.subtotal,
+          discountAmount: payload.discountAmount,
+          discountPct: payload.discountPct,
+          taxAmount: payload.taxAmount,
+          taxRate: payload.taxRate,
+          invoiceTotal: payload.invoiceTotal,
+          costIncludesTax: payload.costIncludesTax,
+          applyGeneralDiscountToItems: payload.applyGeneralDiscountToItems,
+        },
+        rawItems.map((it: any, idx: number) => ({
+          quantity: preparedItems[idx].quantity,
+          unitCost: Number(preparedItems[idx].unitCostDec),
+          lineTotal: it?.lineTotal,
+          grossUnitCost: it?.grossUnitCost,
+          lineDiscountPct: it?.lineDiscountPct,
+          lineDiscountAmount: it?.lineDiscountAmount,
+          taxExempt: it?.taxExempt,
+          taxAmount: it?.taxAmount,
+        })),
+      );
+    } catch (finErr: any) {
+      const resp = finErr?.getResponse?.();
+      throw new OpRejectedError(
+        resp?.code || "INVALID_PURCHASE_FINANCIALS",
+        resp?.message || finErr?.message || "Los totales de la compra no cuadran.",
+      );
+    }
+
+    if (!offlineFinancials.isLegacy) {
+      calculatedTotalDec = offlineFinancials.totalDec;
+      for (let i = 0; i < preparedItems.length; i++) {
+        preparedItems[i].unitCostDec = offlineFinancials.items[i].effectiveUnitCostDec;
+        preparedItems[i].subtotalDec = offlineFinancials.items[i].subtotalDec;
+      }
+    }
+
     const trimmedInvoice =
       typeof payload.invoiceNumber === "string" && payload.invoiceNumber.trim()
         ? payload.invoiceNumber.trim().slice(0, 100)
@@ -5451,12 +5493,24 @@ export class OfflineBatchService {
           typeof payload.notes === "string" ? payload.notes.trim() || null : null,
         status: PurchaseStatus.RECEIVED,
         total: calculatedTotalDec,
+        ...(!offlineFinancials.isLegacy
+          ? {
+              subtotal: offlineFinancials.subtotalDec,
+              discountAmount: offlineFinancials.discountAmountDec,
+              discountPct: offlineFinancials.discountPctDec,
+              taxAmount: offlineFinancials.taxAmountDec,
+              taxRate: offlineFinancials.taxRateDec,
+              costIncludesTax: offlineFinancials.costIncludesTax,
+            }
+          : {}),
         createdById: opUser.id,
         createdAt: occurredAt,
       },
     });
 
-    for (const item of preparedItems) {
+    for (let itemIdx = 0; itemIdx < preparedItems.length; itemIdx++) {
+      const item = preparedItems[itemIdx];
+      const finItem = offlineFinancials.items[itemIdx];
       await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${item.productId} FOR UPDATE`;
       const product = await tx.product.findFirst({
         where: { id: item.productId, businessId },
@@ -5513,6 +5567,15 @@ export class OfflineBatchService {
           unitCost: item.unitCostDec,
           subtotal: item.subtotalDec,
           conversionFactor: new Prisma.Decimal(1),
+          ...(!offlineFinancials.isLegacy
+            ? {
+                grossUnitCost: finItem.grossUnitCostDec,
+                lineDiscountPct: finItem.lineDiscountPctDec,
+                lineDiscountAmount: finItem.lineDiscountAmountDec,
+                taxExempt: finItem.taxExempt,
+                taxAmount: finItem.taxAmountDec,
+              }
+            : {}),
           createdAt: occurredAt,
         },
       });
