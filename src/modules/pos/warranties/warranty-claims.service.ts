@@ -1494,7 +1494,7 @@ export class WarrantyClaimsService {
   ) {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
-    const uniqueIds = Array.from(new Set(dto.ids.map((id) => id.trim()).filter(Boolean)));
+    const uniqueIds = Array.from(new Set(dto.ids.map((id) => id.trim()).filter(Boolean))).sort();
     if (uniqueIds.length === 0) {
       throw new BadRequestException('Debés indicar al menos una unidad dañada.');
     }
@@ -1511,6 +1511,22 @@ export class WarrantyClaimsService {
             'El proveedor indicado no existe o no pertenece a este negocio.',
           );
         }
+      }
+
+      // 457a: Bloquear filas en orden determinístico antes de leer/actualizar estado
+      const lockedRows = await tx.$queryRaw<Array<{ id: string; status: string }>>`
+        SELECT "id", "status"::text AS "status"
+        FROM "pos_warranty_damaged_units"
+        WHERE "businessId" = ${businessId}
+          AND "id" = ANY(${uniqueIds}::text[])
+        ORDER BY "id" ASC
+        FOR UPDATE
+      `;
+
+      if (lockedRows.length !== uniqueIds.length) {
+        throw new NotFoundException(
+          'Una o más unidades dañadas no existen o no pertenecen a este negocio.',
+        );
       }
 
       const units = await tx.posWarrantyDamagedUnit.findMany({
@@ -1539,7 +1555,7 @@ export class WarrantyClaimsService {
       const sentReference = dto.sentReference?.trim() || null;
       const sentNotes = dto.sentNotes?.trim() || null;
 
-      await tx.posWarrantyDamagedUnit.updateMany({
+      const updateRes = await tx.posWarrantyDamagedUnit.updateMany({
         where: { businessId, id: { in: uniqueIds }, status: 'PENDING_SUPPLIER' },
         data: {
           status: 'SENT_TO_SUPPLIER',
@@ -1556,6 +1572,16 @@ export class WarrantyClaimsService {
             : {}),
         },
       });
+
+      if (updateRes.count !== uniqueIds.length) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'DAMAGED_UNIT_INVALID_STATUS',
+          message:
+            'Una o más unidades dañadas ya cambiaron de estado. Actualizá la pantalla e intentá de nuevo.',
+        });
+      }
 
       await this.auditService.record(
         {
@@ -1600,7 +1626,7 @@ export class WarrantyClaimsService {
   ) {
     await this.warrantiesService.assertModuleEnabled(businessId);
 
-    const uniqueIds = Array.from(new Set(dto.ids.map((id) => id.trim()).filter(Boolean)));
+    const uniqueIds = Array.from(new Set(dto.ids.map((id) => id.trim()).filter(Boolean))).sort();
     if (uniqueIds.length === 0) {
       throw new BadRequestException('Debés indicar al menos una unidad dañada.');
     }
@@ -1611,6 +1637,22 @@ export class WarrantyClaimsService {
         select: { id: true, tracksBatches: true },
       });
       if (!business) throw new NotFoundException('Negocio no encontrado.');
+
+      // 457a: Bloquear filas en orden determinístico para evitar doble suma de inventario por doble clic o concurrencia
+      const lockedRows = await tx.$queryRaw<Array<{ id: string; status: string }>>`
+        SELECT "id", "status"::text AS "status"
+        FROM "pos_warranty_damaged_units"
+        WHERE "businessId" = ${businessId}
+          AND "id" = ANY(${uniqueIds}::text[])
+        ORDER BY "id" ASC
+        FOR UPDATE
+      `;
+
+      if (lockedRows.length !== uniqueIds.length) {
+        throw new NotFoundException(
+          'Una o más unidades dañadas no existen o no pertenecen a este negocio.',
+        );
+      }
 
       const units = await tx.posWarrantyDamagedUnit.findMany({
         where: { businessId, id: { in: uniqueIds } },
@@ -1675,6 +1717,33 @@ export class WarrantyClaimsService {
         const claimRef = unit.claim?.claimNumber || unit.id;
 
         if (dto.resolution === 'RESOLVED_REPLACED') {
+          // 457a: Exigir estado esperado en el UPDATE antes de tocar inventario
+          const claimRes = await tx.posWarrantyDamagedUnit.updateMany({
+            where: {
+              id: unit.id,
+              businessId,
+              status: { in: ['PENDING_SUPPLIER', 'SENT_TO_SUPPLIER'] },
+            },
+            data: {
+              status: 'RESOLVED_REPLACED',
+              lossAmount: 0,
+              creditAmount: null,
+              creditReference: null,
+              resolvedAt: now,
+              resolvedById: actorId,
+              resolvedByName: actorName,
+              resolvedNotes,
+            },
+          });
+          if (claimRes.count !== 1) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'DAMAGED_UNIT_ALREADY_RESOLVED',
+              message: `La unidad del reclamo ${claimRef} ya fue resuelta.`,
+            });
+          }
+
           // Decisión #1 de Alex: la reposición del proveedor entra al stock del producto dañado (original)
           if (unit.productId) {
             const origProduct = await tx.product.findFirst({
@@ -1762,18 +1831,8 @@ export class WarrantyClaimsService {
             }
           }
 
-          const saved = await tx.posWarrantyDamagedUnit.update({
+          const saved = await tx.posWarrantyDamagedUnit.findUniqueOrThrow({
             where: { id: unit.id },
-            data: {
-              status: 'RESOLVED_REPLACED',
-              lossAmount: 0,
-              creditAmount: null,
-              creditReference: null,
-              resolvedAt: now,
-              resolvedById: actorId,
-              resolvedByName: actorName,
-              resolvedNotes,
-            },
             include: {
               claim: { select: { id: true, claimNumber: true } },
               warranty: { select: { id: true, warrantyNumber: true } },
@@ -1783,8 +1842,12 @@ export class WarrantyClaimsService {
           results.push(saved);
         } else if (dto.resolution === 'RESOLVED_CREDIT') {
           // Decisión #3 de Alex: se guarda en la unidad dañada sin tocar cuentas por pagar
-          const saved = await tx.posWarrantyDamagedUnit.update({
-            where: { id: unit.id },
+          const claimRes = await tx.posWarrantyDamagedUnit.updateMany({
+            where: {
+              id: unit.id,
+              businessId,
+              status: { in: ['PENDING_SUPPLIER', 'SENT_TO_SUPPLIER'] },
+            },
             data: {
               status: 'RESOLVED_CREDIT',
               lossAmount: 0,
@@ -1795,6 +1858,17 @@ export class WarrantyClaimsService {
               resolvedByName: actorName,
               resolvedNotes,
             },
+          });
+          if (claimRes.count !== 1) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'DAMAGED_UNIT_ALREADY_RESOLVED',
+              message: `La unidad del reclamo ${claimRef} ya fue resuelta.`,
+            });
+          }
+          const saved = await tx.posWarrantyDamagedUnit.findUniqueOrThrow({
+            where: { id: unit.id },
             include: {
               claim: { select: { id: true, claimNumber: true } },
               warranty: { select: { id: true, warrantyNumber: true } },
@@ -1804,8 +1878,12 @@ export class WarrantyClaimsService {
           results.push(saved);
         } else {
           // RESOLVED_REJECTED: pérdida = costo de la unidad, nada entra al stock
-          const saved = await tx.posWarrantyDamagedUnit.update({
-            where: { id: unit.id },
+          const claimRes = await tx.posWarrantyDamagedUnit.updateMany({
+            where: {
+              id: unit.id,
+              businessId,
+              status: { in: ['PENDING_SUPPLIER', 'SENT_TO_SUPPLIER'] },
+            },
             data: {
               status: 'RESOLVED_REJECTED',
               lossAmount: round2(unit.unitCost),
@@ -1816,6 +1894,17 @@ export class WarrantyClaimsService {
               resolvedByName: actorName,
               resolvedNotes,
             },
+          });
+          if (claimRes.count !== 1) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'DAMAGED_UNIT_ALREADY_RESOLVED',
+              message: `La unidad del reclamo ${claimRef} ya fue resuelta.`,
+            });
+          }
+          const saved = await tx.posWarrantyDamagedUnit.findUniqueOrThrow({
+            where: { id: unit.id },
             include: {
               claim: { select: { id: true, claimNumber: true } },
               warranty: { select: { id: true, warrantyNumber: true } },

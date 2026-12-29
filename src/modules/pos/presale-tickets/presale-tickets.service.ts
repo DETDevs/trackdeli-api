@@ -108,7 +108,8 @@ export class PresaleTicketsService {
       if (dec > 0) {
         await tx.$executeRaw`
           UPDATE "pos_products"
-          SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+          SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+              "updatedAt" = NOW()
           WHERE "id" = ${pid}
         `;
       }
@@ -903,7 +904,8 @@ export class PresaleTicketsService {
               const releaseSimple = Math.min(diff, oldReserved);
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" - ${releaseSimple})
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${releaseSimple}),
+                    "updatedAt" = NOW()
                 WHERE "id" = ${item.productId}
               `;
             }
@@ -920,7 +922,8 @@ export class PresaleTicketsService {
                 if (releaseComp > 0) {
                   await tx.$executeRaw`
                     UPDATE "pos_products"
-                    SET "reservedStock" = GREATEST(0, "reservedStock" - ${releaseComp})
+                    SET "reservedStock" = GREATEST(0, "reservedStock" - ${releaseComp}),
+                        "updatedAt" = NOW()
                     WHERE "id" = ${rc.productId}
                   `;
                 }

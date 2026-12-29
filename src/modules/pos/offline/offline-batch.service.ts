@@ -42,6 +42,7 @@ import {
   RawSaleItemCalculationInput,
 } from "../sales/utils/sale-calculation.util";
 import { round3, validateProductQuantity } from "../products/product-unit.util";
+import { resolvePurchaseFinancials } from "../purchases/purchase-financials.util";
 import {
   isPharmacyIndustry,
   parsePharmacyItemType,
@@ -5436,6 +5437,47 @@ export class OfflineBatchService {
       });
     }
 
+    // 452a: Soportar campos financieros opcionales en compras offline; si no vienen, comportamiento idéntico a hoy
+    let offlineFinancials: ReturnType<typeof resolvePurchaseFinancials>;
+    try {
+      offlineFinancials = resolvePurchaseFinancials(
+        {
+          subtotal: payload.subtotal,
+          discountAmount: payload.discountAmount,
+          discountPct: payload.discountPct,
+          taxAmount: payload.taxAmount,
+          taxRate: payload.taxRate,
+          invoiceTotal: payload.invoiceTotal,
+          costIncludesTax: payload.costIncludesTax,
+          applyGeneralDiscountToItems: payload.applyGeneralDiscountToItems,
+        },
+        rawItems.map((it: any, idx: number) => ({
+          quantity: preparedItems[idx].quantity,
+          unitCost: Number(preparedItems[idx].unitCostDec),
+          lineTotal: it?.lineTotal,
+          grossUnitCost: it?.grossUnitCost,
+          lineDiscountPct: it?.lineDiscountPct,
+          lineDiscountAmount: it?.lineDiscountAmount,
+          taxExempt: it?.taxExempt,
+          taxAmount: it?.taxAmount,
+        })),
+      );
+    } catch (finErr: any) {
+      const resp = finErr?.getResponse?.();
+      throw new OpRejectedError(
+        resp?.code || "INVALID_PURCHASE_FINANCIALS",
+        resp?.message || finErr?.message || "Los totales de la compra no cuadran.",
+      );
+    }
+
+    if (!offlineFinancials.isLegacy) {
+      calculatedTotalDec = offlineFinancials.totalDec;
+      for (let i = 0; i < preparedItems.length; i++) {
+        preparedItems[i].unitCostDec = offlineFinancials.items[i].effectiveUnitCostDec;
+        preparedItems[i].subtotalDec = offlineFinancials.items[i].subtotalDec;
+      }
+    }
+
     const trimmedInvoice =
       typeof payload.invoiceNumber === "string" && payload.invoiceNumber.trim()
         ? payload.invoiceNumber.trim().slice(0, 100)
@@ -5451,12 +5493,24 @@ export class OfflineBatchService {
           typeof payload.notes === "string" ? payload.notes.trim() || null : null,
         status: PurchaseStatus.RECEIVED,
         total: calculatedTotalDec,
+        ...(!offlineFinancials.isLegacy
+          ? {
+              subtotal: offlineFinancials.subtotalDec,
+              discountAmount: offlineFinancials.discountAmountDec,
+              discountPct: offlineFinancials.discountPctDec,
+              taxAmount: offlineFinancials.taxAmountDec,
+              taxRate: offlineFinancials.taxRateDec,
+              costIncludesTax: offlineFinancials.costIncludesTax,
+            }
+          : {}),
         createdById: opUser.id,
         createdAt: occurredAt,
       },
     });
 
-    for (const item of preparedItems) {
+    for (let itemIdx = 0; itemIdx < preparedItems.length; itemIdx++) {
+      const item = preparedItems[itemIdx];
+      const finItem = offlineFinancials.items[itemIdx];
       await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${item.productId} FOR UPDATE`;
       const product = await tx.product.findFirst({
         where: { id: item.productId, businessId },
@@ -5513,6 +5567,15 @@ export class OfflineBatchService {
           unitCost: item.unitCostDec,
           subtotal: item.subtotalDec,
           conversionFactor: new Prisma.Decimal(1),
+          ...(!offlineFinancials.isLegacy
+            ? {
+                grossUnitCost: finItem.grossUnitCostDec,
+                lineDiscountPct: finItem.lineDiscountPctDec,
+                lineDiscountAmount: finItem.lineDiscountAmountDec,
+                taxExempt: finItem.taxExempt,
+                taxAmount: finItem.taxAmountDec,
+              }
+            : {}),
           createdAt: occurredAt,
         },
       });
@@ -6060,7 +6123,7 @@ export class OfflineBatchService {
   }
 
   // ═════════════════════════════════════════════════════════════════════════════
-  // 12. CREDIT_PAYMENT (336a — abono offline, replica comportamiento en línea sin CashMovement)
+  // 12. CREDIT_PAYMENT (336a / 463a — abono offline, con ingreso opt-in a caja)
   // ═════════════════════════════════════════════════════════════════════════════
   private async handleCreditPayment(
     tx: Prisma.TransactionClient,
@@ -6122,6 +6185,15 @@ export class OfflineBatchService {
       ? pmRaw
       : PosPaymentMethod.EFECTIVO) as PosPaymentMethod;
 
+    // 463a: El ingreso a caja se activa SOLO con addToCurrentShift === true (nunca solo por cashRegisterId)
+    const addToCurrentShift = payload.addToCurrentShift === true;
+    if (addToCurrentShift && paymentMethod !== PosPaymentMethod.EFECTIVO) {
+      throw new OpRejectedError(
+        "CASH_MOVEMENT_REQUIRES_CASH_METHOD",
+        "El ingreso a caja solo aplica cuando el método de pago es efectivo.",
+      );
+    }
+
     const explicitCreditAccountId =
       typeof payload.creditAccountId === "string" && payload.creditAccountId.trim()
         ? payload.creditAccountId.trim()
@@ -6171,6 +6243,69 @@ export class OfflineBatchService {
       );
     }
 
+    // 463a: Resolver turno abierto cuando addToCurrentShift === true (sin rechazar el abono si la caja ya cerró o no existe)
+    let openShiftId: string | null = null;
+    let missingShiftReason: string | null = null;
+    if (addToCurrentShift) {
+      const explicitShiftRequested = Boolean(
+        (typeof payload.cashRegisterId === "string" && payload.cashRegisterId.trim()) ||
+          (typeof payload.cashRegisterLocalId === "string" &&
+            payload.cashRegisterLocalId.trim()),
+      );
+      if (explicitShiftRequested) {
+        let resolvedShiftId: string | null = null;
+        try {
+          resolvedShiftId = await this.resolveLocalRef(
+            tx,
+            businessId,
+            device.deviceId,
+            payload.cashRegisterId,
+            payload.cashRegisterLocalId,
+            batchLocalIdToServerId,
+            rejectedLocalIds,
+            "turno de caja",
+          );
+        } catch {
+          resolvedShiftId = null;
+        }
+        if (resolvedShiftId) {
+          const shift = await tx.cashRegister.findFirst({
+            where: { id: resolvedShiftId, businessId },
+            select: { id: true, status: true },
+          });
+          if (shift && shift.status === "OPEN") {
+            openShiftId = shift.id;
+          } else if (shift) {
+            missingShiftReason =
+              "El turno de caja indicado ya estaba cerrado al sincronizar; el abono se registró sin movimiento de caja.";
+          } else {
+            missingShiftReason =
+              "El turno de caja indicado no existe al sincronizar; el abono se registró sin movimiento de caja.";
+          }
+        } else {
+          missingShiftReason =
+            "No se encontró el turno de caja indicado al sincronizar; el abono se registró sin movimiento de caja.";
+        }
+      } else {
+        const openDeviceShift = await tx.cashRegister.findFirst({
+          where: {
+            businessId,
+            deviceId: device.deviceId,
+            status: "OPEN",
+            OR: [{ registerSource: null }, { registerSource: { not: "WEB" } }],
+          },
+          orderBy: { openedAt: "desc" },
+          select: { id: true },
+        });
+        if (openDeviceShift) {
+          openShiftId = openDeviceShift.id;
+        } else {
+          missingShiftReason =
+            "No había un turno de caja abierto al sincronizar; el abono se registró sin movimiento de caja.";
+        }
+      }
+    }
+
     // Buscar cuentas abiertas: específica si viene creditAccountId, o FIFO por antigüedad
     const openAccounts = explicitCreditAccountId
       ? await tx.creditAccount.findMany({
@@ -6210,8 +6345,35 @@ export class OfflineBatchService {
       ) / 100;
 
     if (totalAvailableBalance <= 0) {
-      const reviewReason =
-        "El cliente ya no tenía saldo pendiente en el servidor al sincronizar el abono";
+      let zeroBalanceCashMovementId: string | null = null;
+      if (addToCurrentShift && openShiftId) {
+        const zeroBalanceConcept = `Abono cliente ${customer.name} (C$${requestedAmount.toFixed(2)} en revisión por saldo en cero)`.slice(
+          0,
+          300,
+        );
+        const createdCm = await tx.cashMovement.create({
+          data: {
+            businessId,
+            cashRegisterId: openShiftId,
+            userId: opUser.id,
+            type: MovementType.ENTRADA,
+            source: "CREDIT_PAYMENT",
+            amount: new Prisma.Decimal(requestedAmount.toFixed(2)),
+            concept: zeroBalanceConcept,
+            currency: "NIO",
+            exchangeRate: new Prisma.Decimal(1),
+            amountBase: new Prisma.Decimal(requestedAmount.toFixed(2)),
+            createdAt: occurredAt,
+          },
+        });
+        zeroBalanceCashMovementId = createdCm.id;
+      }
+
+      const reviewReason = missingShiftReason
+        ? `El cliente ya no tenía saldo pendiente en el servidor al sincronizar el abono. ${missingShiftReason}`
+        : zeroBalanceCashMovementId
+          ? "El cliente ya no tenía saldo pendiente en el servidor al sincronizar el abono. El efectivo recibido quedó registrado en caja para revisión"
+          : "El cliente ya no tenía saldo pendiente en el servidor al sincronizar el abono";
       const conflictData = {
         customerId: customer.id,
         customerName: customer.name,
@@ -6220,6 +6382,16 @@ export class OfflineBatchService {
         excessAmount: requestedAmount,
         serverBalanceBefore: 0,
         serverBalanceAfter: 0,
+        ...(addToCurrentShift
+          ? {
+              cashRegisterId: openShiftId,
+              cashMovementId: zeroBalanceCashMovementId,
+              cashMovementAmount: zeroBalanceCashMovementId ? requestedAmount : null,
+              ...(missingShiftReason
+                ? { cashMovementSkippedReason: missingShiftReason }
+                : {}),
+            }
+          : {}),
       };
       await tx.posOfflineReviewItem.create({
         data: {
@@ -6251,6 +6423,34 @@ export class OfflineBatchService {
       Math.round(Math.min(requestedAmount, totalAvailableBalance) * 100) / 100;
     const excessAmount =
       Math.round(Math.max(0, requestedAmount - totalAvailableBalance) * 100) / 100;
+
+    // 463a: Crear un único CashMovement de ENTRADA por TODO el efectivo recibido (incluyendo excedente si hubo)
+    let cashMovementId: string | null = null;
+    if (addToCurrentShift && openShiftId) {
+      const movementConcept =
+        excessAmount > 0.005
+          ? `Abono cliente ${customer.name} (C$${excessAmount.toFixed(2)} en revisión por excedente)`.slice(
+              0,
+              300,
+            )
+          : `Abono cliente ${customer.name}`.slice(0, 300);
+      const createdCm = await tx.cashMovement.create({
+        data: {
+          businessId,
+          cashRegisterId: openShiftId,
+          userId: opUser.id,
+          type: MovementType.ENTRADA,
+          source: "CREDIT_PAYMENT",
+          amount: new Prisma.Decimal(requestedAmount.toFixed(2)),
+          concept: movementConcept,
+          currency: "NIO",
+          exchangeRate: new Prisma.Decimal(1),
+          amountBase: new Prisma.Decimal(requestedAmount.toFixed(2)),
+          createdAt: occurredAt,
+        },
+      });
+      cashMovementId = createdCm.id;
+    }
 
     let remainingToApply = totalToApply;
     const createdPaymentIds: string[] = [];
@@ -6298,6 +6498,7 @@ export class OfflineBatchService {
           principalPortion: new Prisma.Decimal(principalPortion.toFixed(2)),
           paymentMethod,
           receivedByUserId: opUser.id,
+          cashMovementId,
           notes,
           receivedAt: occurredAt,
           createdAt: occurredAt,
@@ -6414,6 +6615,12 @@ export class OfflineBatchService {
           excessAmount,
           paymentMethod,
           paymentIds: createdPaymentIds,
+          addToCurrentShift,
+          cashRegisterId: openShiftId,
+          cashMovementId,
+          ...(missingShiftReason
+            ? { cashMovementSkippedReason: missingShiftReason }
+            : {}),
           syncedFromOfflineBatch: true,
         },
         reason: notes || "Abono de crédito registrado sin internet",
@@ -6432,8 +6639,11 @@ export class OfflineBatchService {
         : undefined;
 
     if (excessAmount > 0.005) {
-      const reviewReason =
-        "El abono superó el saldo pendiente en el servidor; se aplicó hasta cubrir el saldo";
+      const reviewReason = missingShiftReason
+        ? `El abono superó el saldo pendiente en el servidor; se aplicó hasta cubrir el saldo. ${missingShiftReason}`
+        : cashMovementId
+          ? "El abono superó el saldo pendiente en el servidor; se aplicó hasta cubrir el saldo y todo el efectivo recibido quedó registrado en caja"
+          : "El abono superó el saldo pendiente en el servidor; se aplicó hasta cubrir el saldo";
       const conflictData = {
         customerId: customer.id,
         customerName: customer.name,
@@ -6443,6 +6653,16 @@ export class OfflineBatchService {
         serverBalanceBefore: totalAvailableBalance,
         serverBalanceAfter,
         paymentIds: createdPaymentIds,
+        ...(addToCurrentShift
+          ? {
+              cashRegisterId: openShiftId,
+              cashMovementId,
+              cashMovementAmount: cashMovementId ? requestedAmount : null,
+              ...(missingShiftReason
+                ? { cashMovementSkippedReason: missingShiftReason }
+                : {}),
+            }
+          : {}),
       };
       await tx.posOfflineReviewItem.create({
         data: {
@@ -6465,6 +6685,47 @@ export class OfflineBatchService {
         serverId: primaryPaymentId,
         code: "PAYMENT_EXCEEDS_BALANCE",
         message: reviewReason,
+        conflictData,
+        reviewEntityType: "CREDIT_PAYMENT",
+        pushEvent: creditPaymentPushEvent,
+      };
+    }
+
+    if (missingShiftReason) {
+      const conflictData = {
+        customerId: customer.id,
+        customerName: customer.name,
+        requestedAmount,
+        appliedAmount: totalToApply,
+        excessAmount: 0,
+        serverBalanceBefore: totalAvailableBalance,
+        serverBalanceAfter,
+        paymentIds: createdPaymentIds,
+        cashRegisterId: null,
+        cashMovementId: null,
+        cashMovementSkippedReason: missingShiftReason,
+      };
+      await tx.posOfflineReviewItem.create({
+        data: {
+          businessId,
+          entityType: "CREDIT_PAYMENT",
+          entityId: primaryPaymentId,
+          operationType: "CREDIT_PAYMENT",
+          clientRequestId: op.clientRequestId.trim(),
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          userId: opUser.id,
+          userName: opUser.name,
+          code: "CASH_REGISTER_UNAVAILABLE",
+          reason: missingShiftReason,
+          conflictData: conflictData as any,
+        },
+      });
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: primaryPaymentId,
+        code: "CASH_REGISTER_UNAVAILABLE",
+        message: missingShiftReason,
         conflictData,
         reviewEntityType: "CREDIT_PAYMENT",
         pushEvent: creditPaymentPushEvent,

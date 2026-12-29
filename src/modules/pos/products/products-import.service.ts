@@ -1,5 +1,6 @@
 import { Injectable, UnprocessableEntityException, BadRequestException, HttpException, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { invalidateProductFieldsCache } from '../product-fields/product-fields.service';
 import { ProductsService } from './products.service';
 import { BatchesService } from '../batches/batches.service';
 import { UnitsService } from '../units/units.service';
@@ -765,6 +766,7 @@ export class ProductsImportService {
                   });
                   optId = newOpt.id;
                   field.fieldOptions.push(newOpt);
+                  invalidateProductFieldsCache(businessId);
                 } else {
                   field.fieldOptions.push({
                     id: optId,

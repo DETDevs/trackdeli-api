@@ -113,6 +113,7 @@ export class SalesService {
           quantity: Number(ba.quantity),
         })),
         recipeBreakdown: Array.isArray(i.recipeBreakdown) ? i.recipeBreakdown : null,
+        isBonus: Boolean(i.isBonus),
       };
       if (itemCopy.product) {
         if (hideCost) {
@@ -1775,6 +1776,11 @@ export class SalesService {
         origin: (dto.items[idx] as any)?.origin || 'CASHIER',
         unitCost: lineCostData[idx]?.unitCost ?? null,
         costSource: lineCostData[idx]?.costSource ?? 'NONE',
+        isBonus: Boolean(
+          internalOptions?.allowFixedPrices &&
+            (dto.items[idx] as any)?.isBonus &&
+            Number(l.unitPrice || 0) === 0,
+        ),
         ...(lineCostData[idx]?.recipeBreakdown
           ? { recipeBreakdown: lineCostData[idx].recipeBreakdown as any }
           : {}),
@@ -1806,6 +1812,7 @@ export class SalesService {
           origin: 'CASHIER',
           unitCost: null,
           costSource: 'NONE',
+          isBonus: false,
         });
       }
 
@@ -4706,8 +4713,12 @@ export class SalesService {
         }
       }
 
-      // Handle Credit Account if refundMethod === CREDITO
-      if (refundMethod === PosPaymentMethod.CREDITO && sale.creditAccount) {
+      // Handle Credit Account if refundMethod === CREDITO (462a: solo si hay monto real > 0, no si se devuelve solo regalía)
+      if (
+        refundMethod === PosPaymentMethod.CREDITO &&
+        sale.creditAccount &&
+        totalReturnRefundDec.greaterThan(0)
+      ) {
         const currentBalDec = new Prisma.Decimal(sale.creditAccount.balance.toString());
         if (totalReturnRefundDec.greaterThan(currentBalDec)) {
           // El refund supera el saldo pendiente (el cliente ya pagó parte).
@@ -5206,6 +5217,7 @@ export class SalesService {
       include: {
         items: true,
         cashier: { select: { name: true } },
+        seller: { select: { name: true } },
         warranties: {
           orderBy: { number: 'asc' },
         },
@@ -5226,6 +5238,8 @@ export class SalesService {
       invoiceNumber: sale.invoiceNumber,
       date: sale.invoiceDate,
       cashierName: sale.cashier.name,
+      sellerId: sale.sellerId || null,
+      sellerName: sale.sellerName || (sale as any).seller?.name || null,
       customerName: sale.customerName,
       customerRuc: sale.customerRuc,
       items: sale.items.map((item) => ({
@@ -5234,6 +5248,7 @@ export class SalesService {
         unitPrice: item.unitPrice,
         discount: item.discount,
         subtotal: item.subtotal,
+        isBonus: Boolean((item as any).isBonus),
         recipeBreakdown: Array.isArray((item as any).recipeBreakdown)
           ? (item as any).recipeBreakdown
           : null,

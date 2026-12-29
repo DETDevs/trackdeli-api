@@ -36,7 +36,7 @@ export class MobileDevicesController {
   @Post('pairing-codes')
   @UseGuards(JwtAuthGuard, PosGuard)
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('settings', 'EDIT')
+  @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
   async createPairingCode(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,

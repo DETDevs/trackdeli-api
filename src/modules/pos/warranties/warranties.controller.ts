@@ -137,6 +137,7 @@ export class WarrantiesController {
   // ── 358b: Unidades dañadas / devolución al proveedor (solo ENCARGADO / dueño / SUPERADMIN) ──
   @Get('damaged-units')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('customers_credit', 'VIEW', { noRoleBypass: true })
   findAllDamagedUnits(
     @CurrentUser() user: JwtPayload,
     @Query() query: ListDamagedUnitsQueryDto,
@@ -151,7 +152,7 @@ export class WarrantiesController {
 
   @Post('damaged-units/send')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('customers_credit', 'EDIT')
+  @RequirePermission('customers_credit', 'EDIT', { noRoleBypass: true })
   sendDamagedUnits(
     @CurrentUser() user: JwtPayload,
     @Body() dto: SendDamagedUnitsDto,
@@ -168,7 +169,7 @@ export class WarrantiesController {
 
   @Post('damaged-units/resolve')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('customers_credit', 'EDIT')
+  @RequirePermission('customers_credit', 'EDIT', { noRoleBypass: true })
   resolveDamagedUnits(
     @CurrentUser() user: JwtPayload,
     @Body() dto: ResolveDamagedUnitsDto,
@@ -245,7 +246,7 @@ export class WarrantiesController {
 
   @Post('claims/:id/approve')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('customers_credit', 'EDIT')
+  @RequirePermission('customers_credit', 'EDIT', { noRoleBypass: true })
   approveClaim(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
@@ -264,7 +265,7 @@ export class WarrantiesController {
 
   @Post('claims/:id/reject')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('customers_credit', 'EDIT')
+  @RequirePermission('customers_credit', 'EDIT', { noRoleBypass: true })
   rejectClaim(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,

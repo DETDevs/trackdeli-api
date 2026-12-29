@@ -18,7 +18,7 @@ export class AuditController {
 
   @Get()
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('reports', 'VIEW')
+  @RequirePermission('reports', 'VIEW', { noRoleBypass: true })
   async getAuditLogs(
     @CurrentUser() user: JwtPayload,
     @Query('businessId') qBid?: string,

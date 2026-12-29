@@ -12,6 +12,7 @@ import {
   StoredPackagingLevel,
 } from './invoice-packaging.util';
 import { InvoiceLineCheck } from './invoice-line-check.util';
+import { distributeAmountLargestRemainder } from '../purchase-financials.util';
 
 export const INVOICE_MATCH_MAX_PRODUCTS = 10_000;
 
@@ -43,6 +44,14 @@ export interface CatalogProductItem {
   markupPct?: number | null;
   tracksBatches: boolean;
   brand?: string | null;
+  /** 452a: Proveedor en ficha del producto y último proveedor/costo de compras RECEIVED */
+  supplierId?: string | null;
+  supplierName?: string | null;
+  lastPurchaseSupplierId?: string | null;
+  lastPurchaseSupplierName?: string | null;
+  lastPurchaseBaseCost?: number | null;
+  lastPurchaseCostIncludesTax?: boolean | null;
+  lastPurchaseTaxRate?: number | null;
   presentations: CatalogPresentationItem[];
 }
 
@@ -76,6 +85,33 @@ export type InvoiceCandidateMeasureCheck = 'OK' | 'UNKNOWN';
 
 export type InvoiceCandidateSupplierSignal = 'CODE' | 'HISTORY' | null;
 
+export type InvoiceCandidateSupplierRelation =
+  | 'LEARNED_CODE'
+  | 'PRODUCT_SUPPLIER'
+  | 'PURCHASE_HISTORY'
+  | 'NO_SUPPLIER'
+  | 'OTHER_SUPPLIER';
+
+export type InvoiceLineReviewAlertCode =
+  | 'OTHER_SUPPLIER_PRODUCT'
+  | 'MEASURE_MISMATCH'
+  | 'UNIT_MISMATCH'
+  | 'NAME_VERY_DIFFERENT'
+  | 'COST_CHANGE_HIGH';
+
+export interface InvoiceLineReviewAlert {
+  code: InvoiceLineReviewAlertCode;
+  severity: 'WARNING' | 'INFO';
+  message: string;
+  details?: Record<string, any>;
+}
+
+export interface SupplierLastCostInfo {
+  baseCost: number;
+  costIncludesTax: boolean | null;
+  taxRate: number | null;
+}
+
 export interface InvoiceLineCandidate {
   productId: string;
   name: string;
@@ -90,6 +126,11 @@ export interface InvoiceLineCandidate {
   supplierSignal?: InvoiceCandidateSupplierSignal;
   /** 386a: palabras distintivas presentes solo en factura vs solo en candidato */
   differingWords?: { invoice: string[]; candidate: string[] } | null;
+  /** 452a: Proveedor del candidato y motivo legible de la sugerencia */
+  supplierId?: string | null;
+  supplierName?: string | null;
+  supplierRelation?: InvoiceCandidateSupplierRelation;
+  matchReason?: string;
 }
 
 export interface MatchedInvoiceLine {
@@ -100,11 +141,26 @@ export interface MatchedInvoiceLine {
   quantity: number;
   unit: string | null;
   rawUnitCost: number | null;
+  /** 452a: Costo bruto antes de descuento de línea (si hubo descuento) */
+  grossUnitCost?: number | null;
   discountPct: number | null;
+  /** 452a: Descuento de línea en monto */
+  lineDiscountAmount?: number | null;
+  /** 452a: true si rawUnitCost ya incluía el descuento de línea (evita doble descuento) */
+  unitCostAlreadyNet?: boolean;
+  /** 452a: Parte proporcional del descuento general asignada a esta línea (sin IVA) */
+  generalDiscountShare?: number;
+  /** 452a: true si la línea es exenta de IVA */
+  taxExempt?: boolean;
+  /** 452a: IVA asignado a esta línea */
+  lineTaxAmount?: number | null;
   unitCost: number | null;
   unitCostWithTax: number | null;
   /** 391a: Solo presente cuando taxDetection.linePrices === 'INCLUDED' y taxRate > 0 */
   unitCostWithoutTax?: number;
+  /** 452a: Costo unitario neto tras descuento de línea Y descuento general (sin IVA / con IVA) */
+  netUnitCostWithoutTax?: number | null;
+  netUnitCostWithTax?: number | null;
   lineTotal: number | null;
   lotNumber: string | null;
   expiryDate: string | null;
@@ -117,6 +173,15 @@ export interface MatchedInvoiceLine {
   presentationName: string | null;
   conversionFactor: number;
   candidates: InvoiceLineCandidate[];
+  /** 452a: Con supplierScoped=true, conteo y parecidos fuera del proveedor (sin proveedor primero) */
+  noSupplierCount?: number;
+  otherSupplierCount?: number;
+  otherSuppliersCount?: number;
+  noSupplierCandidates?: InvoiceLineCandidate[];
+  otherSupplierCandidates?: InvoiceLineCandidate[];
+  otherSuppliersCandidates?: InvoiceLineCandidate[];
+  /** 452a: Alertas de revisión antes de registrar la compra */
+  reviewAlerts?: InvoiceLineReviewAlert[];
   sharedCandidateWith: number[];
   /** 390c: Empaque detectado por IA (opcional, informativo) */
   detectedPackaging?: RawDetectedPackaging | null;
@@ -406,12 +471,19 @@ export function deriveEffectiveTaxRate(raw: RawAiInvoiceResult): number | null {
 export interface CostAndCheckResolution {
   effectiveLinesIncludeTax: boolean;
   effectiveTaxRate: number | null;
+  headerDiscountAmount: number | null;
+  headerDiscountPct: number | null;
   sumMatchesTotal: boolean;
   difference: number | null;
   extraWarnings: string[];
   lineCosts: Array<{
     rawUnitCost: number | null;
+    grossUnitCost: number | null;
     discountPct: number | null;
+    lineDiscountAmount: number | null;
+    unitCostAlreadyNet: boolean;
+    generalDiscountShare: number;
+    taxExempt: boolean;
     unitCost: number | null;
     unitCostWithTax: number | null;
     lineTotal: number | null;
@@ -419,10 +491,10 @@ export interface CostAndCheckResolution {
 }
 
 /**
- * Aplica la regla exacta de costo del 382a (#3, #4, #7):
- * - unitCost SIEMPRE es costo neto de descuento y SIN IVA, redondeado a 4 decimales.
- * - unitCostWithTax es nullable (cuando hay tasa de IVA).
- * - sumMatchesTotal compara suma de líneas contra total impreso con tolerancia max(0.05, total × 0.0005).
+ * Aplica la regla exacta de costo del 382a + 452a:
+ * - unitCost es neto de descuento de línea (evitando descontar dos veces cuando rawUnitCost ya viene neto).
+ * - Si hay descuento general al pie, calcula su reparto proporcional (sin perder centavos) en generalDiscountShare.
+ * - Soporta líneas exentas de IVA (taxExempt).
  */
 export function resolveInvoiceCostsAndChecks(
   raw: RawAiInvoiceResult,
@@ -441,13 +513,41 @@ export function resolveInvoiceCostsAndChecks(
     }, 0),
   );
 
+  const rawHeaderDiscAmt =
+    raw.discountAmount != null && Number.isFinite(raw.discountAmount) && raw.discountAmount > 0
+      ? round2(raw.discountAmount)
+      : null;
+  const rawHeaderDiscPct =
+    raw.discountPct != null &&
+    Number.isFinite(raw.discountPct) &&
+    raw.discountPct > 0 &&
+    raw.discountPct < 100
+      ? round4(raw.discountPct)
+      : null;
+
+  const headerDiscountAmount =
+    rawHeaderDiscAmt != null
+      ? rawHeaderDiscAmt
+      : rawHeaderDiscPct != null && (raw.subtotal ?? linesSum) > 0
+        ? round2((raw.subtotal ?? linesSum) * (rawHeaderDiscPct / 100))
+        : null;
+  const headerDiscountPct =
+    rawHeaderDiscPct != null
+      ? rawHeaderDiscPct
+      : headerDiscountAmount != null && (raw.subtotal ?? linesSum) > 0
+        ? round4((headerDiscountAmount / (raw.subtotal ?? linesSum)) * 100)
+        : null;
+
   let effectiveLinesIncludeTax = Boolean(raw.linesIncludeTax);
   const totalTol = calcInvoiceTolerance(raw.total);
+  const effectiveGeneralDisc = headerDiscountAmount ?? 0;
 
   // Autoprotección ante booleano invertido si tax y total están presentes
   if (raw.total != null && raw.tax != null && raw.tax > 0) {
     const diffDirect = Math.abs(linesSum - raw.total);
-    const diffPlusTax = Math.abs(round2(linesSum + raw.tax) - raw.total);
+    const diffPlusTax = Math.abs(
+      round2(linesSum - effectiveGeneralDisc + raw.tax) - raw.total,
+    );
     if (diffDirect <= totalTol && diffPlusTax > totalTol) {
       effectiveLinesIncludeTax = true;
     } else if (diffPlusTax <= totalTol && diffDirect > totalTol) {
@@ -472,22 +572,28 @@ export function resolveInvoiceCostsAndChecks(
       line.discountPct < 100
         ? round4(line.discountPct)
         : null;
+    const rawLineDiscountAmt =
+      line.discountAmount != null &&
+      Number.isFinite(line.discountAmount) &&
+      line.discountAmount > 0
+        ? round2(line.discountAmount)
+        : null;
     const lineTotal =
       line.lineTotal != null && Number.isFinite(line.lineTotal)
         ? round2(line.lineTotal)
         : null;
+    const taxExempt = line.taxExempt === true;
 
     const lineTol = calcInvoiceTolerance(
       lineTotal ?? (rawUnitCost != null ? qty * rawUnitCost : 0),
     );
 
     let unitCost: number | null = null;
+    let grossUnitCost: number | null = null;
+    let lineDiscountAmount: number | null = rawLineDiscountAmt;
+    let unitCostAlreadyNet = false;
     let lineDerivedWithoutTax = false;
 
-    // 392a: Solo derivar desde lineTotal en Rama 2 cuando falta rawUnitCost O cuando lineTotal
-    // representa un descuento comercial plausible (0.5 % a 80 % por debajo de qty × rawUnitCost).
-    // Nunca sobrescribir errores extremos de OCR (ej. 54354 vs 54.354 -> ratio 0.001) ni aumentos
-    // (lineTotal > qty × rawUnitCost), para preservar el costo leído y permitir que lineCheck lo delate.
     const computedRawLineTotal = rawUnitCost != null ? qty * rawUnitCost : null;
     const isPlausibleImplicitDiscount =
       computedRawLineTotal != null &&
@@ -497,10 +603,31 @@ export function resolveInvoiceCostsAndChecks(
       lineTotal < computedRawLineTotal &&
       lineTotal / computedRawLineTotal >= 0.2;
 
-    if (discountPct != null && rawUnitCost != null) {
-      // Rama 1: descuento explícito en la línea
-      unitCost = round4(rawUnitCost * (1 - discountPct / 100));
-      usedDiscountDerivation = true;
+    if ((discountPct != null || rawLineDiscountAmt != null) && rawUnitCost != null) {
+      // 452a (HACER B.1): Comprobar si rawUnitCost ya viene neto comparando contra lineTotal
+      if (
+        lineTotal != null &&
+        Math.abs(round2(qty * rawUnitCost) - lineTotal) <= Math.max(lineTol, 0.05)
+      ) {
+        unitCost = round4(rawUnitCost);
+        unitCostAlreadyNet = true;
+        if (discountPct != null) {
+          grossUnitCost = round4(rawUnitCost / (1 - discountPct / 100));
+        } else if (rawLineDiscountAmt != null) {
+          grossUnitCost = round4((lineTotal + rawLineDiscountAmt) / qty);
+        }
+      } else if (discountPct != null) {
+        grossUnitCost = round4(rawUnitCost);
+        unitCost = round4(rawUnitCost * (1 - discountPct / 100));
+        if (lineDiscountAmount == null) {
+          lineDiscountAmount = round2(qty * (grossUnitCost - unitCost));
+        }
+        usedDiscountDerivation = true;
+      } else if (rawLineDiscountAmt != null) {
+        grossUnitCost = round4(rawUnitCost);
+        unitCost = round4(Math.max(0, (qty * rawUnitCost - rawLineDiscountAmt) / qty));
+        usedDiscountDerivation = true;
+      }
     } else if (
       lineTotal != null &&
       (rawUnitCost == null ||
@@ -509,9 +636,18 @@ export function resolveInvoiceCostsAndChecks(
     ) {
       // Rama 2: falta rawUnitCost o descuento implícito plausible -> derivar desde lineTotal
       let derived = lineTotal / qty;
-      if (effectiveLinesIncludeTax && effectiveTaxRate != null && effectiveTaxRate > 0) {
+      if (
+        effectiveLinesIncludeTax &&
+        !taxExempt &&
+        effectiveTaxRate != null &&
+        effectiveTaxRate > 0
+      ) {
         derived = derived / (1 + effectiveTaxRate);
         lineDerivedWithoutTax = true;
+      }
+      if (rawUnitCost != null && derived < rawUnitCost) {
+        grossUnitCost = round4(rawUnitCost);
+        lineDiscountAmount = round2(Math.max(0, qty * (rawUnitCost - derived)));
       }
       unitCost = round4(derived);
       usedLineTotalDerivation = true;
@@ -522,28 +658,54 @@ export function resolveInvoiceCostsAndChecks(
 
     const unitCostWithTax =
       unitCost != null && effectiveTaxRate != null && effectiveTaxRate > 0
-        ? effectiveLinesIncludeTax && !lineDerivedWithoutTax
+        ? taxExempt
           ? round4(unitCost)
-          : round4(unitCost * (1 + effectiveTaxRate))
+          : effectiveLinesIncludeTax && !lineDerivedWithoutTax
+            ? round4(unitCost)
+            : round4(unitCost * (1 + effectiveTaxRate))
         : null;
 
     return {
       rawUnitCost,
+      grossUnitCost,
       discountPct,
+      lineDiscountAmount,
+      unitCostAlreadyNet,
+      generalDiscountShare: 0,
+      taxExempt,
       unitCost,
       unitCostWithTax,
       lineTotal,
     };
   });
 
+  // 452a (HACER B.2): Repartir descuento general en proporción al monto de cada línea sin perder centavos
+  if (headerDiscountAmount != null && headerDiscountAmount > 0 && lineCosts.length > 0) {
+    const weights = lineCosts.map((c, idx) => {
+      const q = raw.lines[idx]?.quantity > 0 ? raw.lines[idx].quantity : 1;
+      if (c.lineTotal != null && c.lineTotal > 0) return c.lineTotal;
+      if (c.unitCost != null && c.unitCost > 0) return round2(q * c.unitCost);
+      return 0;
+    });
+    const shares = distributeAmountLargestRemainder(headerDiscountAmount, weights);
+    for (let i = 0; i < lineCosts.length; i++) {
+      lineCosts[i].generalDiscountShare = shares[i];
+    }
+  }
+
   if (usedDiscountDerivation) {
     extraWarnings.push(
-      'Se calculó el costo unitario neto sin IVA aplicando el descuento indicado en la factura.',
+      'Se calculó el costo unitario neto aplicando el descuento de línea indicado en la factura.',
     );
   }
   if (usedLineTotalDerivation) {
     extraWarnings.push(
-      'Se derivó el costo unitario neto sin IVA a partir del total de línea en una o más filas.',
+      'Se derivó el costo unitario neto a partir del total de línea en una o más filas.',
+    );
+  }
+  if (raw.promptPaymentNotice) {
+    extraWarnings.push(
+      `Nota de pronto pago detectada (solo informativa, no se descuenta): "${raw.promptPaymentNotice}".`,
     );
   }
 
@@ -554,8 +716,8 @@ export function resolveInvoiceCostsAndChecks(
     const expectedTotal = effectiveLinesIncludeTax
       ? linesSum
       : raw.tax != null && Number.isFinite(raw.tax)
-        ? round2(linesSum + raw.tax)
-        : linesSum;
+        ? round2(linesSum - effectiveGeneralDisc + raw.tax)
+        : round2(linesSum - effectiveGeneralDisc);
 
     difference = round2(expectedTotal - raw.total);
     sumMatchesTotal = Math.abs(difference) <= totalTol;
@@ -586,6 +748,8 @@ export function resolveInvoiceCostsAndChecks(
   return {
     effectiveLinesIncludeTax,
     effectiveTaxRate,
+    headerDiscountAmount,
+    headerDiscountPct,
     sumMatchesTotal,
     difference,
     extraWarnings,
@@ -1603,13 +1767,453 @@ interface IndexedProduct {
   brandTokens: Set<string>;
 }
 
+const UNIT_ALIAS_MAP: Record<string, string> = {
+  UND: 'UND',
+  UN: 'UND',
+  U: 'UND',
+  UNI: 'UND',
+  UNID: 'UND',
+  UNIDAD: 'UND',
+  UNIDADES: 'UND',
+  'C/U': 'UND',
+  CU: 'UND',
+  PZA: 'UND',
+  PZ: 'UND',
+  PIEZA: 'UND',
+  PIEZAS: 'UND',
+  EA: 'UND',
+  EACH: 'UND',
+  PC: 'UND',
+  PCS: 'UND',
+  CAJA: 'CAJA',
+  CAJAS: 'CAJA',
+  CJA: 'CAJA',
+  CJ: 'CAJA',
+  BOX: 'CAJA',
+  DOC: 'DOCENA',
+  DOCENA: 'DOCENA',
+  DOCENAS: 'DOCENA',
+  DOZ: 'DOCENA',
+  PAQ: 'PAQUETE',
+  PAQUETE: 'PAQUETE',
+  PAQUETES: 'PAQUETE',
+  PKT: 'PAQUETE',
+  PACK: 'PAQUETE',
+  BLIS: 'BLISTER',
+  BLISTER: 'BLISTER',
+  BLISTERS: 'BLISTER',
+  SOBRE: 'SOBRE',
+  SOBRES: 'SOBRE',
+  BOLSA: 'BOLSA',
+  BOLSAS: 'BOLSA',
+  BOL: 'BOLSA',
+  SACO: 'SACO',
+  SACOS: 'SACO',
+  SAC: 'SACO',
+  ROLLO: 'ROLLO',
+  ROLLOS: 'ROLLO',
+  RLL: 'ROLLO',
+  CIEN: 'CIEN',
+  CIENTO: 'CIEN',
+  CTO: 'CIEN',
+  KG: 'KG',
+  KILO: 'KG',
+  KILOS: 'KG',
+  KILOGRAMO: 'KG',
+  G: 'G',
+  GR: 'G',
+  GRAMO: 'G',
+  GRAMOS: 'G',
+  LB: 'LB',
+  LBS: 'LB',
+  LIBRA: 'LB',
+  LIBRAS: 'LB',
+  OZ: 'OZ',
+  ONZA: 'OZ',
+  ONZAS: 'OZ',
+  L: 'LT',
+  LT: 'LT',
+  LTS: 'LT',
+  LITRO: 'LT',
+  LITROS: 'LT',
+  ML: 'ML',
+  GAL: 'GAL',
+  GALON: 'GAL',
+  GALONES: 'GAL',
+  M: 'M',
+  MT: 'M',
+  MTS: 'M',
+  METRO: 'M',
+  METROS: 'M',
+  YDA: 'YDA',
+  YARDA: 'YDA',
+  PAR: 'PAR',
+  PARES: 'PAR',
+  JGO: 'JUEGO',
+  JUEGO: 'JUEGO',
+  SET: 'JUEGO',
+  KIT: 'JUEGO',
+  FRASCO: 'FRASCO',
+  FCO: 'FRASCO',
+  BOTELLA: 'BOTELLA',
+  BOT: 'BOTELLA',
+  LATA: 'LATA',
+  TUBO: 'TUBO',
+  BOTE: 'BOTE',
+  CUBETA: 'CUBETA',
+};
+
+function normalizeUnitCanonical(unit: string | null | undefined): string | null {
+  if (!unit) return null;
+  const cleaned = stripDiacritics(unit)
+    .toUpperCase()
+    .replace(/\./g, '')
+    .trim();
+  if (!cleaned) return null;
+  return UNIT_ALIAS_MAP[cleaned] || cleaned;
+}
+
+export function classifyProductForSupplier(params: {
+  product: CatalogProductItem;
+  supplierId: string | null;
+  supplierName: string | null;
+  supplierPurchasedSet: Set<string>;
+  learnedProductIdsForSupplier: Set<string>;
+  supplierPackagingProductIds: Set<string>;
+}): {
+  belongsToTargetSupplier: boolean;
+  relation: InvoiceCandidateSupplierRelation;
+  displaySupplierId: string | null;
+  displaySupplierName: string | null;
+} {
+  const {
+    product,
+    supplierId,
+    supplierName,
+    supplierPurchasedSet,
+    learnedProductIdsForSupplier,
+    supplierPackagingProductIds,
+  } = params;
+
+  if (supplierId) {
+    if (learnedProductIdsForSupplier.has(product.id)) {
+      return {
+        belongsToTargetSupplier: true,
+        relation: 'LEARNED_CODE',
+        displaySupplierId: supplierId,
+        displaySupplierName: supplierName,
+      };
+    }
+    if (product.supplierId === supplierId) {
+      return {
+        belongsToTargetSupplier: true,
+        relation: 'PRODUCT_SUPPLIER',
+        displaySupplierId: supplierId,
+        displaySupplierName: supplierName ?? product.supplierName ?? null,
+      };
+    }
+    if (
+      supplierPurchasedSet.has(product.id) ||
+      supplierPackagingProductIds.has(product.id)
+    ) {
+      return {
+        belongsToTargetSupplier: true,
+        relation: 'PURCHASE_HISTORY',
+        displaySupplierId: supplierId,
+        displaySupplierName: supplierName,
+      };
+    }
+  }
+
+  if (product.supplierId) {
+    return {
+      belongsToTargetSupplier: false,
+      relation: 'OTHER_SUPPLIER',
+      displaySupplierId: product.supplierId,
+      displaySupplierName: product.supplierName ?? null,
+    };
+  }
+  if (product.lastPurchaseSupplierId) {
+    return {
+      belongsToTargetSupplier: false,
+      relation: 'OTHER_SUPPLIER',
+      displaySupplierId: product.lastPurchaseSupplierId,
+      displaySupplierName: product.lastPurchaseSupplierName ?? null,
+    };
+  }
+  return {
+    belongsToTargetSupplier: false,
+    relation: 'NO_SUPPLIER',
+    displaySupplierId: null,
+    displaySupplierName: null,
+  };
+}
+
+/**
+ * 452a (HACER D + Decisión 4): Calcula alertas de revisión previas al registro para una línea
+ * frente a un producto concreto (emparejado, sugerido o elegido manualmente).
+ */
+export function buildLineReviewAlerts(params: {
+  description: string;
+  invoiceUnit: string | null;
+  conversionFactor: number;
+  presentationName: string | null;
+  currentUnitCostForComparison: number | null;
+  currentCostIncludesTax: boolean | null;
+  effectiveTaxRate: number | null;
+  taxExempt: boolean;
+  targetProduct: CatalogProductItem | null;
+  targetSupplierId: string | null;
+  targetSupplierName: string | null;
+  supplierPurchasedSet: Set<string>;
+  learnedProductIdsForSupplier: Set<string>;
+  supplierPackagingProductIds: Set<string>;
+  sameSupplierLastCostInfoByProduct?: Map<string, SupplierLastCostInfo>;
+  blockedAutoMatch?: {
+    source: InvoiceLineMatchSource;
+    productName: string;
+    detail: string;
+  } | null;
+  currencySymbol?: string;
+}): InvoiceLineReviewAlert[] {
+  const alerts: InvoiceLineReviewAlert[] = [];
+  const {
+    description,
+    invoiceUnit,
+    conversionFactor,
+    presentationName,
+    currentUnitCostForComparison,
+    currentCostIncludesTax,
+    effectiveTaxRate,
+    taxExempt,
+    targetProduct,
+    targetSupplierId,
+    targetSupplierName,
+    supplierPurchasedSet,
+    learnedProductIdsForSupplier,
+    supplierPackagingProductIds,
+    sameSupplierLastCostInfoByProduct,
+    blockedAutoMatch,
+    currencySymbol = 'C$',
+  } = params;
+
+  if (blockedAutoMatch) {
+    alerts.push({
+      code: 'MEASURE_MISMATCH',
+      severity: 'WARNING',
+      message: `No se emparejó automáticamente con "${blockedAutoMatch.productName}" porque la medida no coincide (${blockedAutoMatch.detail}).`,
+      details: {
+        blockedSource: blockedAutoMatch.source,
+        blockedProductName: blockedAutoMatch.productName,
+        conflict: blockedAutoMatch.detail,
+      },
+    });
+  }
+
+  if (!targetProduct) {
+    return alerts;
+  }
+
+  // 1. Producto de otro proveedor
+  if (targetSupplierId) {
+    const cls = classifyProductForSupplier({
+      product: targetProduct,
+      supplierId: targetSupplierId,
+      supplierName: targetSupplierName,
+      supplierPurchasedSet,
+      learnedProductIdsForSupplier,
+      supplierPackagingProductIds,
+    });
+    if (!cls.belongsToTargetSupplier && cls.relation === 'OTHER_SUPPLIER') {
+      const otherLabel = cls.displaySupplierName || 'otro proveedor';
+      alerts.push({
+        code: 'OTHER_SUPPLIER_PRODUCT',
+        severity: 'WARNING',
+        message: `Este producto está asociado a ${otherLabel}. Confirmá si realmente corresponde a esta compra.`,
+        details: {
+          productSupplierId: cls.displaySupplierId,
+          productSupplierName: cls.displaySupplierName,
+        },
+      });
+    }
+  }
+
+  // 2. Medida distinta
+  const descMeasures = extractMeasures(description || '');
+  const prodMeasures = extractMeasures(targetProduct.name || '');
+  const measureComp = compareMeasures(descMeasures, prodMeasures);
+  if (
+    measureComp.status === 'CONFLICT' &&
+    !alerts.some((a) => a.code === 'MEASURE_MISMATCH')
+  ) {
+    alerts.push({
+      code: 'MEASURE_MISMATCH',
+      severity: 'WARNING',
+      message: `La medida de la factura no coincide con "${targetProduct.name}". Revisá que no sea otra talla o tamaño.`,
+      details: {
+        invoiceDescription: description,
+        productName: targetProduct.name,
+      },
+    });
+  }
+
+  // 3. Unidad distinta (solo si no está explicada por presentación/factor > 1)
+  const normInvUnit = normalizeUnitCanonical(invoiceUnit);
+  const normProdUnit = normalizeUnitCanonical(targetProduct.unit);
+  const normBaseUnit = normalizeUnitCanonical(targetProduct.baseUnitName);
+  const normPresName = normalizeUnitCanonical(presentationName);
+  const effectiveFactor = conversionFactor > 0 ? conversionFactor : 1;
+  if (normInvUnit && normProdUnit) {
+    const matchesProductUnit =
+      normInvUnit === normProdUnit ||
+      (normBaseUnit != null && normInvUnit === normBaseUnit) ||
+      (normPresName != null && normInvUnit === normPresName);
+    const explainedByPack =
+      effectiveFactor > 1 ||
+      targetProduct.presentations.some(
+        (p) => p.isActive && normalizeUnitCanonical(p.name) === normInvUnit,
+      );
+    if (!matchesProductUnit && !explainedByPack) {
+      alerts.push({
+        code: 'UNIT_MISMATCH',
+        severity: 'WARNING',
+        message: `La factura indica unidad "${invoiceUnit}" pero el producto se maneja en "${targetProduct.unit}". Revisá el empaque o factor.`,
+        details: {
+          invoiceUnit,
+          productUnit: targetProduct.unit,
+        },
+      });
+    }
+  }
+
+  // 4. Nombre muy diferente
+  const normDesc = normalizeTextForMatch(description || '');
+  const normProdName = normalizeTextForMatch(targetProduct.name || '');
+  if (normDesc.length >= 4 && normProdName.length >= 4) {
+    const dTokens = new Set(tokenize(normDesc));
+    const pTokens = new Set(tokenize(normProdName));
+    const dSig = extractSignificantTokens(normDesc);
+    const pSig = extractSignificantTokens(normProdName);
+    let commonTok = 0;
+    for (const t of dTokens) if (pTokens.has(t)) commonTok++;
+    let commonSig = 0;
+    for (const t of dSig) if (pSig.has(t)) commonSig++;
+    const unionSz = dTokens.size + pTokens.size - commonTok;
+    const jaccard = unionSz > 0 ? commonTok / unionSz : 0;
+    const dBi = buildBigrams(normDesc);
+    const pBi = buildBigrams(normProdName);
+    const dBiSz = Array.from(dBi.values()).reduce((a, b) => a + b, 0);
+    const pBiSz = Array.from(pBi.values()).reduce((a, b) => a + b, 0);
+    const dice = diceSimilarity(dBi, dBiSz, pBi, pBiSz);
+    const nameSim = jaccard * 0.5 + dice * 0.5;
+    if (nameSim < 0.35 && commonSig === 0) {
+      alerts.push({
+        code: 'NAME_VERY_DIFFERENT',
+        severity: 'WARNING',
+        message: `El nombre en la factura difiere mucho de "${targetProduct.name}". Verificá que sea el producto correcto.`,
+        details: {
+          similarity: round2(nameSim),
+        },
+      });
+    }
+  }
+
+  // 5. Cambio de costo >= 25 % en la misma unidad base y mismo criterio de IVA (Decisión 4)
+  if (
+    currentUnitCostForComparison != null &&
+    Number.isFinite(currentUnitCostForComparison) &&
+    currentUnitCostForComparison > 0
+  ) {
+    const newBaseCost = round4(currentUnitCostForComparison / effectiveFactor);
+    const sameSupInfo = sameSupplierLastCostInfoByProduct?.get(targetProduct.id) ?? null;
+    let prevInfo: SupplierLastCostInfo | null = null;
+    if (sameSupInfo && sameSupInfo.baseCost > 0) {
+      prevInfo = sameSupInfo;
+    } else if (
+      targetProduct.lastPurchaseBaseCost != null &&
+      targetProduct.lastPurchaseBaseCost > 0
+    ) {
+      prevInfo = {
+        baseCost: targetProduct.lastPurchaseBaseCost,
+        costIncludesTax: targetProduct.lastPurchaseCostIncludesTax ?? null,
+        taxRate: targetProduct.lastPurchaseTaxRate ?? null,
+      };
+    } else if (targetProduct.cost != null && targetProduct.cost > 0) {
+      prevInfo = {
+        baseCost: targetProduct.cost,
+        costIncludesTax: null,
+        taxRate: null,
+      };
+    }
+
+    if (prevInfo && prevInfo.baseCost > 0) {
+      const rate = taxExempt
+        ? 0
+        : effectiveTaxRate != null && effectiveTaxRate > 0
+          ? effectiveTaxRate
+          : prevInfo.taxRate != null && prevInfo.taxRate > 0
+            ? prevInfo.taxRate
+            : 0.15;
+
+      let comparablePrev = prevInfo.baseCost;
+      let shouldAlert = false;
+      let pctDiff = 0;
+
+      if (prevInfo.costIncludesTax !== null && currentCostIncludesTax !== null) {
+        if (prevInfo.costIncludesTax !== currentCostIncludesTax && rate > 0) {
+          comparablePrev = currentCostIncludesTax
+            ? round4(prevInfo.baseCost * (1 + rate))
+            : round4(prevInfo.baseCost / (1 + rate));
+        }
+        pctDiff = (newBaseCost - comparablePrev) / comparablePrev;
+        shouldAlert = Math.abs(pctDiff) >= 0.25;
+      } else {
+        // Decisión 4: Si no se sabe si el costo anterior llevaba IVA, no alertar por diferencias que el IVA explique
+        const rawDiff = (newBaseCost - prevInfo.baseCost) / prevInfo.baseCost;
+        const absRaw = Math.abs(rawDiff);
+        if (absRaw >= 0.25) {
+          if (rate > 0) {
+            const altPrevWithTax = prevInfo.baseCost * (1 + rate);
+            const altPrevWithoutTax = prevInfo.baseCost / (1 + rate);
+            const absVsWith = Math.abs(newBaseCost - altPrevWithTax) / altPrevWithTax;
+            const absVsWithout = Math.abs(newBaseCost - altPrevWithoutTax) / altPrevWithoutTax;
+            if (Math.min(absRaw, absVsWith, absVsWithout) >= 0.25) {
+              shouldAlert = true;
+              pctDiff = rawDiff;
+            }
+          } else {
+            shouldAlert = true;
+            pctDiff = rawDiff;
+          }
+        }
+      }
+
+      if (shouldAlert) {
+        const pctLabel = Math.round(Math.abs(pctDiff) * 100);
+        const dir = pctDiff >= 0 ? 'subió' : 'bajó';
+        alerts.push({
+          code: 'COST_CHANGE_HIGH',
+          severity: 'WARNING',
+          message: `El costo base ${dir} ${pctLabel} % (${currencySymbol}${comparablePrev.toFixed(2)} → ${currencySymbol}${newBaseCost.toFixed(2)}). Verificá precio o empaque.`,
+          details: {
+            previousBaseCost: round4(comparablePrev),
+            newBaseCost,
+            changePct: round2(pctDiff * 100),
+          },
+        });
+      }
+    }
+  }
+
+  return alerts;
+}
+
 /**
  * Empareja cada línea de la factura contra el catálogo ACTIVO del negocio en orden estricto:
- * 1. Código aprendido del proveedor (ignorando si apunta a producto inactivo)
- * 2. Código de barras (presentación o producto)
- * 3. Código interno / SKU (presentación o producto)
- * 4. Nombre parecido en memoria (reglas estrictas 382d: tipo de producto, medidas por clase,
- *    variantes excluyentes, números sueltos, UNKNOWN estricto y top 3 sin autoasignar)
+ * 1. Código aprendido del proveedor (ignorando si apunta a producto inactivo o medida en conflicto)
+ * 2. Código de barras (presentación o producto, bloqueando si la medida no coincide)
+ * 3. Código interno / SKU (presentación o producto, respetando proveedor si supplierScoped y bloqueando medida en conflicto)
+ * 4. Nombre parecido en memoria (reglas estrictas 382d + 386a + 452a filtro por proveedor con supplierScoped)
  */
 export function matchInvoiceLinesWithCatalog(params: {
   rawLines: RawAiInvoiceLine[];
@@ -1617,14 +2221,25 @@ export function matchInvoiceLinesWithCatalog(params: {
   activeProducts: CatalogProductItem[];
   learnedCodes: LearnedCodeEntry[];
   businessTracksBatches: boolean;
+  /** 452a: ID del proveedor efectivo (explícito o detectado) */
+  supplierId?: string | null;
   /** 386a: nombre del proveedor efectivo (explícito o detectado en cabecera) */
   supplierName?: string | null;
+  /** 452a (Decisión 6): true activa filtro estricto por proveedor; false mantiene comportamiento legacy */
+  supplierScoped?: boolean;
   /** 386a: IDs de productos ya comprados antes a este proveedor (compras RECEIVED) */
   supplierPurchasedProductIds?: Set<string> | string[];
   /** 390c: memoria proveedor+producto desde pos_supplier_product_packagings */
   supplierPackagings?: SupplierPackagingHistoryEntry[];
   /** 390c: último costo base por producto con este proveedor (compras RECEIVED) */
   sameSupplierLastBaseCostByProduct?: Map<string, number>;
+  /** 452a (Decisión 4): último costo base + criterio IVA por producto con este proveedor */
+  sameSupplierLastCostInfoByProduct?: Map<string, SupplierLastCostInfo>;
+  /** 452a: criterio de IVA y tasa efectiva para alertas de cambio de costo */
+  costIncludesTax?: boolean | null;
+  effectiveTaxRate?: number | null;
+  /** 452a: selección manual de producto por índice de línea (para rematch-invoice) */
+  selectedProductsByLineIndex?: Map<number, { productId: string; conversionFactor?: number | null }>;
   /** 390c: margen por defecto del negocio y símbolo de moneda */
   businessDefaultMarkupPct?: number | null;
   currencySymbol?: string;
@@ -1635,17 +2250,25 @@ export function matchInvoiceLinesWithCatalog(params: {
     activeProducts,
     learnedCodes,
     businessTracksBatches,
+    supplierId = null,
     supplierName,
+    supplierScoped = false,
     supplierPurchasedProductIds,
     supplierPackagings,
     sameSupplierLastBaseCostByProduct,
+    sameSupplierLastCostInfoByProduct,
+    costIncludesTax = null,
+    effectiveTaxRate = null,
+    selectedProductsByLineIndex,
     businessDefaultMarkupPct,
     currencySymbol,
   } = params;
 
   const supplierPackagingByProduct = new Map<string, PackagingMemoryEntry>();
+  const supplierPackagingProductIds = new Set<string>();
   for (const sp of supplierPackagings || []) {
     if (!sp?.productId) continue;
+    supplierPackagingProductIds.add(sp.productId);
     supplierPackagingByProduct.set(sp.productId, {
       presentationId: sp.presentationId ?? null,
       packagingName: sp.packagingName ?? null,
@@ -1655,6 +2278,7 @@ export function matchInvoiceLinesWithCatalog(params: {
     });
   }
 
+  const effectiveSupplierId = supplierId?.trim() || null;
   const effectiveSupplierName = supplierName?.trim() || null;
   const supplierPurchasedSet: Set<string> =
     supplierPurchasedProductIds instanceof Set
@@ -1662,6 +2286,7 @@ export function matchInvoiceLinesWithCatalog(params: {
       : new Set(supplierPurchasedProductIds || []);
 
   const productById = new Map<string, CatalogProductItem>();
+  const indexedById = new Map<string, IndexedProduct>();
   const barcodeToPres = new Map<string, { product: CatalogProductItem; pres: CatalogPresentationItem }>();
   const barcodeToProd = new Map<string, CatalogProductItem>();
   const skuToPres = new Map<string, { product: CatalogProductItem; pres: CatalogPresentationItem }>();
@@ -1712,7 +2337,7 @@ export function matchInvoiceLinesWithCatalog(params: {
     }
     const distinctiveTokens = extractDistinctiveTokens(measures.residualText, prod.brand);
 
-    indexedProducts.push({
+    const indexedEntry: IndexedProduct = {
       product: prod,
       normName,
       tokens,
@@ -1723,7 +2348,9 @@ export function matchInvoiceLinesWithCatalog(params: {
       bigramSize,
       distinctiveTokens,
       brandTokens,
-    });
+    };
+    indexedProducts.push(indexedEntry);
+    indexedById.set(prod.id, indexedEntry);
   }
 
   // Solo incluir códigos aprendidos que apunten a un producto ACTIVO (382a #9)
@@ -1741,38 +2368,70 @@ export function matchInvoiceLinesWithCatalog(params: {
     const cost = lineCosts[index];
     const normSupplierCode = normalizeSupplierCode(line.supplierCode);
     const normBarcode = line.barcode?.trim().toUpperCase() || null;
+    const rawDesc = line.description || '';
+    const descMeasures = extractMeasures(rawDesc);
+
+    const checkMeasureConflictForAutoMatch = (
+      prod: CatalogProductItem,
+    ): string | null => {
+      const idxItem = indexedById.get(prod.id);
+      if (!idxItem) return null;
+      const mc = compareMeasures(descMeasures, idxItem.measures);
+      if (mc.status === 'CONFLICT') {
+        return `${rawDesc} vs ${prod.name}`;
+      }
+      return null;
+    };
 
     let matchStatus: InvoiceLineMatchStatus = 'UNMATCHED';
     let matchSource: InvoiceLineMatchSource = null;
     let matchedProduct: CatalogProductItem | null = null;
     let matchedPres: CatalogPresentationItem | null = null;
     let matchedLearnedEntry: LearnedCodeEntry | null = null;
+    let blockedAutoMatch: {
+      source: InvoiceLineMatchSource;
+      productName: string;
+      detail: string;
+    } | null = null;
     let candidates: InvoiceLineCandidate[] = [];
+    let noSupplierCandidates: InvoiceLineCandidate[] = [];
+    let otherSupplierCandidates: InvoiceLineCandidate[] = [];
+    let noSupplierCount = 0;
+    let otherSupplierCount = 0;
 
-    // 1. Código aprendido del proveedor
+    // 1. Código aprendido del proveedor (HACER C.3 + C.4: nunca auto-emparejar si la medida no coincide)
     if (normSupplierCode) {
       const learned = learnedMap.get(normSupplierCode);
       if (learned) {
         const prod = productById.get(learned.productId) || null;
         if (prod) {
-          matchedProduct = prod;
-          matchedLearnedEntry = learned;
-          matchStatus = 'MATCHED';
-          matchSource = 'LEARNED_CODE';
-          if (learned.presentationId) {
-            matchedPres =
-              prod.presentations.find(
-                (p) => p.id === learned.presentationId && p.isActive,
-              ) || null;
-          }
-          if (!matchedPres) {
-            matchedPres = matchPresentationByUnit(prod.presentations, line.unit);
+          const conflictDetail = checkMeasureConflictForAutoMatch(prod);
+          if (conflictDetail) {
+            blockedAutoMatch = {
+              source: 'LEARNED_CODE',
+              productName: prod.name,
+              detail: conflictDetail,
+            };
+          } else {
+            matchedProduct = prod;
+            matchedLearnedEntry = learned;
+            matchStatus = 'MATCHED';
+            matchSource = 'LEARNED_CODE';
+            if (learned.presentationId) {
+              matchedPres =
+                prod.presentations.find(
+                  (p) => p.id === learned.presentationId && p.isActive,
+                ) || null;
+            }
+            if (!matchedPres) {
+              matchedPres = matchPresentationByUnit(prod.presentations, line.unit);
+            }
           }
         }
       }
     }
 
-    // 2. Código de barras (presentación o producto)
+    // 2. Código de barras idéntico (presentación o producto; funciona incluso sin proveedor, pero respeta medida C.4)
     if (!matchedProduct) {
       const barcodeCandidates = [normBarcode, normSupplierCode].filter(
         (v): v is string => Boolean(v),
@@ -1780,6 +2439,15 @@ export function matchInvoiceLinesWithCatalog(params: {
       for (const bc of barcodeCandidates) {
         const hitPres = barcodeToPres.get(bc);
         if (hitPres) {
+          const conflictDetail = checkMeasureConflictForAutoMatch(hitPres.product);
+          if (conflictDetail) {
+            blockedAutoMatch = blockedAutoMatch ?? {
+              source: 'BARCODE',
+              productName: hitPres.product.name,
+              detail: conflictDetail,
+            };
+            continue;
+          }
           matchedProduct = hitPres.product;
           matchedPres = hitPres.pres;
           matchStatus = 'MATCHED';
@@ -1788,6 +2456,15 @@ export function matchInvoiceLinesWithCatalog(params: {
         }
         const hitProd = barcodeToProd.get(bc);
         if (hitProd) {
+          const conflictDetail = checkMeasureConflictForAutoMatch(hitProd);
+          if (conflictDetail) {
+            blockedAutoMatch = blockedAutoMatch ?? {
+              source: 'BARCODE',
+              productName: hitProd.name,
+              detail: conflictDetail,
+            };
+            continue;
+          }
           matchedProduct = hitProd;
           matchedPres = matchPresentationByUnit(hitProd.presentations, line.unit);
           matchStatus = 'MATCHED';
@@ -1797,14 +2474,35 @@ export function matchInvoiceLinesWithCatalog(params: {
       }
     }
 
-    // 3. Código interno o SKU (presentación o producto)
-    if (!matchedProduct) {
+    // 3. Código interno o SKU (presentación o producto; en supplierScoped solo si hay proveedor y pertenece a él)
+    const allowSkuAutoMatch = !supplierScoped || Boolean(effectiveSupplierId);
+    if (!matchedProduct && allowSkuAutoMatch) {
       const skuCandidates = [normSupplierCode, normBarcode].filter(
         (v): v is string => Boolean(v),
       );
       for (const sk of skuCandidates) {
         const hitPres = skuToPres.get(sk);
         if (hitPres) {
+          if (supplierScoped && effectiveSupplierId) {
+            const cls = classifyProductForSupplier({
+              product: hitPres.product,
+              supplierId: effectiveSupplierId,
+              supplierName: effectiveSupplierName,
+              supplierPurchasedSet,
+              learnedProductIdsForSupplier,
+              supplierPackagingProductIds,
+            });
+            if (!cls.belongsToTargetSupplier) continue;
+          }
+          const conflictDetail = checkMeasureConflictForAutoMatch(hitPres.product);
+          if (conflictDetail) {
+            blockedAutoMatch = blockedAutoMatch ?? {
+              source: 'SKU',
+              productName: hitPres.product.name,
+              detail: conflictDetail,
+            };
+            continue;
+          }
           matchedProduct = hitPres.product;
           matchedPres = hitPres.pres;
           matchStatus = 'MATCHED';
@@ -1813,6 +2511,26 @@ export function matchInvoiceLinesWithCatalog(params: {
         }
         const hitProd = skuToProd.get(sk);
         if (hitProd) {
+          if (supplierScoped && effectiveSupplierId) {
+            const cls = classifyProductForSupplier({
+              product: hitProd,
+              supplierId: effectiveSupplierId,
+              supplierName: effectiveSupplierName,
+              supplierPurchasedSet,
+              learnedProductIdsForSupplier,
+              supplierPackagingProductIds,
+            });
+            if (!cls.belongsToTargetSupplier) continue;
+          }
+          const conflictDetail = checkMeasureConflictForAutoMatch(hitProd);
+          if (conflictDetail) {
+            blockedAutoMatch = blockedAutoMatch ?? {
+              source: 'SKU',
+              productName: hitProd.name,
+              detail: conflictDetail,
+            };
+            continue;
+          }
           matchedProduct = hitProd;
           matchedPres = matchPresentationByUnit(hitProd.presentations, line.unit);
           matchStatus = 'MATCHED';
@@ -1822,27 +2540,34 @@ export function matchInvoiceLinesWithCatalog(params: {
       }
     }
 
-    // 4. Nombre parecido estricto (382d: solo sugerencias, top 3 con puntaje, nunca autoasigna)
-    if (!matchedProduct && indexedProducts.length > 0) {
-      const rawDesc = line.description || '';
+    // 4. Nombre parecido estricto
+    // Decisión 7: con supplierScoped=true y sin proveedor elegido, NO sugerir por nombre.
+    const shouldRunNameSuggestions =
+      !matchedProduct &&
+      indexedProducts.length > 0 &&
+      (!supplierScoped || Boolean(effectiveSupplierId));
+
+    if (shouldRunNameSuggestions) {
       const normDesc = normalizeTextForMatch(rawDesc);
       if (normDesc.length >= 2) {
         const descPrimaryWord = extractPrimaryWord(normDesc);
         const descTokensList = tokenize(normDesc);
         const descTokens = new Set(descTokensList);
         const descSignificantTokens = extractSignificantTokens(normDesc);
-        const descMeasures = extractMeasures(rawDesc);
         const descDistinctiveTokens = extractDistinctiveTokens(descMeasures.residualText);
         const descVariants = extractVariantValues(normDesc);
         const descBigrams = buildBigrams(normDesc);
         const descBgSize = Array.from(descBigrams.values()).reduce((a, b) => a + b, 0);
 
-        const scored: InvoiceLineCandidate[] = [];
+        const scoredAll: InvoiceLineCandidate[] = [];
+        const scoredSameSupplier: InvoiceLineCandidate[] = [];
+        const scoredNoSupplier: InvoiceLineCandidate[] = [];
+        const scoredOtherSupplier: InvoiceLineCandidate[] = [];
 
         for (const item of indexedProducts) {
           if (!item.normName) continue;
 
-          // 4a. Tipo de producto obligatorio (382d): primer token significativo (sin envases/materiales/características)
+          // 4a. Tipo de producto obligatorio (382d)
           if (descPrimaryWord && !item.significantTokens.has(descPrimaryWord)) {
             continue;
           }
@@ -1893,7 +2618,6 @@ export function matchInvoiceLinesWithCatalog(params: {
               baseNote = `Misma medida: ${measureComp.matchedLabels.join(', ')}`;
             }
           } else {
-            // 382d #5: UNKNOWN estricto -> >= 2 tokens significativos en común (salvo descripciones cortas de 1-2 tokens) + puntaje base >= 0.55 + tope 0.69
             let commonSignificant = 0;
             for (const tok of descSignificantTokens) {
               if (item.significantTokens.has(tok)) commonSignificant++;
@@ -1916,7 +2640,7 @@ export function matchInvoiceLinesWithCatalog(params: {
 
           if (!passesBaseThreshold) continue;
 
-          // 4e. Palabras distintivas bilaterales (386a: nunca descartan, solo penalizan y apagan quickConfirmAllowed)
+          // 4e. Palabras distintivas bilaterales (386a)
           const lineTokensForItem =
             item.brandTokens.size > 0
               ? descDistinctiveTokens.filter((t) => !item.brandTokens.has(t))
@@ -1926,11 +2650,20 @@ export function matchInvoiceLinesWithCatalog(params: {
             item.distinctiveTokens,
           );
 
-          // 4f. Señal de proveedor (386a: solo cuando hay proveedor efectivo)
+          // 4f. Clasificación de proveedor (386a + 452a)
+          const supCls = classifyProductForSupplier({
+            product: item.product,
+            supplierId: effectiveSupplierId,
+            supplierName: effectiveSupplierName,
+            supplierPurchasedSet,
+            learnedProductIdsForSupplier,
+            supplierPackagingProductIds,
+          });
           const hasSupplierHistory =
             Boolean(effectiveSupplierName) &&
             (supplierPurchasedSet.has(item.product.id) ||
-              learnedProductIdsForSupplier.has(item.product.id));
+              learnedProductIdsForSupplier.has(item.product.id) ||
+              (effectiveSupplierId != null && item.product.supplierId === effectiveSupplierId));
           const supplierSignal: InvoiceCandidateSupplierSignal = hasSupplierHistory
             ? 'HISTORY'
             : null;
@@ -1940,7 +2673,6 @@ export function matchInvoiceLinesWithCatalog(params: {
           let quickConfirmAllowed = measureCheck === 'OK';
 
           if (wordDiff) {
-            // Penalización por diferencia bilateral (sin sumar bono de proveedor para no subir falsos positivos)
             finalScore = Math.max(
               0.05,
               Math.min(
@@ -1960,7 +2692,20 @@ export function matchInvoiceLinesWithCatalog(params: {
             finalNote = `Mismo proveedor: ya lo compraste a ${effectiveSupplierName} · ${baseNote}`;
           }
 
-          scored.push({
+          let matchReason: string;
+          if (supCls.relation === 'LEARNED_CODE') {
+            matchReason = `Código previo de ${effectiveSupplierName || 'este proveedor'} · ${baseNote}`;
+          } else if (supCls.relation === 'PRODUCT_SUPPLIER') {
+            matchReason = `Asignado a ${supCls.displaySupplierName || 'este proveedor'} · ${baseNote}`;
+          } else if (supCls.relation === 'PURCHASE_HISTORY') {
+            matchReason = `Comprado antes a ${effectiveSupplierName || 'este proveedor'} · ${baseNote}`;
+          } else if (supCls.relation === 'NO_SUPPLIER') {
+            matchReason = `Sin proveedor asignado · ${baseNote}`;
+          } else {
+            matchReason = `De ${supCls.displaySupplierName || 'otro proveedor'} · ${baseNote}`;
+          }
+
+          const candidateObj: InvoiceLineCandidate = {
             productId: item.product.id,
             name: item.product.name,
             sku: item.product.sku,
@@ -1971,18 +2716,53 @@ export function matchInvoiceLinesWithCatalog(params: {
             quickConfirmAllowed,
             supplierSignal,
             differingWords: wordDiff,
-          });
+            supplierId: supCls.displaySupplierId,
+            supplierName: supCls.displaySupplierName,
+            supplierRelation: supCls.relation,
+            matchReason,
+          };
+
+          if (supplierScoped && effectiveSupplierId) {
+            if (supCls.belongsToTargetSupplier) {
+              scoredSameSupplier.push(candidateObj);
+            } else if (supCls.relation === 'NO_SUPPLIER') {
+              scoredNoSupplier.push({ ...candidateObj, quickConfirmAllowed: false });
+            } else {
+              scoredOtherSupplier.push({ ...candidateObj, quickConfirmAllowed: false });
+            }
+          } else {
+            scoredAll.push(candidateObj);
+          }
         }
 
-        scored.sort(
-          (a, b) =>
-            Number(Boolean(a.differingWords)) - Number(Boolean(b.differingWords)) ||
-            b.score - a.score ||
-            a.name.localeCompare(b.name),
-        );
-        candidates = scored.slice(0, 3);
-        if (candidates.length > 0) {
-          matchStatus = 'SUGGESTED';
+        const sortCandidates = (arr: InvoiceLineCandidate[]) =>
+          arr.sort(
+            (a, b) =>
+              Number(Boolean(a.differingWords)) - Number(Boolean(b.differingWords)) ||
+              b.score - a.score ||
+              a.name.localeCompare(b.name),
+          );
+
+        if (supplierScoped && effectiveSupplierId) {
+          sortCandidates(scoredSameSupplier);
+          sortCandidates(scoredNoSupplier);
+          sortCandidates(scoredOtherSupplier);
+
+          candidates = scoredSameSupplier.slice(0, 3);
+          noSupplierCount = scoredNoSupplier.length;
+          otherSupplierCount = scoredOtherSupplier.length;
+          noSupplierCandidates = scoredNoSupplier.slice(0, 3);
+          otherSupplierCandidates = scoredOtherSupplier.slice(0, 3);
+
+          if (candidates.length > 0) {
+            matchStatus = 'SUGGESTED';
+          }
+        } else {
+          sortCandidates(scoredAll);
+          candidates = scoredAll.slice(0, 3);
+          if (candidates.length > 0) {
+            matchStatus = 'SUGGESTED';
+          }
         }
       }
     }
@@ -2032,9 +2812,6 @@ export function matchInvoiceLinesWithCatalog(params: {
       sameSupplierLastBaseCost,
     });
 
-    // 390c: En el nivel raíz de scan-invoice solo exponer una ProductPresentation real
-    // (matchedPres o packagingProposal.presentationId != null) para compatibilidad con web/desktop actuales.
-    // Toda propuesta inferida sin presentación guardada queda únicamente dentro de packagingProposal.
     const realPres =
       matchedPres ??
       (matchedProduct && packagingProposal.autoApply && packagingProposal.presentationId
@@ -2047,6 +2824,46 @@ export function matchInvoiceLinesWithCatalog(params: {
     const effectivePresName = realPres ? realPres.name : null;
     const effectiveConversionFactor = realPres ? realPres.factor : 1;
 
+    // 452a (HACER D): Alertas de revisión antes de registrar
+    const manualSelection = selectedProductsByLineIndex?.get(index) ?? null;
+    const productForAlerts =
+      (manualSelection ? productById.get(manualSelection.productId) ?? null : null) ??
+      matchedProduct ??
+      (candidates.length > 0 ? productById.get(candidates[0].productId) ?? null : null);
+    const factorForAlerts =
+      manualSelection?.conversionFactor ??
+      packagingProposal?.conversionFactor ??
+      effectiveConversionFactor;
+    const presNameForAlerts =
+      effectivePresName ?? packagingProposal?.packagingName ?? null;
+
+    const reviewAlerts = buildLineReviewAlerts({
+      description: line.description,
+      invoiceUnit: line.unit,
+      conversionFactor: factorForAlerts,
+      presentationName: presNameForAlerts,
+      currentUnitCostForComparison: cost.unitCost,
+      currentCostIncludesTax: costIncludesTax,
+      effectiveTaxRate,
+      taxExempt: cost.taxExempt,
+      targetProduct: productForAlerts,
+      targetSupplierId: effectiveSupplierId,
+      targetSupplierName: effectiveSupplierName,
+      supplierPurchasedSet,
+      learnedProductIdsForSupplier,
+      supplierPackagingProductIds,
+      sameSupplierLastCostInfoByProduct,
+      blockedAutoMatch,
+      currencySymbol: currencySymbol ?? 'C$',
+    });
+
+    // Decisión 8: sin proveedor primero, luego otro proveedor
+    const otherSuppliersCandidates = [
+      ...noSupplierCandidates,
+      ...otherSupplierCandidates,
+    ];
+    const otherSuppliersCount = noSupplierCount + otherSupplierCount;
+
     return {
       lineNumber: index + 1,
       supplierCode: line.supplierCode,
@@ -2055,7 +2872,12 @@ export function matchInvoiceLinesWithCatalog(params: {
       quantity: line.quantity,
       unit: line.unit,
       rawUnitCost: cost.rawUnitCost,
+      grossUnitCost: cost.grossUnitCost,
       discountPct: cost.discountPct,
+      lineDiscountAmount: cost.lineDiscountAmount,
+      unitCostAlreadyNet: cost.unitCostAlreadyNet,
+      generalDiscountShare: cost.generalDiscountShare,
+      taxExempt: cost.taxExempt,
       unitCost: cost.unitCost,
       unitCostWithTax: cost.unitCostWithTax,
       lineTotal: cost.lineTotal,
@@ -2070,6 +2892,13 @@ export function matchInvoiceLinesWithCatalog(params: {
       presentationName: effectivePresName,
       conversionFactor: effectiveConversionFactor,
       candidates,
+      noSupplierCount,
+      otherSupplierCount,
+      otherSuppliersCount,
+      noSupplierCandidates,
+      otherSupplierCandidates,
+      otherSuppliersCandidates,
+      reviewAlerts,
       sharedCandidateWith: [],
       detectedPackaging: line.detectedPackaging ?? null,
       packagingProposal,

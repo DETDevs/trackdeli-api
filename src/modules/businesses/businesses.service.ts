@@ -140,6 +140,13 @@ export class BusinessesService {
         ...(dto.defaultMarkupPct !== undefined && { defaultMarkupPct: dto.defaultMarkupPct }),
         ...(dto.autoUpdatePriceOnPurchase !== undefined && { autoUpdatePriceOnPurchase: dto.autoUpdatePriceOnPurchase }),
         ...(dto.taxId !== undefined && { taxId: dto.taxId }),
+        ...((dto.type !== undefined ||
+          dto.posVertical !== undefined ||
+          dto.tracksBatches !== undefined ||
+          dto.defaultMarkupPct !== undefined ||
+          dto.autoUpdatePriceOnPurchase !== undefined) && {
+          catalogUpdatedAt: new Date(),
+        }),
       },
       include: { organization: { select: { sharedCatalogEnabled: true } } },
     });

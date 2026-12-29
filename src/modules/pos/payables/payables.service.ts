@@ -242,11 +242,32 @@ export class PayablesService {
       purchase: {
         ...account.purchase,
         total: Number(account.purchase.total),
+        subtotal:
+          account.purchase.subtotal != null ? Number(account.purchase.subtotal) : null,
+        discountAmount:
+          account.purchase.discountAmount != null
+            ? Number(account.purchase.discountAmount)
+            : null,
+        discountPct:
+          account.purchase.discountPct != null
+            ? Number(account.purchase.discountPct)
+            : null,
+        taxAmount:
+          account.purchase.taxAmount != null ? Number(account.purchase.taxAmount) : null,
+        taxRate:
+          account.purchase.taxRate != null ? Number(account.purchase.taxRate) : null,
+        costIncludesTax: account.purchase.costIncludesTax ?? null,
         items: account.purchase.items.map((i) => ({
           ...i,
           quantity: Number(i.quantity),
           unitCost: Number(i.unitCost),
           subtotal: Number(i.subtotal),
+          grossUnitCost: i.grossUnitCost != null ? Number(i.grossUnitCost) : null,
+          lineDiscountPct: i.lineDiscountPct != null ? Number(i.lineDiscountPct) : null,
+          lineDiscountAmount:
+            i.lineDiscountAmount != null ? Number(i.lineDiscountAmount) : null,
+          taxExempt: i.taxExempt ?? null,
+          taxAmount: i.taxAmount != null ? Number(i.taxAmount) : null,
         })),
       },
       invoiceNumber: account.purchase.invoiceNumber,

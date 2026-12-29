@@ -2204,6 +2204,7 @@ export class BusinessProductsService {
         where: { id: businessId },
         data: {
           hasPOS: isActive,
+          catalogUpdatedAt: new Date(),
           ...(isActive && dto?.posVertical && { posVertical: dto.posVertical }),
         },
       });
@@ -2233,6 +2234,7 @@ export class BusinessProductsService {
         where: { id: businessId },
         data: {
           hasCarteraCobro: isActive,
+          catalogUpdatedAt: new Date(),
         },
       });
     } else if (productType === BusinessProductType.CITAS) {
@@ -2242,11 +2244,12 @@ export class BusinessProductsService {
           hasCitas: isActive,
         },
       });
-    } else if (productType === BusinessProductType.PREVENTA && isActive) {
+    } else if (productType === BusinessProductType.PREVENTA) {
       await tx.business.update({
         where: { id: businessId },
         data: {
-          distributorFeaturesEnabled: true,
+          ...(isActive ? { distributorFeaturesEnabled: true } : {}),
+          catalogUpdatedAt: new Date(),
         },
       });
     }

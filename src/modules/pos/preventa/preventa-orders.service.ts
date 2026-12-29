@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -161,6 +162,7 @@ export class PreventaOrdersService {
     items: Array<{
       orderedQty: any;
       preparedQty: any;
+      bonusQty?: any;
       shortageByUserId?: string | null;
       shortageAt?: Date | null;
     }>,
@@ -177,7 +179,8 @@ export class PreventaOrdersService {
     for (const it of items) {
       const ord = round3(Number(it.orderedQty));
       const prep = round3(Number(it.preparedQty));
-      if (ord !== prep || it.shortageAt != null) {
+      const bonus = round3(Number(it.bonusQty || 0));
+      if (ord !== prep || bonus > 0 || it.shortageAt != null) {
         hasAdjustments = true;
       }
       if (it.shortageAt) {
@@ -270,6 +273,7 @@ export class PreventaOrdersService {
         preparedQty: Number(it.preparedQty),
         deliveredQty: it.deliveredQty != null ? Number(it.deliveredQty) : null,
         bonusQty: Number(it.bonusQty || 0),
+        deliveredBonusQty: it.deliveredBonusQty != null ? Number(it.deliveredBonusQty) : null,
         reservedBaseQty: Number(it.reservedBaseQty || 0),
         unitPrice: Number(new Prisma.Decimal(it.unitPrice.toString()).toDecimalPlaces(2)),
         priceTierApplied: it.priceTierApplied,
@@ -740,7 +744,8 @@ export class PreventaOrdersService {
             if (addBase > 0) {
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = "reservedStock" + ${addBase}
+                SET "reservedStock" = "reservedStock" + ${addBase},
+                    "updatedAt" = NOW()
                 WHERE id = ${pid} AND "businessId" = ${businessId}
               `;
             }
@@ -1153,7 +1158,8 @@ export class PreventaOrdersService {
             if (delta !== 0) {
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta})
+                SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta}),
+                    "updatedAt" = NOW()
                 WHERE id = ${pid} AND "businessId" = ${businessId}
               `;
             }
@@ -1345,7 +1351,8 @@ export class PreventaOrdersService {
           if (dec > 0) {
             await tx.$executeRaw`
               UPDATE "pos_products"
-              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                  "updatedAt" = NOW()
               WHERE id = ${pid} AND "businessId" = ${businessId}
             `;
           }
@@ -1518,7 +1525,20 @@ export class PreventaOrdersService {
           customer: true,
           items: {
             include: {
-              product: { select: { id: true, trackStock: true } },
+              product: {
+                select: {
+                  id: true,
+                  trackStock: true,
+                  isRecipe: true,
+                  recipeComponents: {
+                    include: {
+                      componentProduct: {
+                        select: { id: true, name: true, trackStock: true },
+                      },
+                    },
+                  },
+                },
+              },
             },
           },
         },
@@ -1547,6 +1567,7 @@ export class PreventaOrdersService {
         });
       }
 
+      const allowOverDispatch = Boolean(settings.allowOverDispatch);
       const itemById = new Map(order.items.map((it) => [it.id, it]));
       const seenItemIds = new Set<string>();
       const adjustments: Array<{
@@ -1554,6 +1575,8 @@ export class PreventaOrdersService {
         orderedQty: number;
         prevPreparedQty: number;
         newPreparedQty: number;
+        prevBonusQty: number;
+        newBonusQty: number;
         oldReservedBaseQty: number;
         newReservedBaseQty: number;
         deltaBaseQty: number;
@@ -1587,6 +1610,10 @@ export class PreventaOrdersService {
         const orderedQty = round3(Number(item.orderedQty));
         const prevPreparedQty = round3(Number(item.preparedQty));
         const newPreparedQty = round3(Number(inp.preparedQty));
+        const prevBonusQty = round3(Number(item.bonusQty || 0));
+        // 462a (Decisión #4): si un cliente viejo no envía bonusQty, se conserva el que había
+        const bonusWasProvided = inp.bonusQty !== undefined && inp.bonusQty !== null;
+        const newBonusQty = bonusWasProvided ? round3(Number(inp.bonusQty)) : prevBonusQty;
 
         if (!Number.isFinite(newPreparedQty) || newPreparedQty < 0) {
           throw new BadRequestException({
@@ -1597,29 +1624,54 @@ export class PreventaOrdersService {
           });
         }
 
-        if (newPreparedQty > orderedQty) {
+        if (!Number.isFinite(newBonusQty) || newBonusQty < 0) {
           throw new BadRequestException({
             statusCode: 400,
             error: 'Bad Request',
-            code: 'SHORTAGE_EXCEEDS_ORDERED',
-            message: `No podés preparar más de lo pedido (${orderedQty} ${item.unitNameSnapshot} de "${item.productNameSnapshot}").`,
+            code: 'INVALID_QUANTITY',
+            message: `La cantidad de regalía de "${item.productNameSnapshot}" no puede ser negativa.`,
           });
+        }
+
+        if (!allowOverDispatch) {
+          if (newPreparedQty > orderedQty) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'SHORTAGE_EXCEEDS_ORDERED',
+              message: `No podés preparar más de lo pedido (${orderedQty} ${item.unitNameSnapshot} de "${item.productNameSnapshot}").`,
+            });
+          }
+          if (bonusWasProvided && newBonusQty > prevBonusQty) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'OVER_DISPATCH_NOT_ALLOWED',
+              message:
+                'Este negocio no tiene habilitado despachar más de lo pedido ni agregar regalías.',
+            });
+          }
         }
 
         const factor = Number(item.unitsPerPresentation || 1);
         const oldReservedBaseQty = round3(Number(item.reservedBaseQty || 0));
         const trackStock = Boolean(item.product?.trackStock);
-        const newReservedBaseQty = trackStock ? round3(newPreparedQty * factor) : 0;
+        const totalPreparedUnits = round3(newPreparedQty + newBonusQty);
+        const newReservedBaseQty = trackStock ? round3(totalPreparedUnits * factor) : 0;
         const deltaBaseQty = round3(newReservedBaseQty - oldReservedBaseQty);
         const releaseBaseQty = Math.max(0, round3(-deltaBaseQty));
         const newLineTotal = round2(newPreparedQty * Number(item.unitPrice));
-        const reason = inp.reason?.trim() || 'Sin stock';
+        const isOverDispatchChange = newPreparedQty > orderedQty || newBonusQty > prevBonusQty;
+        const reason =
+          inp.reason?.trim() || (isOverDispatchChange ? 'Ajuste de despacho' : 'Sin stock');
 
         adjustments.push({
           item,
           orderedQty,
           prevPreparedQty,
           newPreparedQty,
+          prevBonusQty,
+          newBonusQty,
           oldReservedBaseQty,
           newReservedBaseQty,
           deltaBaseQty,
@@ -1631,13 +1683,25 @@ export class PreventaOrdersService {
 
       const adjById = new Map(adjustments.map((a) => [a.item.id, a]));
 
-      // 447b (#3): Si todas las líneas del pedido quedan en 0, rechazar con 422 PREORDER_ALL_ITEMS_ZERO
-      const anyPositiveLine = order.items.some((it) => {
+      // 447b (#3) + 462a (Decisión #3): se permiten líneas solo de regalía, pero el pedido necesita al menos 1 unidad cobrada
+      let anyPositiveCharged = false;
+      let anyPositiveBonus = false;
+      for (const it of order.items) {
         const adj = adjById.get(it.id);
-        const effQty = adj ? adj.newPreparedQty : round3(Number(it.preparedQty));
-        return effQty > 0;
-      });
-      if (!anyPositiveLine) {
+        const effPrepared = adj ? adj.newPreparedQty : round3(Number(it.preparedQty));
+        const effBonus = adj ? adj.newBonusQty : round3(Number(it.bonusQty || 0));
+        if (effPrepared > 0) anyPositiveCharged = true;
+        if (effBonus > 0) anyPositiveBonus = true;
+      }
+      if (!anyPositiveCharged) {
+        if (anyPositiveBonus) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'PREORDER_NO_CHARGED_ITEMS',
+            message: 'El pedido necesita al menos 1 unidad cobrada.',
+          });
+        }
         throw new UnprocessableEntityException({
           statusCode: 422,
           error: 'Unprocessable Entity',
@@ -1733,7 +1797,7 @@ export class PreventaOrdersService {
                 insufficient.push({
                   productId: pid,
                   name: ma.item.productNameSnapshot,
-                  requested: ma.newPreparedQty,
+                  requested: round3(ma.newPreparedQty + ma.newBonusQty),
                   available: Math.max(0, availInUnit),
                 });
               }
@@ -1756,10 +1820,91 @@ export class PreventaOrdersService {
           if (delta !== 0) {
             await tx.$executeRaw`
               UPDATE "pos_products"
-              SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta})
+              SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta}),
+                  "updatedAt" = NOW()
               WHERE id = ${pid} AND "businessId" = ${businessId}
             `;
           }
+        }
+      }
+
+      // 462a (#3): Validar componentes de combos (isRecipe) cuando se sube la cantidad a preparar
+      const recipeCompDemand = new Map<
+        string,
+        { compName: string; totalNeeded: number }
+      >();
+      let hasRecipeIncrease = false;
+      for (const it of order.items) {
+        const prod = it.product as any;
+        if (!prod?.isRecipe || !Array.isArray(prod.recipeComponents) || prod.recipeComponents.length === 0) {
+          continue;
+        }
+        const adj = adjById.get(it.id);
+        const effUnits = adj
+          ? round3(adj.newPreparedQty + adj.newBonusQty)
+          : round3(Number(it.preparedQty) + Number(it.bonusQty || 0));
+        if (adj && effUnits > round3(adj.prevPreparedQty + adj.prevBonusQty)) {
+          hasRecipeIncrease = true;
+        }
+        if (effUnits <= 0) continue;
+        const factor = Number(it.unitsPerPresentation || 1) || 1;
+        for (const rc of prod.recipeComponents) {
+          const cp = rc.componentProduct;
+          if (!cp || !cp.trackStock) continue;
+          const compNeed = round3(effUnits * factor * Number(rc.quantity || 0));
+          if (compNeed <= 0) continue;
+          const entry = recipeCompDemand.get(cp.id) || {
+            compName: cp.name,
+            totalNeeded: 0,
+          };
+          entry.totalNeeded = round3(entry.totalNeeded + compNeed);
+          recipeCompDemand.set(cp.id, entry);
+        }
+      }
+
+      if (hasRecipeIncrease && recipeCompDemand.size > 0) {
+        const compIds = Array.from(recipeCompDemand.keys()).sort();
+        const compRows = await tx.$queryRaw<
+          Array<{ id: string; name: string; stock: any; reservedStock: any }>
+        >`
+          SELECT id, name, stock, "reservedStock"
+          FROM "pos_products"
+          WHERE "businessId" = ${businessId}
+            AND id = ANY(${compIds}::text[])
+          ORDER BY id ASC
+          FOR UPDATE
+        `;
+        const compMap = new Map(compRows.map((r) => [r.id, r]));
+        const compInsufficient: Array<{
+          productId: string;
+          name: string;
+          requested: number;
+          available: number;
+        }> = [];
+        for (const cid of compIds) {
+          const reqInfo = recipeCompDemand.get(cid)!;
+          const row = compMap.get(cid);
+          const avail = Math.max(
+            0,
+            round3(Number(row?.stock || 0) - Number(row?.reservedStock || 0)),
+          );
+          if (avail < reqInfo.totalNeeded) {
+            compInsufficient.push({
+              productId: cid,
+              name: reqInfo.compName,
+              requested: reqInfo.totalNeeded,
+              available: avail,
+            });
+          }
+        }
+        if (compInsufficient.length > 0) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'INSUFFICIENT_STOCK',
+            message: 'No hay suficiente existencia de los componentes del combo.',
+            items: compInsufficient,
+          });
         }
       }
 
@@ -1779,6 +1924,7 @@ export class PreventaOrdersService {
           where: { id: adj.item.id },
           data: {
             preparedQty: new Prisma.Decimal(adj.newPreparedQty.toFixed(3)),
+            bonusQty: new Prisma.Decimal(adj.newBonusQty.toFixed(3)),
             reservedBaseQty: new Prisma.Decimal(adj.newReservedBaseQty.toFixed(3)),
             lineTotal: new Prisma.Decimal(adj.newLineTotal.toFixed(2)),
             shortageReason: adj.reason,
@@ -1787,13 +1933,18 @@ export class PreventaOrdersService {
           },
         });
 
+        const bonusNotePart =
+          adj.newBonusQty > 0 || adj.prevBonusQty > 0
+            ? `, regalía: ${adj.prevBonusQty} → ${adj.newBonusQty}`
+            : '';
+
         eventsToCreate.push({
           fromStatus: order.status,
           toStatus: order.status,
           actorId: user.sub,
           actorName,
           actorRole: user.role,
-          note: `Bodega ajustó ${adj.item.productNameSnapshot}: ${adj.prevPreparedQty} → ${adj.newPreparedQty} (pedido original: ${adj.orderedQty}) · ${adj.reason}`,
+          note: `Bodega ajustó ${adj.item.productNameSnapshot}: ${adj.prevPreparedQty} → ${adj.newPreparedQty}${bonusNotePart} (pedido original: ${adj.orderedQty}) · ${adj.reason}`,
           metadata: {
             type: 'SHORTAGE',
             itemId: adj.item.id,
@@ -1802,6 +1953,8 @@ export class PreventaOrdersService {
             orderedQty: adj.orderedQty,
             previousPreparedQty: adj.prevPreparedQty,
             preparedQty: adj.newPreparedQty,
+            previousBonusQty: adj.prevBonusQty,
+            bonusQty: adj.newBonusQty,
             deltaBaseQty: adj.deltaBaseQty,
             releasedBaseQty: adj.releaseBaseQty,
             reason: adj.reason,
@@ -2039,11 +2192,15 @@ export class PreventaOrdersService {
           orderNumber: string;
           customerId: string;
           customerName: string;
+          sellerId: string;
+          sellerName: string;
           routeId: string | null;
           routeName: string | null;
           deliveryDate: string;
           status: string;
           qty: number;
+          chargedQty: number;
+          bonusQty: number;
           unitName: string;
           unitsPerPresentation: number;
           baseQty: number;
@@ -2057,10 +2214,12 @@ export class PreventaOrdersService {
 
       for (const item of order.items) {
         const preparedQty = round3(Number(item.preparedQty || 0));
-        if (preparedQty <= 0) continue;
+        const bonusQty = round3(Number(item.bonusQty || 0));
+        const totalQty = round3(preparedQty + bonusQty);
+        if (totalQty <= 0) continue;
 
         const factor = round3(Number(item.unitsPerPresentation || 1));
-        const baseQty = round3(preparedQty * factor);
+        const baseQty = round3(totalQty * factor);
         const baseUnit =
           item.product?.baseUnitName?.trim() || item.product?.unit || 'UND';
 
@@ -2087,13 +2246,13 @@ export class PreventaOrdersService {
           : `${item.presentationId || item.unitNameSnapshot}::${factor}`;
         const existingBreakdown = entry.breakdownMap.get(bKey);
         if (existingBreakdown) {
-          existingBreakdown.qty = round3(existingBreakdown.qty + preparedQty);
+          existingBreakdown.qty = round3(existingBreakdown.qty + totalQty);
         } else {
           entry.breakdownMap.set(bKey, {
             presentationId: item.presentationId ?? null,
             unitName: isBase ? baseUnit : item.unitNameSnapshot,
             unitsPerPresentation: factor,
-            qty: preparedQty,
+            qty: totalQty,
           });
         }
 
@@ -2102,11 +2261,15 @@ export class PreventaOrdersService {
           orderNumber: order.orderNumber,
           customerId: order.customerId,
           customerName: order.customer?.name || 'Cliente',
+          sellerId: order.sellerId,
+          sellerName: order.sellerNameSnapshot,
           routeId: order.routeId ?? null,
           routeName: order.route?.name ?? null,
           deliveryDate: order.deliveryDate,
           status: order.status,
-          qty: preparedQty,
+          qty: totalQty,
+          chargedQty: preparedQty,
+          bonusQty,
           unitName: item.unitNameSnapshot,
           unitsPerPresentation: factor,
           baseQty,
@@ -2250,6 +2413,8 @@ export class PreventaOrdersService {
         latitude: order.customer.lastLatitude ?? null,
         longitude: order.customer.lastLongitude ?? null,
       },
+      sellerId: order.sellerId,
+      sellerName: order.sellerNameSnapshot,
       seller: {
         id: order.sellerId,
         name: order.sellerNameSnapshot,
@@ -2266,7 +2431,10 @@ export class PreventaOrdersService {
         unitsPerPresentation: Number(it.unitsPerPresentation),
         orderedQty: Number(it.orderedQty),
         preparedQty: Number(it.preparedQty),
+        bonusQty: Number(it.bonusQty || 0),
+        totalPreparedQty: round3(Number(it.preparedQty) + Number(it.bonusQty || 0)),
         deliveredQty: it.deliveredQty != null ? Number(it.deliveredQty) : null,
+        deliveredBonusQty: it.deliveredBonusQty != null ? Number(it.deliveredBonusQty) : null,
         unitPrice: Number(new Prisma.Decimal(it.unitPrice.toString()).toDecimalPlaces(2)),
         priceTierApplied: it.priceTierApplied,
         lineTotal: Number(new Prisma.Decimal(it.lineTotal.toString()).toDecimalPlaces(2)),
@@ -2395,8 +2563,22 @@ export class PreventaOrdersService {
           });
         }
 
-        // Resolver cantidades entregadas por línea
+        // Resolver cantidades entregadas (cobradas y regalía) por línea
+        const allowOverDispatch = Boolean(settings.allowOverDispatch);
+        const canOverDispatchByRole =
+          user.role === UserRole.ENCARGADO || user.role === UserRole.SUPERADMIN;
         const deliveredByItemId = new Map<string, number>();
+        const deliveredBonusByItemId = new Map<string, number>();
+        const overDispatchedAtDelivery: Array<{
+          itemId: string;
+          productName: string;
+          orderedQty: number;
+          preparedQty: number;
+          deliveredQty: number;
+          preparedBonusQty: number;
+          deliveredBonusQty: number;
+        }> = [];
+
         if (dto?.items !== undefined) {
           const itemById = new Map(order.items.map((it) => [it.id, it]));
           const seen = new Set<string>();
@@ -2422,7 +2604,14 @@ export class PreventaOrdersService {
               });
             }
             const preparedQty = round3(Number(item.preparedQty));
+            const preparedBonusQty = round3(Number(item.bonusQty || 0));
             const deliveredQty = round3(Number(inp.deliveredQty));
+            const bonusProvided =
+              inp.deliveredBonusQty !== undefined && inp.deliveredBonusQty !== null;
+            const deliveredBonusQty = bonusProvided
+              ? round3(Number(inp.deliveredBonusQty))
+              : preparedBonusQty;
+
             if (!Number.isFinite(deliveredQty) || deliveredQty < 0) {
               throw new BadRequestException({
                 statusCode: 400,
@@ -2431,24 +2620,71 @@ export class PreventaOrdersService {
                 message: `La cantidad entregada de "${item.productNameSnapshot}" no puede ser negativa.`,
               });
             }
-            if (deliveredQty > preparedQty) {
+            if (!Number.isFinite(deliveredBonusQty) || deliveredBonusQty < 0) {
               throw new BadRequestException({
                 statusCode: 400,
                 error: 'Bad Request',
-                code: 'DELIVERED_EXCEEDS_PREPARED',
-                message: `No podés entregar más de lo preparado (${preparedQty} ${item.unitNameSnapshot} de "${item.productNameSnapshot}").`,
+                code: 'INVALID_QUANTITY',
+                message: `La cantidad de regalía entregada de "${item.productNameSnapshot}" no puede ser negativa.`,
               });
             }
+
+            const exceedsPreparedCharged = deliveredQty > preparedQty;
+            const exceedsPreparedBonus = deliveredBonusQty > preparedBonusQty;
+
+            if (exceedsPreparedCharged || exceedsPreparedBonus) {
+              // 462a (Decisión #1): CAJERO solo entrega hasta lo preparado, sin regalías nuevas ni PIN
+              if (!canOverDispatchByRole) {
+                throw new ForbiddenException({
+                  statusCode: 403,
+                  error: 'Forbidden',
+                  code: 'OVER_DISPATCH_FORBIDDEN',
+                  message:
+                    'Solo un encargado puede despachar más de lo preparado o agregar regalías.',
+                });
+              }
+              if (!allowOverDispatch) {
+                if (exceedsPreparedCharged) {
+                  throw new BadRequestException({
+                    statusCode: 400,
+                    error: 'Bad Request',
+                    code: 'DELIVERED_EXCEEDS_PREPARED',
+                    message: `No podés entregar más de lo preparado (${preparedQty} ${item.unitNameSnapshot} de "${item.productNameSnapshot}").`,
+                  });
+                }
+                throw new BadRequestException({
+                  statusCode: 400,
+                  error: 'Bad Request',
+                  code: 'OVER_DISPATCH_NOT_ALLOWED',
+                  message:
+                    'Este negocio no tiene habilitado despachar más de lo pedido ni agregar regalías.',
+                });
+              }
+
+              overDispatchedAtDelivery.push({
+                itemId: item.id,
+                productName: item.productNameSnapshot,
+                orderedQty: round3(Number(item.orderedQty)),
+                preparedQty,
+                deliveredQty,
+                preparedBonusQty,
+                deliveredBonusQty,
+              });
+            }
+
             deliveredByItemId.set(cleanItemId, deliveredQty);
+            deliveredBonusByItemId.set(cleanItemId, deliveredBonusQty);
           }
           for (const it of order.items) {
             if (!deliveredByItemId.has(it.id)) {
               deliveredByItemId.set(it.id, 0);
+              deliveredBonusByItemId.set(it.id, 0);
             }
           }
         } else {
           for (const it of order.items) {
             deliveredByItemId.set(it.id, round3(Number(it.preparedQty)));
+            deliveredBonusByItemId.set(it.id, round3(Number(it.bonusQty || 0)));
           }
         }
 
@@ -2456,8 +2692,9 @@ export class PreventaOrdersService {
           .map((item) => ({
             item,
             deliveredQty: deliveredByItemId.get(item.id) ?? 0,
+            deliveredBonusQty: deliveredBonusByItemId.get(item.id) ?? 0,
           }))
-          .filter((l) => l.deliveredQty > 0);
+          .filter((l) => l.deliveredQty > 0 || l.deliveredBonusQty > 0);
 
         if (deliveredLines.length === 0) {
           throw new BadRequestException({
@@ -2465,6 +2702,16 @@ export class PreventaOrdersService {
             error: 'Bad Request',
             code: 'NOTHING_DELIVERED',
             message: 'No se entregó nada. Marcá el pedido como no entregado.',
+          });
+        }
+
+        const hasAnyChargedDelivered = deliveredLines.some((l) => l.deliveredQty > 0);
+        if (!hasAnyChargedDelivered) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'PREORDER_NO_CHARGED_ITEMS',
+            message: 'El pedido necesita al menos 1 unidad cobrada.',
           });
         }
 
@@ -2598,7 +2845,8 @@ export class PreventaOrdersService {
             if (dec > 0) {
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                    "updatedAt" = NOW()
                 WHERE id = ${pid} AND "businessId" = ${businessId}
               `;
             }
@@ -2618,6 +2866,36 @@ export class PreventaOrdersService {
           ),
         );
 
+        // 462a: Separar unidades cobradas y unidades de regalía en líneas distintas de la venta
+        // (las regalías van a C$0 con isBonus=true para reflejar costo en reportes y separar devoluciones)
+        const saleItemsPayload: Array<Record<string, any>> = [];
+        for (const l of deliveredLines) {
+          if (l.deliveredQty > 0) {
+            saleItemsPayload.push({
+              productId: l.item.productId,
+              presentationId: l.item.presentationId || undefined,
+              productName: l.item.productNameSnapshot,
+              barcode: l.item.product?.barcode || undefined,
+              unitPrice: round2(Number(l.item.unitPrice)),
+              quantity: l.deliveredQty,
+              priceTier: l.item.priceTierApplied,
+              isBonus: false,
+            });
+          }
+          if (l.deliveredBonusQty > 0) {
+            saleItemsPayload.push({
+              productId: l.item.productId,
+              presentationId: l.item.presentationId || undefined,
+              productName: l.item.productNameSnapshot,
+              barcode: l.item.product?.barcode || undefined,
+              unitPrice: 0,
+              quantity: l.deliveredBonusQty,
+              priceTier: l.item.priceTierApplied,
+              isBonus: true,
+            });
+          }
+        }
+
         const saleDto: any = {
           cashRegisterId: openShift ? openShift.id : undefined,
           channel: 'MOSTRADOR',
@@ -2632,15 +2910,7 @@ export class PreventaOrdersService {
             ? `${dto.notes.trim()} [Preventa ${order.orderNumber}]`
             : `[Preventa ${order.orderNumber}]`,
           approvalToken: dto?.approvalToken,
-          items: deliveredLines.map((l) => ({
-            productId: l.item.productId,
-            presentationId: l.item.presentationId || undefined,
-            productName: l.item.productNameSnapshot,
-            barcode: l.item.product?.barcode || undefined,
-            unitPrice: round2(Number(l.item.unitPrice)),
-            quantity: l.deliveredQty,
-            priceTier: l.item.priceTierApplied,
-          })),
+          items: saleItemsPayload,
         };
 
         if (paymentCondition === 'CREDITO') {
@@ -2714,19 +2984,33 @@ export class PreventaOrdersService {
           throw saleErr;
         }
 
-        // Guardar deliveredQty por línea
+        // Guardar deliveredQty y deliveredBonusQty por línea (+ auditoría si se sobre-despachó en entrega)
+        const deliveryNow = new Date();
+        const overDispatchItemIds = new Set(overDispatchedAtDelivery.map((o) => o.itemId));
         for (const it of order.items) {
           const delQty = deliveredByItemId.get(it.id) ?? 0;
+          const delBonusQty = deliveredBonusByItemId.get(it.id) ?? 0;
+          const wasOverDispatched = overDispatchItemIds.has(it.id);
           await tx.posPreorderItem.update({
             where: { id: it.id },
             data: {
               deliveredQty: new Prisma.Decimal(delQty.toFixed(3)),
+              deliveredBonusQty: new Prisma.Decimal(delBonusQty.toFixed(3)),
+              ...(wasOverDispatched
+                ? {
+                    shortageByUserId: user.sub,
+                    shortageAt: deliveryNow,
+                    shortageReason: it.shortageReason || 'Ajuste en entrega',
+                  }
+                : {}),
             },
           });
         }
 
         const isComplete = order.items.every(
-          (it) => round3(deliveredByItemId.get(it.id) ?? 0) >= round3(Number(it.preparedQty)),
+          (it) =>
+            round3(deliveredByItemId.get(it.id) ?? 0) >= round3(Number(it.preparedQty)) &&
+            round3(deliveredBonusByItemId.get(it.id) ?? 0) >= round3(Number(it.bonusQty || 0)),
         );
         const nextStatus = isComplete ? 'DELIVERED' : 'PARTIALLY_DELIVERED';
         const deliveredTotal = round2(Number(sale.total));
@@ -2754,6 +3038,9 @@ export class PreventaOrdersService {
                   invoiceNumber: sale.invoiceNumber,
                   deliveredTotal,
                   paymentCondition,
+                  ...(overDispatchedAtDelivery.length > 0
+                    ? { overDispatchedAtDelivery }
+                    : {}),
                 },
               },
             },
@@ -2889,7 +3176,8 @@ export class PreventaOrdersService {
           if (dec > 0) {
             await tx.$executeRaw`
               UPDATE "pos_products"
-              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                  "updatedAt" = NOW()
               WHERE id = ${pid} AND "businessId" = ${businessId}
             `;
           }

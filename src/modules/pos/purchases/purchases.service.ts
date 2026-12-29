@@ -33,6 +33,11 @@ import {
 import { PackagingSuggestionDto } from './dto/packaging-suggestion.dto';
 import { PackagingLevelInputDto } from './dto/create-purchase.dto';
 import { normalizePurchaseInvoiceNumber } from './purchase-invoice.util';
+import {
+  hasAnyPurchaseFinancialFields,
+  resolvePurchaseFinancials,
+  ResolvedPurchaseFinancials,
+} from './purchase-financials.util';
 import { roundUpSuggestedPrice } from '../../../common/utils/suggested-price.util';
 import { normalizeSupplierCode } from './ai/invoice-matcher.util';
 import {
@@ -361,11 +366,8 @@ export class PurchasesService {
       });
     }
 
-    let calculatedTotalDec = new Prisma.Decimal(0);
-    for (const item of dto.items) {
-      const itemSubtotal = new Prisma.Decimal(item.quantity).times(new Prisma.Decimal(item.unitCost));
-      calculatedTotalDec = calculatedTotalDec.plus(itemSubtotal);
-    }
+    const financials = resolvePurchaseFinancials(dto, dto.items);
+    const calculatedTotalDec = financials.totalDec;
 
     let downPaymentDec = new Prisma.Decimal(0);
     const downPaymentMethod = dto.downPaymentMethod || PosPaymentMethod.EFECTIVO;
@@ -451,6 +453,16 @@ export class PurchasesService {
           notes: dto.notes ? dto.notes.trim() : null,
           status: PurchaseStatus.RECEIVED,
           total: calculatedTotalDec,
+          ...(!financials.isLegacy
+            ? {
+                subtotal: financials.subtotalDec,
+                discountAmount: financials.discountAmountDec,
+                discountPct: financials.discountPctDec,
+                taxAmount: financials.taxAmountDec,
+                taxRate: financials.taxRateDec,
+                costIncludesTax: financials.costIncludesTax,
+              }
+            : {}),
           createdById: userId,
         },
       });
@@ -552,7 +564,8 @@ export class PurchasesService {
         let conversionFactor = 1;
         let storedLevels: StoredPackagingLevel[] | null = null;
         let validQty: number;
-        const unitCostDec = new Prisma.Decimal(item.unitCost);
+        const finItem = financials.items[itemIdx];
+        const unitCostDec = finItem.effectiveUnitCostDec;
 
         // Capturar costos previos de presentaciones existentes antes de mutarlas (para 386b/390c)
         const existingProductPresentations = await tx.productPresentation.findMany({
@@ -774,7 +787,9 @@ export class PurchasesService {
           conversionFactor !== 1
             ? unitCostDec.dividedBy(factorDec).toDecimalPlaces(4)
             : unitCostDec;
-        const itemSubtotal = new Prisma.Decimal(validQty).times(unitCostDec);
+        const itemSubtotal = financials.isLegacy
+          ? new Prisma.Decimal(validQty).times(unitCostDec)
+          : finItem.subtotalDec;
 
         const createdPurchaseItem = await tx.purchaseItem.create({
           data: {
@@ -789,6 +804,15 @@ export class PurchasesService {
             presentationName,
             conversionFactor: factorDec,
             ...(storedLevels ? { packagingLevels: storedLevels as any } : {}),
+            ...(!financials.isLegacy
+              ? {
+                  grossUnitCost: finItem.grossUnitCostDec,
+                  lineDiscountPct: finItem.lineDiscountPctDec,
+                  lineDiscountAmount: finItem.lineDiscountAmountDec,
+                  taxExempt: finItem.taxExempt,
+                  taxAmount: finItem.taxAmountDec,
+                }
+              : {}),
           },
         });
 
@@ -2810,6 +2834,23 @@ export class PurchasesService {
           });
         }
 
+        // 452a (Decisión 10): Si la compra original tenía IVA o descuento y el cliente viejo
+        // no manda campos financieros, rechazar con mensaje claro para nunca achicar la deuda en silencio.
+        const existingHasFinancialBreakdown =
+          (purchase.taxAmount != null && Number(purchase.taxAmount) > 0) ||
+          (purchase.discountAmount != null && Number(purchase.discountAmount) > 0) ||
+          purchase.costIncludesTax !== null;
+        const incomingHasFinancialFields = hasAnyPurchaseFinancialFields(dto, dto.items);
+        if (existingHasFinancialBreakdown && !incomingHasFinancialFields) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'PURCHASE_FINANCIALS_REQUIRED_FOR_CORRECTION',
+            message:
+              'Esta compra tiene desglose de IVA o descuento. Actualizá la aplicación para poder corregirla sin alterar el total ni la cuenta por pagar.',
+          });
+        }
+
         // 443a: Bloquear corrección si la compra tiene devoluciones a proveedor o créditos aplicados activos
         const activeReturnsCount = await tx.supplierReturn.count({
           where: { purchaseId: id, businessId, status: 'ACTIVE' },
@@ -2983,6 +3024,17 @@ export class PurchasesService {
           unitCostEdited: boolean;
           baseUnitCostDec: Prisma.Decimal;
           subtotalDec: Prisma.Decimal;
+          grossUnitCostDec: Prisma.Decimal | null;
+          lineDiscountPctDec: Prisma.Decimal | null;
+          lineDiscountAmountDec: Prisma.Decimal | null;
+          taxExempt: boolean | null;
+          taxAmountDec: Prisma.Decimal | null;
+          rawLineTotal: number | null;
+          rawGrossUnitCost: number | null;
+          rawLineDiscountPct: number | null;
+          rawLineDiscountAmount: number | null;
+          rawTaxExempt: boolean | null;
+          rawTaxAmount: number | null;
           lotNumber: string | null;
           expiryDate: Date | null;
           updatePrice: boolean;
@@ -3174,6 +3226,17 @@ export class PurchasesService {
             unitCostEdited: Boolean(item.unitCostEdited),
             baseUnitCostDec,
             subtotalDec,
+            grossUnitCostDec: null,
+            lineDiscountPctDec: null,
+            lineDiscountAmountDec: null,
+            taxExempt: item.taxExempt ?? null,
+            taxAmountDec: null,
+            rawLineTotal: item.lineTotal ?? null,
+            rawGrossUnitCost: item.grossUnitCost ?? null,
+            rawLineDiscountPct: item.lineDiscountPct ?? null,
+            rawLineDiscountAmount: item.lineDiscountAmount ?? null,
+            rawTaxExempt: item.taxExempt ?? null,
+            rawTaxAmount: item.taxAmount ?? null,
             lotNumber: rawLot || null,
             expiryDate: parsedExpiryDate,
             updatePrice: Boolean(item.updatePrice),
@@ -3272,15 +3335,49 @@ export class PurchasesService {
                   .toDecimalPlaces(2);
         }
 
-        // Recalcular total final sobre los costos/subtotales efectivos reconciliados
-        newTotalDec = new Prisma.Decimal(0);
-        for (const { newLine } of matchedPairs) {
-          newTotalDec = newTotalDec.plus(newLine.subtotalDec);
+        // Recalcular total final sobre los costos/subtotales efectivos reconciliados (y 452a si hay desglose financiero)
+        let resolvedCorrectionFinancials: ResolvedPurchaseFinancials | null = null;
+        if (incomingHasFinancialFields) {
+          resolvedCorrectionFinancials = resolvePurchaseFinancials(
+            dto,
+            incomingLines.map((l) => ({
+              quantity: l.quantity,
+              unitCost: Number(l.unitCostDec),
+              lineTotal: l.rawLineTotal,
+              grossUnitCost: l.rawGrossUnitCost,
+              lineDiscountPct: l.rawLineDiscountPct,
+              lineDiscountAmount: l.rawLineDiscountAmount,
+              taxExempt: l.rawTaxExempt,
+              taxAmount: l.rawTaxAmount,
+            })),
+          );
+          for (let i = 0; i < incomingLines.length; i++) {
+            const l = incomingLines[i];
+            const fi = resolvedCorrectionFinancials.items[i];
+            l.unitCostDec = fi.effectiveUnitCostDec;
+            const factorDec = new Prisma.Decimal(l.conversionFactor);
+            l.baseUnitCostDec =
+              l.conversionFactor !== 1
+                ? l.unitCostDec.dividedBy(factorDec).toDecimalPlaces(4)
+                : l.unitCostDec;
+            l.subtotalDec = fi.subtotalDec;
+            l.grossUnitCostDec = fi.grossUnitCostDec;
+            l.lineDiscountPctDec = fi.lineDiscountPctDec;
+            l.lineDiscountAmountDec = fi.lineDiscountAmountDec;
+            l.taxExempt = fi.taxExempt;
+            l.taxAmountDec = fi.taxAmountDec;
+          }
+          newTotalDec = resolvedCorrectionFinancials.totalDec.toDecimalPlaces(2);
+        } else {
+          newTotalDec = new Prisma.Decimal(0);
+          for (const { newLine } of matchedPairs) {
+            newTotalDec = newTotalDec.plus(newLine.subtotalDec);
+          }
+          for (const added of addedLines) {
+            newTotalDec = newTotalDec.plus(added.subtotalDec);
+          }
+          newTotalDec = newTotalDec.toDecimalPlaces(2);
         }
-        for (const added of addedLines) {
-          newTotalDec = newTotalDec.plus(added.subtotalDec);
-        }
-        newTotalDec = newTotalDec.toDecimalPlaces(2);
 
         // 7. Detectar si no hubo cambios reales (400 PURCHASE_NO_CHANGES)
         const toYmd = (d: Date | null | undefined) =>
@@ -3325,6 +3422,28 @@ export class PurchasesService {
             before: purchase.payableAccount.dueDate.toISOString(),
             after: nextDueDate.toISOString(),
           };
+        }
+        if (resolvedCorrectionFinancials && !resolvedCorrectionFinancials.isLegacy) {
+          const prevSub = purchase.subtotal != null ? Number(purchase.subtotal) : null;
+          const nextSub = resolvedCorrectionFinancials.subtotalDec != null ? Number(resolvedCorrectionFinancials.subtotalDec) : null;
+          if (prevSub !== nextSub) headerChanges.subtotal = { before: prevSub, after: nextSub };
+          const prevDisc = purchase.discountAmount != null ? Number(purchase.discountAmount) : null;
+          const nextDisc = resolvedCorrectionFinancials.discountAmountDec != null ? Number(resolvedCorrectionFinancials.discountAmountDec) : null;
+          if (prevDisc !== nextDisc) headerChanges.discountAmount = { before: prevDisc, after: nextDisc };
+          const prevTax = purchase.taxAmount != null ? Number(purchase.taxAmount) : null;
+          const nextTax = resolvedCorrectionFinancials.taxAmountDec != null ? Number(resolvedCorrectionFinancials.taxAmountDec) : null;
+          if (prevTax !== nextTax) headerChanges.taxAmount = { before: prevTax, after: nextTax };
+          if ((purchase.costIncludesTax ?? null) !== resolvedCorrectionFinancials.costIncludesTax) {
+            headerChanges.costIncludesTax = {
+              before: purchase.costIncludesTax ?? null,
+              after: resolvedCorrectionFinancials.costIncludesTax,
+            };
+          }
+          const prevTot = Number(new Prisma.Decimal(purchase.total.toString()).toDecimalPlaces(2));
+          const nextTot = Number(newTotalDec);
+          if (Math.abs(prevTot - nextTot) > 0.005) {
+            headerChanges.total = { before: prevTot, after: nextTot };
+          }
         }
 
         const modifiedItemsSummary: any[] = [];
@@ -3755,6 +3874,15 @@ export class PurchasesService {
               packagingLevels: newLine.packagingLevels
                 ? (newLine.packagingLevels as any)
                 : Prisma.JsonNull,
+              ...(resolvedCorrectionFinancials && !resolvedCorrectionFinancials.isLegacy
+                ? {
+                    grossUnitCost: newLine.grossUnitCostDec,
+                    lineDiscountPct: newLine.lineDiscountPctDec,
+                    lineDiscountAmount: newLine.lineDiscountAmountDec,
+                    taxExempt: newLine.taxExempt,
+                    taxAmount: newLine.taxAmountDec,
+                  }
+                : {}),
             },
           });
         }
@@ -3793,6 +3921,15 @@ export class PurchasesService {
               presentationName: line.presentationName,
               conversionFactor: new Prisma.Decimal(line.conversionFactor),
               ...(line.packagingLevels ? { packagingLevels: line.packagingLevels as any } : {}),
+              ...(resolvedCorrectionFinancials && !resolvedCorrectionFinancials.isLegacy
+                ? {
+                    grossUnitCost: line.grossUnitCostDec,
+                    lineDiscountPct: line.lineDiscountPctDec,
+                    lineDiscountAmount: line.lineDiscountAmountDec,
+                    taxExempt: line.taxExempt,
+                    taxAmount: line.taxAmountDec,
+                  }
+                : {}),
             },
           });
 
@@ -4072,6 +4209,16 @@ export class PurchasesService {
             purchaseDate: nextPurchaseDate,
             notes: nextNotes,
             total: newTotalDec,
+            ...(resolvedCorrectionFinancials && !resolvedCorrectionFinancials.isLegacy
+              ? {
+                  subtotal: resolvedCorrectionFinancials.subtotalDec,
+                  discountAmount: resolvedCorrectionFinancials.discountAmountDec,
+                  discountPct: resolvedCorrectionFinancials.discountPctDec,
+                  taxAmount: resolvedCorrectionFinancials.taxAmountDec,
+                  taxRate: resolvedCorrectionFinancials.taxRateDec,
+                  costIncludesTax: resolvedCorrectionFinancials.costIncludesTax,
+                }
+              : {}),
             revision: nextRevision,
             correctedAt: now,
             correctedById: userId,
@@ -4602,6 +4749,27 @@ export class PurchasesService {
       correctedByName: purchase.correctedBy?.name ?? purchase.correctedBy?.email ?? null,
       lastCorrectionReason: purchase.lastCorrectionReason ?? null,
       total: Number(new Prisma.Decimal(purchase.total != null ? purchase.total.toString() : 0).toDecimalPlaces(2)),
+      subtotal:
+        purchase.subtotal != null
+          ? Number(new Prisma.Decimal(purchase.subtotal.toString()).toDecimalPlaces(2))
+          : null,
+      discountAmount:
+        purchase.discountAmount != null
+          ? Number(new Prisma.Decimal(purchase.discountAmount.toString()).toDecimalPlaces(2))
+          : null,
+      discountPct:
+        purchase.discountPct != null
+          ? Number(new Prisma.Decimal(purchase.discountPct.toString()).toDecimalPlaces(4))
+          : null,
+      taxAmount:
+        purchase.taxAmount != null
+          ? Number(new Prisma.Decimal(purchase.taxAmount.toString()).toDecimalPlaces(2))
+          : null,
+      taxRate:
+        purchase.taxRate != null
+          ? Number(new Prisma.Decimal(purchase.taxRate.toString()).toDecimalPlaces(4))
+          : null,
+      costIncludesTax: purchase.costIncludesTax ?? null,
       items: (purchase.items || []).map((i: any) => {
         const qty = Number(i.quantity);
         const factor = i.conversionFactor != null ? Number(i.conversionFactor) : 1;
@@ -4611,6 +4779,23 @@ export class PurchasesService {
           unitCost: Number(new Prisma.Decimal(i.unitCost != null ? i.unitCost.toString() : 0).toDecimalPlaces(2)),
           unitCostExact: Number(new Prisma.Decimal(i.unitCost != null ? i.unitCost.toString() : 0).toDecimalPlaces(4)),
           subtotal: Number(new Prisma.Decimal(i.subtotal != null ? i.subtotal.toString() : 0).toDecimalPlaces(2)),
+          grossUnitCost:
+            i.grossUnitCost != null
+              ? Number(new Prisma.Decimal(i.grossUnitCost.toString()).toDecimalPlaces(4))
+              : null,
+          lineDiscountPct:
+            i.lineDiscountPct != null
+              ? Number(new Prisma.Decimal(i.lineDiscountPct.toString()).toDecimalPlaces(4))
+              : null,
+          lineDiscountAmount:
+            i.lineDiscountAmount != null
+              ? Number(new Prisma.Decimal(i.lineDiscountAmount.toString()).toDecimalPlaces(2))
+              : null,
+          taxExempt: i.taxExempt ?? null,
+          taxAmount:
+            i.taxAmount != null
+              ? Number(new Prisma.Decimal(i.taxAmount.toString()).toDecimalPlaces(2))
+              : null,
           batchNumber: i.lotNumber ?? null,
           presentationId: i.presentationId ?? null,
           presentationName: i.presentationName ?? null,

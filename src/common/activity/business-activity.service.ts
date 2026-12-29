@@ -4,6 +4,49 @@ import { PrismaService } from '../../prisma/prisma.service';
 export const DEFAULT_ACTIVITY_THROTTLE_WINDOW_MS = 5 * 60 * 1000; // 5 minutos
 const MAX_CACHE_ENTRIES = 5_000;
 
+const mobileDeviceLastWrite = new Map<string, { ts: number; userId: string | null }>();
+
+/**
+ * 458a — Amortiguación en memoria (5 min) para lastSeenAt de dispositivos móviles
+ * (usada desde PosGuard sin requerir reconfigurar DI de módulos).
+ * Si cambia lastUserId, permite escritura inmediata para mantener atribución fiel.
+ */
+export function shouldWriteMobileDeviceLastSeen(
+  deviceRowId: string,
+  userId?: string | null,
+  nowMs: number = Date.now(),
+  windowMs: number = DEFAULT_ACTIVITY_THROTTLE_WINDOW_MS,
+): boolean {
+  if (!deviceRowId) return false;
+  const normalizedUserId = userId?.trim() || null;
+  const prev = mobileDeviceLastWrite.get(deviceRowId);
+  if (
+    prev !== undefined &&
+    prev.userId === normalizedUserId &&
+    nowMs - prev.ts < windowMs
+  ) {
+    return false;
+  }
+
+  if (mobileDeviceLastWrite.size >= MAX_CACHE_ENTRIES) {
+    const cutoff = nowMs - windowMs * 2;
+    for (const [k, v] of mobileDeviceLastWrite.entries()) {
+      if (v.ts < cutoff) mobileDeviceLastWrite.delete(k);
+    }
+    if (mobileDeviceLastWrite.size >= MAX_CACHE_ENTRIES) {
+      const toDrop = Math.floor(MAX_CACHE_ENTRIES * 0.25);
+      let dropped = 0;
+      for (const k of mobileDeviceLastWrite.keys()) {
+        mobileDeviceLastWrite.delete(k);
+        if (++dropped >= toDrop) break;
+      }
+    }
+  }
+
+  mobileDeviceLastWrite.set(deviceRowId, { ts: nowMs, userId: normalizedUserId });
+  return true;
+}
+
 /**
  * 383b — Registro liviano de actividad por negocio y equipo DESKTOP con amortiguación en memoria.
  * lastActivityAt = última conexión autenticada, no última acción del usuario.

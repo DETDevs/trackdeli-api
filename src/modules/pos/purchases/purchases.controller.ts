@@ -31,6 +31,7 @@ import { ApplyPurchasePriceUpdatesDto } from './dto/apply-price-updates.dto';
 import { CorrectPurchaseDto } from './dto/correct-purchase.dto';
 import { PreviewPriceSuggestionsDto } from './dto/preview-price-suggestions.dto';
 import { PackagingSuggestionDto } from './dto/packaging-suggestion.dto';
+import { RematchInvoiceDto } from './dto/rematch-invoice.dto';
 import { InvoiceScanService } from './ai/invoice-scan.service';
 import { InvoiceScanFileInterceptor } from './ai/invoice-scan-file.interceptor';
 import { UploadedInvoiceFilesMap } from './ai/invoice-file.util';
@@ -93,13 +94,31 @@ export class PurchasesController {
     @Query('businessId') qBid?: string,
     @Query('supplierId') qSupplierId?: string,
     @Body('supplierId') bodySupplierId?: string,
+    @Query('supplierScoped') qSupplierScoped?: string,
+    @Body('supplierScoped') bodySupplierScoped?: string | boolean,
   ) {
+    const rawScoped = qSupplierScoped ?? bodySupplierScoped;
+    const supplierScoped =
+      rawScoped === true ||
+      rawScoped === 'true' ||
+      rawScoped === '1';
     return this.invoiceScanService.scanInvoice(
       files,
       resolveBusinessId(user, qBid),
       user.sub,
       qSupplierId || bodySupplierId,
+      { supplierScoped },
     );
+  }
+
+  @Post('rematch-invoice')
+  @HttpCode(HttpStatus.OK)
+  rematchInvoice(
+    @Body() dto: RematchInvoiceDto,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.invoiceScanService.rematchInvoice(dto, resolveBusinessId(user, qBid));
   }
 
   @Post('price-suggestions')

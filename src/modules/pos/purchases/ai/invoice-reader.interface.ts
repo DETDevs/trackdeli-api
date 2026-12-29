@@ -29,6 +29,10 @@ export interface RawAiInvoiceLine {
   unit: string | null;
   unitCost: number | null;
   discountPct: number | null;
+  /** 452a: Descuento de línea en monto fijo si la factura lo imprime en monto */
+  discountAmount?: number | null;
+  /** 452a: true si la línea indica explícitamente exento de IVA (E / EXENTO / 0 %) */
+  taxExempt?: boolean | null;
   lineTotal: number | null;
   lotNumber: string | null;
   expiryDate: string | null;
@@ -43,6 +47,12 @@ export interface RawAiInvoiceResult {
   invoiceDate: string | null;
   currency: 'NIO' | 'USD' | null;
   subtotal: number | null;
+  /** 452a: Descuento general al pie de la factura en monto (nunca incluye pronto pago) */
+  discountAmount?: number | null;
+  /** 452a: Porcentaje de descuento general al pie (nunca incluye pronto pago) */
+  discountPct?: number | null;
+  /** 452a: Aviso de pronto pago (ej. "5 % por pronto pago"), solo informativo */
+  promptPaymentNotice?: string | null;
   tax: number | null;
   taxRate: number | null;
   linesIncludeTax: boolean;

@@ -35,6 +35,9 @@ import {
   matchInvoiceLinesWithCatalog,
   matchSupplierFromCatalog,
   resolveInvoiceCostsAndChecks,
+  round2,
+  round4,
+  SupplierLastCostInfo,
   SupplierPackagingHistoryEntry,
 } from './invoice-matcher.util';
 import { normalizeStoredPackagingLevels } from './invoice-packaging.util';
@@ -47,6 +50,8 @@ import {
   buildSuspectLinesForMismatch,
   checkInvoiceLine,
 } from './invoice-line-check.util';
+import { RematchInvoiceDto } from '../dto/rematch-invoice.dto';
+import { distributeAmountLargestRemainder } from '../purchase-financials.util';
 
 @Injectable()
 export class InvoiceScanService {
@@ -81,6 +86,7 @@ export class InvoiceScanService {
     businessId: string,
     userId: string,
     requestedSupplierId?: string,
+    options?: { supplierScoped?: boolean },
   ) {
     // 1. Verificar estado del negocio e interruptor antes de procesar
     const business = await this.prisma.business.findUnique({
@@ -377,68 +383,8 @@ export class InvoiceScanService {
       matchSupplierFromCatalog(raw.supplierName, raw.supplierTaxId, suppliers);
 
     const supplierHistoryStartedAt = Date.now();
-    const [
-      activeProductsRaw,
-      learnedCodesRaw,
-      duplicateInvoice,
-      supplierLastCostRows,
-      supplierPackagingsRaw,
-    ] = await Promise.all([
-      this.prisma.product.findMany({
-        where: {
-          businessId,
-          isActive: true,
-          isVariantParent: false,
-        },
-        select: {
-          id: true,
-          name: true,
-          sku: true,
-          barcode: true,
-          unit: true,
-          baseUnitName: true,
-          cost: true,
-          price: true,
-          markupPct: true,
-          tracksBatches: true,
-          attributes: true,
-          presentations: {
-            where: { isActive: true },
-            select: {
-              id: true,
-              productId: true,
-              name: true,
-              factor: true,
-              price: true,
-              cost: true,
-              barcode: true,
-              sku: true,
-              isDefaultPurchase: true,
-              isActive: true,
-              sellEnabled: true,
-              childPresentationId: true,
-              unitsPerParent: true,
-            },
-          },
-        },
-        take: INVOICE_MATCH_MAX_PRODUCTS + 1,
-      }),
-      matchedSupplier
-        ? this.prisma.supplierProductCode.findMany({
-            where: {
-              businessId,
-              supplierId: matchedSupplier.id,
-            },
-            select: {
-              supplierCode: true,
-              productId: true,
-              presentationId: true,
-              packagingName: true,
-              conversionFactor: true,
-              packagingLevels: true,
-            },
-          })
-        : Promise.resolve([]),
+    const [catalogData, duplicateInvoice] = await Promise.all([
+      this.loadCatalogAndSupplierHistory(businessId, matchedSupplier?.id ?? null),
       matchedSupplier && raw.invoiceNumber
         ? this.purchasesService.findDuplicateInvoice(
             this.prisma,
@@ -447,158 +393,42 @@ export class InvoiceScanService {
             raw.invoiceNumber,
           )
         : Promise.resolve(null),
-      matchedSupplier
-        ? this.prisma.$queryRaw<
-            Array<{ productId: string; unitCost: any; conversionFactor: any }>
-          >`
-            SELECT DISTINCT ON (pi."productId")
-              pi."productId",
-              pi."unitCost",
-              pi."conversionFactor"
-            FROM "pos_purchase_items" pi
-            INNER JOIN "pos_purchases" p ON p."id" = pi."purchaseId"
-            WHERE p."businessId" = ${businessId}
-              AND p."supplierId" = ${matchedSupplier.id}
-              AND p."status" = 'RECEIVED'
-            ORDER BY pi."productId", p."purchaseDate" DESC, pi."createdAt" DESC
-          `
-        : Promise.resolve(
-            [] as Array<{ productId: string; unitCost: any; conversionFactor: any }>,
-          ),
-      matchedSupplier
-        ? this.prisma.supplierProductPackaging.findMany({
-            where: {
-              businessId,
-              supplierId: matchedSupplier.id,
-            },
-            select: {
-              productId: true,
-              presentationId: true,
-              packagingName: true,
-              conversionFactor: true,
-              packagingLevels: true,
-              lastBaseUnitCost: true,
-            },
-          })
-        : Promise.resolve([]),
     ]);
     const supplierHistoryQueryMs = Date.now() - supplierHistoryStartedAt;
     if (matchedSupplier) {
       this.logger.debug(
-        `[InvoiceScanService] Historial de productos del proveedor cargado en ${supplierHistoryQueryMs}ms (productos=${supplierLastCostRows.length}, empaques=${supplierPackagingsRaw.length}).`,
+        `[InvoiceScanService] Historial de productos del proveedor cargado en ${supplierHistoryQueryMs}ms (productos=${catalogData.supplierPurchasedProductIds.size}, empaques=${catalogData.supplierPackagings.length}).`,
       );
     }
 
-    const catalogTruncated = activeProductsRaw.length > INVOICE_MATCH_MAX_PRODUCTS;
-    const activeProducts: CatalogProductItem[] = (
-      catalogTruncated
-        ? activeProductsRaw.slice(0, INVOICE_MATCH_MAX_PRODUCTS)
-        : activeProductsRaw
-    ).map((p) => {
-      const attrs =
-        p.attributes && typeof p.attributes === 'object'
-          ? (p.attributes as Record<string, any>)
-          : null;
-      const rawBrand = attrs?.marca ?? attrs?.brand ?? null;
-      const brand =
-        typeof rawBrand === 'string' && rawBrand.trim().length > 0
-          ? rawBrand.trim()
-          : null;
-      return {
-        id: p.id,
-        name: p.name,
-        sku: p.sku,
-        barcode: p.barcode,
-        unit: p.unit,
-        baseUnitName: p.baseUnitName ?? null,
-        cost: p.cost != null ? Number(p.cost) : null,
-        price: p.price != null ? Number(p.price) : null,
-        markupPct: p.markupPct != null ? Number(p.markupPct) : null,
-        tracksBatches: p.tracksBatches,
-        brand,
-        presentations: p.presentations.map((pr) => ({
-          id: pr.id,
-          productId: pr.productId,
-          name: pr.name,
-          factor: Number(pr.factor),
-          price: pr.price != null ? Number(pr.price) : null,
-          cost: pr.cost != null ? Number(pr.cost) : null,
-          barcode: pr.barcode,
-          sku: pr.sku,
-          isDefaultPurchase: Boolean(pr.isDefaultPurchase),
-          isActive: pr.isActive,
-          sellEnabled: pr.sellEnabled !== false,
-          childPresentationId: pr.childPresentationId ?? null,
-          unitsPerParent: pr.unitsPerParent != null ? Number(pr.unitsPerParent) : null,
-        })),
-      };
-    });
-
-    const learnedCodes: LearnedCodeEntry[] = (learnedCodesRaw as any[]).map((lc) => ({
-      supplierCode: lc.supplierCode,
-      productId: lc.productId,
-      presentationId: lc.presentationId ?? null,
-      packagingName: lc.packagingName ?? null,
-      conversionFactor: lc.conversionFactor != null ? Number(lc.conversionFactor) : null,
-      packagingLevels: normalizeStoredPackagingLevels(lc.packagingLevels),
-    }));
-
-    const supplierPackagings: SupplierPackagingHistoryEntry[] = (
-      supplierPackagingsRaw as any[]
-    ).map((sp) => ({
-      productId: sp.productId,
-      presentationId: sp.presentationId ?? null,
-      packagingName: sp.packagingName ?? null,
-      conversionFactor: sp.conversionFactor != null ? Number(sp.conversionFactor) : 1,
-      packagingLevels: normalizeStoredPackagingLevels(sp.packagingLevels),
-      lastBaseUnitCost: sp.lastBaseUnitCost != null ? Number(sp.lastBaseUnitCost) : null,
-    }));
-
-    const supplierPurchasedProductIds = new Set<string>();
-    const sameSupplierLastBaseCostByProduct = new Map<string, number>();
-    for (const row of supplierLastCostRows) {
-      supplierPurchasedProductIds.add(row.productId);
-      const factor =
-        row.conversionFactor != null && Number(row.conversionFactor) > 0
-          ? Number(row.conversionFactor)
-          : 1;
-      const baseCost = Number(
-        new Prisma.Decimal(row.unitCost.toString()).div(factor).toDecimalPlaces(4),
-      );
-      if (Number.isFinite(baseCost) && baseCost > 0) {
-        sameSupplierLastBaseCostByProduct.set(row.productId, baseCost);
-      }
-    }
+    const {
+      activeProducts,
+      catalogTruncated,
+      learnedCodes,
+      supplierPackagings,
+      supplierPurchasedProductIds,
+      sameSupplierLastBaseCostByProduct,
+      sameSupplierLastCostInfoByProduct,
+    } = catalogData;
 
     const costResolution = resolveInvoiceCostsAndChecks(raw);
     const businessCurrency = (business.currency || 'NIO').toUpperCase();
     const currencySymbol = businessCurrency === 'USD' ? 'US$' : 'C$';
-    const { lines: matchedLines, warnings: matcherWarnings } =
-      matchInvoiceLinesWithCatalog({
-        rawLines: raw.lines,
-        lineCosts: costResolution.lineCosts,
-        activeProducts,
-        learnedCodes,
-        businessTracksBatches: Boolean(business.tracksBatches),
-        supplierName: matchedSupplier?.name ?? null,
-        supplierPurchasedProductIds,
-        supplierPackagings,
-        sameSupplierLastBaseCostByProduct,
-        businessDefaultMarkupPct:
-          business.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
-        currencySymbol,
-      });
 
-    // 391a: Detección de precios con IVA incluido y respaldo por memoria de proveedor
+    // 391a + 452a: Detección de IVA incluido / excluido / descuento general / exentos
     const matchedSupplierRecord = matchedSupplier
       ? suppliers.find((s) => s.id === matchedSupplier.id) ?? null
       : null;
     const taxDetection = detectInvoiceTaxInclusion({
-      lines: matchedLines.map((l) => ({
+      lines: raw.lines.map((l, idx) => ({
         quantity: l.quantity,
-        unitCost: l.unitCost,
+        unitCost: costResolution.lineCosts[idx]?.unitCost ?? null,
+        lineTotal: costResolution.lineCosts[idx]?.lineTotal ?? null,
+        taxExempt: costResolution.lineCosts[idx]?.taxExempt ?? false,
       })),
       subtotal: raw.subtotal,
+      discountAmount: costResolution.headerDiscountAmount,
+      discountPct: costResolution.headerDiscountPct,
       tax: raw.tax,
       total: raw.total,
       headerTaxRate: costResolution.effectiveTaxRate,
@@ -616,35 +446,157 @@ export class InvoiceScanService {
     const effectiveHeaderTaxRate =
       taxDetection.taxRate ?? costResolution.effectiveTaxRate;
 
-    // 391a:
+    // 452a (Decisión 5): subtotal y discountAmount de cabecera SIEMPRE sin IVA
+    let headerSubtotalExTax = raw.subtotal;
+    let headerDiscountExTax = costResolution.headerDiscountAmount;
+    if (
+      effectiveLinesIncludeTax &&
+      effectiveHeaderTaxRate != null &&
+      effectiveHeaderTaxRate > 0
+    ) {
+      if (headerSubtotalExTax == null && raw.total != null && raw.tax != null) {
+        headerSubtotalExTax = round2(raw.total - raw.tax + (headerDiscountExTax ?? 0));
+      }
+      if (
+        headerDiscountExTax != null &&
+        headerDiscountExTax > 0 &&
+        raw.subtotal != null &&
+        raw.tax != null &&
+        raw.total != null
+      ) {
+        // Si headerDiscount venía con IVA (subtotal + tax - disc == total), convertir a sin IVA
+        const diffBeforeTax = Math.abs(
+          round2(raw.subtotal - headerDiscountExTax + raw.tax) - raw.total,
+        );
+        const discAsExTax = round2(headerDiscountExTax / (1 + effectiveHeaderTaxRate));
+        if (diffBeforeTax > 1.0 && Math.abs(round2(raw.subtotal - discAsExTax + raw.tax) - raw.total) <= 1.0) {
+          headerDiscountExTax = discAsExTax;
+        }
+      }
+    }
+
+    const { lines: matchedLines, warnings: matcherWarnings } =
+      matchInvoiceLinesWithCatalog({
+        rawLines: raw.lines,
+        lineCosts: costResolution.lineCosts,
+        activeProducts,
+        learnedCodes,
+        businessTracksBatches: Boolean(business.tracksBatches),
+        supplierId: matchedSupplier?.id ?? null,
+        supplierName: matchedSupplier?.name ?? null,
+        supplierScoped: Boolean(options?.supplierScoped),
+        supplierPurchasedProductIds,
+        supplierPackagings,
+        sameSupplierLastBaseCostByProduct,
+        sameSupplierLastCostInfoByProduct,
+        costIncludesTax:
+          taxDetection.linePrices === 'INCLUDED'
+            ? true
+            : taxDetection.linePrices === 'EXCLUDED'
+              ? false
+              : null,
+        effectiveTaxRate: effectiveHeaderTaxRate,
+        businessDefaultMarkupPct:
+          business.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
+        currencySymbol,
+      });
+
+    // 452a: Repartir descuento general en base sin IVA para calcular netUnitCostWithoutTax / netUnitCostWithTax
+    const lineExTaxAmounts = matchedLines.map((l) => {
+      const qty = l.quantity > 0 ? l.quantity : 1;
+      const baseUc =
+        taxDetection.linePrices === 'INCLUDED' &&
+        !l.taxExempt &&
+        effectiveHeaderTaxRate != null &&
+        effectiveHeaderTaxRate > 0 &&
+        l.unitCost != null
+          ? computeUnitCostWithoutTax(l.unitCost, effectiveHeaderTaxRate) ?? l.unitCost
+          : l.unitCost;
+      if (baseUc == null) return 0;
+      return round2(qty * baseUc);
+    });
+    const generalDiscountSharesExTax =
+      headerDiscountExTax != null &&
+      headerDiscountExTax > 0 &&
+      !taxDetection.discountOrderWarning
+        ? distributeAmountLargestRemainder(headerDiscountExTax, lineExTaxAmounts)
+        : new Array<number>(matchedLines.length).fill(0);
+
+    const lineNetExTaxAmounts = lineExTaxAmounts.map((amt, idx) =>
+      round2(Math.max(0, amt - generalDiscountSharesExTax[idx])),
+    );
+
+    const headerTaxNum =
+      raw.tax != null && Number.isFinite(raw.tax) && raw.tax > 0 ? round2(raw.tax) : 0;
+    const perLineTaxAmounts =
+      headerTaxNum > 0
+        ? distributeAmountLargestRemainder(
+            headerTaxNum,
+            lineNetExTaxAmounts.map((amt, idx) => (matchedLines[idx].taxExempt ? 0 : amt)),
+          )
+        : new Array<number>(matchedLines.length).fill(0);
+
+    // 391a + 452a:
     // - Con INCLUDED: unitCost se conserva leído tal cual, unitCostWithTax = unitCost (nunca doble IVA),
-    //   y unitCostWithoutTax = unitCost / (1 + taxRate) a 4 decimales.
-    // - Con EXCLUDED: unitCostWithTax = unitCost × (1 + taxRate) (sin unitCostWithoutTax).
-    const linesWithTaxInfo = matchedLines.map((l) => {
+    //   y unitCostWithoutTax = unitCost / (1 + taxRate) (salvo exento, donde ambos son iguales).
+    // - Con EXCLUDED: unitCostWithTax = unitCost × (1 + taxRate) (salvo exento, donde unitCostWithTax = unitCost).
+    // - Siempre incluir netUnitCostWithoutTax, netUnitCostWithTax, generalDiscountShare y lineTaxAmount.
+    const linesWithTaxInfo = matchedLines.map((l, idx) => {
+      const qty = l.quantity > 0 ? l.quantity : 1;
+      const shareExTax = generalDiscountSharesExTax[idx] ?? 0;
+      const lineTaxAmt = perLineTaxAmounts[idx] ?? 0;
+      const netExTaxTotal = lineNetExTaxAmounts[idx] ?? 0;
+      const netUcWithoutTax =
+        l.unitCost != null && qty > 0 ? round4(netExTaxTotal / qty) : null;
+      const netUcWithTax =
+        netUcWithoutTax != null
+          ? l.taxExempt
+            ? netUcWithoutTax
+            : effectiveHeaderTaxRate != null && effectiveHeaderTaxRate > 0
+              ? round4((netExTaxTotal + lineTaxAmt) / qty)
+              : netUcWithoutTax
+          : null;
+
       if (taxDetection.linePrices === 'INCLUDED') {
-        const withoutTax =
-          effectiveHeaderTaxRate != null && effectiveHeaderTaxRate > 0
+        const withoutTax = l.taxExempt
+          ? l.unitCost
+          : effectiveHeaderTaxRate != null && effectiveHeaderTaxRate > 0
             ? computeUnitCostWithoutTax(l.unitCost, effectiveHeaderTaxRate)
             : null;
         return {
           ...l,
+          generalDiscountShare: shareExTax,
+          lineTaxAmount: headerTaxNum > 0 ? lineTaxAmt : null,
           unitCostWithTax: l.unitCost != null ? l.unitCost : null,
           ...(withoutTax != null ? { unitCostWithoutTax: withoutTax } : {}),
+          netUnitCostWithoutTax: netUcWithoutTax,
+          netUnitCostWithTax: netUcWithTax,
         };
       }
       if (taxDetection.linePrices === 'EXCLUDED') {
-        const withTax =
-          l.unitCost != null &&
-          effectiveHeaderTaxRate != null &&
-          effectiveHeaderTaxRate > 0
-            ? Math.round(l.unitCost * (1 + effectiveHeaderTaxRate) * 10000) / 10000
+        const withTax = l.taxExempt
+          ? l.unitCost
+          : l.unitCost != null &&
+              effectiveHeaderTaxRate != null &&
+              effectiveHeaderTaxRate > 0
+            ? round4(l.unitCost * (1 + effectiveHeaderTaxRate))
             : null;
         return {
           ...l,
+          generalDiscountShare: shareExTax,
+          lineTaxAmount: headerTaxNum > 0 ? lineTaxAmt : null,
           unitCostWithTax: withTax,
+          netUnitCostWithoutTax: netUcWithoutTax,
+          netUnitCostWithTax: netUcWithTax,
         };
       }
-      return l;
+      return {
+        ...l,
+        generalDiscountShare: shareExTax,
+        lineTaxAmount: headerTaxNum > 0 ? lineTaxAmt : null,
+        netUnitCostWithoutTax: netUcWithoutTax,
+        netUnitCostWithTax: netUcWithTax,
+      };
     });
 
     const linesWithChecks = linesWithTaxInfo.map((l) => {
@@ -687,10 +639,31 @@ export class InvoiceScanService {
     const currencyMismatch =
       raw.currency !== null && raw.currency.toUpperCase() !== businessCurrency;
 
+    const hasAnyExemptLine = linesWithChecks.some((l) => l.taxExempt === true);
+    const exemptSubtotal = hasAnyExemptLine
+      ? round2(
+          lineNetExTaxAmounts.reduce(
+            (acc, amt, idx) => (linesWithChecks[idx].taxExempt ? acc + amt : acc),
+            0,
+          ),
+        )
+      : null;
+    const taxableSubtotal = hasAnyExemptLine
+      ? round2(
+          lineNetExTaxAmounts.reduce(
+            (acc, amt, idx) => (!linesWithChecks[idx].taxExempt ? acc + amt : acc),
+            0,
+          ),
+        )
+      : null;
+
     const warningsSet = new Set<string>();
     for (const w of raw.warnings) warningsSet.add(w);
     for (const w of costResolution.extraWarnings) warningsSet.add(w);
     for (const w of matcherWarnings) warningsSet.add(w);
+    if (taxDetection.discountOrderWarning && taxDetection.message) {
+      warningsSet.add(taxDetection.message);
+    }
     if (catalogTruncated) {
       warningsSet.add(
         `El catálogo supera los ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')} productos activos; las sugerencias por nombre se evaluaron sobre los primeros ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')}.`,
@@ -705,7 +678,13 @@ export class InvoiceScanService {
         invoiceNumber: raw.invoiceNumber,
         invoiceDate: raw.invoiceDate,
         currency: effectiveCurrency,
-        subtotal: raw.subtotal,
+        subtotal: headerSubtotalExTax,
+        discountAmount: headerDiscountExTax,
+        discountPct: costResolution.headerDiscountPct,
+        promptPaymentNotice: raw.promptPaymentNotice ?? null,
+        discountOrderWarning: Boolean(taxDetection.discountOrderWarning),
+        taxableSubtotal,
+        exemptSubtotal,
         tax: raw.tax,
         taxRate: effectiveHeaderTaxRate,
         linesIncludeTax: effectiveLinesIncludeTax,
@@ -721,6 +700,438 @@ export class InvoiceScanService {
         duplicateInvoice,
       },
       warnings: Array.from(warningsSet),
+    };
+  }
+
+  /**
+   * 452a (HACER C.6 + D): Recalcula los sugeridos, códigos aprendidos, empaques y alertas
+   * de revisión al elegir o cambiar de proveedor sin volver a llamar a la IA.
+   */
+  async rematchInvoice(dto: RematchInvoiceDto, businessId: string) {
+    const business = await this.prisma.business.findUnique({
+      where: { id: businessId },
+      select: {
+        id: true,
+        currency: true,
+        tracksBatches: true,
+        defaultMarkupPct: true,
+      },
+    });
+    if (!business) {
+      throw new NotFoundException('Negocio no encontrado.');
+    }
+
+    const cleanSupplierId = dto.supplierId?.trim() || null;
+    let matchedSupplier: { id: string; name: string } | null = null;
+    if (cleanSupplierId) {
+      const sup = await this.prisma.supplier.findFirst({
+        where: { id: cleanSupplierId, businessId, isActive: true },
+        select: { id: true, name: true },
+      });
+      if (!sup) {
+        throw new NotFoundException({
+          statusCode: 404,
+          error: 'Not Found',
+          code: 'SUPPLIER_NOT_FOUND',
+          message: 'Proveedor no encontrado en este negocio.',
+        });
+      }
+      matchedSupplier = sup;
+    }
+
+    const [catalogData, duplicateInvoice] = await Promise.all([
+      this.loadCatalogAndSupplierHistory(businessId, matchedSupplier?.id ?? null),
+      matchedSupplier && dto.invoiceNumber?.trim()
+        ? this.purchasesService.findDuplicateInvoice(
+            this.prisma,
+            businessId,
+            matchedSupplier.id,
+            dto.invoiceNumber.trim(),
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const rawLines = dto.lines.map((l) => ({
+      supplierCode: l.supplierCode ?? null,
+      barcode: l.barcode ?? null,
+      description: l.description,
+      quantity: Number(l.quantity) > 0 ? Number(l.quantity) : 1,
+      unit: l.unit ?? null,
+      unitCost: l.unitCost ?? l.rawUnitCost ?? null,
+      discountPct: l.discountPct ?? null,
+      discountAmount: null,
+      taxExempt: l.taxExempt ?? null,
+      lineTotal: l.lineTotal ?? null,
+      lotNumber: l.lotNumber ?? null,
+      expiryDate: l.expiryDate ?? null,
+      confidence: l.confidence ?? ('high' as const),
+      detectedPackaging: l.detectedPackaging ?? null,
+    }));
+
+    const lineCosts = dto.lines.map((l) => {
+      const preferredCost =
+        dto.costIncludesTax === false
+          ? l.unitCostWithoutTax ?? l.unitCost ?? l.rawUnitCost ?? null
+          : dto.costIncludesTax === true
+            ? l.unitCostWithTax ?? l.unitCost ?? l.rawUnitCost ?? null
+            : l.unitCost ?? l.rawUnitCost ?? null;
+      return {
+        rawUnitCost: l.rawUnitCost ?? l.unitCost ?? null,
+        grossUnitCost: null,
+        discountPct: l.discountPct ?? null,
+        lineDiscountAmount: null,
+        unitCostAlreadyNet: false,
+        generalDiscountShare: 0,
+        taxExempt: Boolean(l.taxExempt),
+        unitCost: preferredCost,
+        unitCostWithTax: l.unitCostWithTax ?? null,
+        lineTotal: l.lineTotal ?? null,
+      };
+    });
+
+    const selectedProductsByLineIndex = new Map<
+      number,
+      { productId: string; conversionFactor?: number | null }
+    >();
+    dto.lines.forEach((l, idx) => {
+      if (l.selectedProductId?.trim()) {
+        selectedProductsByLineIndex.set(idx, {
+          productId: l.selectedProductId.trim(),
+          conversionFactor: l.selectedConversionFactor ?? null,
+        });
+      }
+    });
+
+    const businessCurrency = (business.currency || 'NIO').toUpperCase();
+    const currencySymbol = businessCurrency === 'USD' ? 'US$' : 'C$';
+
+    const { lines, warnings } = matchInvoiceLinesWithCatalog({
+      rawLines,
+      lineCosts,
+      activeProducts: catalogData.activeProducts,
+      learnedCodes: catalogData.learnedCodes,
+      businessTracksBatches: Boolean(business.tracksBatches),
+      supplierId: matchedSupplier?.id ?? null,
+      supplierName: matchedSupplier?.name ?? null,
+      supplierScoped: dto.supplierScoped !== undefined ? Boolean(dto.supplierScoped) : true,
+      supplierPurchasedProductIds: catalogData.supplierPurchasedProductIds,
+      supplierPackagings: catalogData.supplierPackagings,
+      sameSupplierLastBaseCostByProduct: catalogData.sameSupplierLastBaseCostByProduct,
+      sameSupplierLastCostInfoByProduct: catalogData.sameSupplierLastCostInfoByProduct,
+      costIncludesTax: dto.costIncludesTax ?? null,
+      effectiveTaxRate: dto.taxRate ?? null,
+      selectedProductsByLineIndex,
+      businessDefaultMarkupPct:
+        business.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
+      currencySymbol,
+    });
+
+    // Preservar lineNumber enviado por el cliente si vino explícito
+    const normalizedLines = lines.map((l, idx) => ({
+      ...l,
+      lineNumber: dto.lines[idx]?.lineNumber ?? l.lineNumber,
+    }));
+
+    return {
+      matchedSupplier,
+      duplicateInvoiceWarning: duplicateInvoice,
+      lines: normalizedLines,
+      warnings,
+    };
+  }
+
+  private async loadCatalogAndSupplierHistory(
+    businessId: string,
+    matchedSupplierId: string | null,
+  ) {
+    const [
+      activeProductsRaw,
+      learnedCodesRaw,
+      supplierLastCostRows,
+      supplierPackagingsRaw,
+      anyLastPurchaseRows,
+    ] = await Promise.all([
+      this.prisma.product.findMany({
+        where: {
+          businessId,
+          isActive: true,
+          isVariantParent: false,
+        },
+        select: {
+          id: true,
+          name: true,
+          sku: true,
+          barcode: true,
+          unit: true,
+          baseUnitName: true,
+          cost: true,
+          price: true,
+          markupPct: true,
+          tracksBatches: true,
+          attributes: true,
+          supplierId: true,
+          supplier: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+          presentations: {
+            where: { isActive: true },
+            select: {
+              id: true,
+              productId: true,
+              name: true,
+              factor: true,
+              price: true,
+              cost: true,
+              barcode: true,
+              sku: true,
+              isDefaultPurchase: true,
+              isActive: true,
+              sellEnabled: true,
+              childPresentationId: true,
+              unitsPerParent: true,
+            },
+          },
+        },
+        take: INVOICE_MATCH_MAX_PRODUCTS + 1,
+      }),
+      matchedSupplierId
+        ? this.prisma.supplierProductCode.findMany({
+            where: {
+              businessId,
+              supplierId: matchedSupplierId,
+            },
+            select: {
+              supplierCode: true,
+              productId: true,
+              presentationId: true,
+              packagingName: true,
+              conversionFactor: true,
+              packagingLevels: true,
+            },
+          })
+        : Promise.resolve([]),
+      matchedSupplierId
+        ? this.prisma.$queryRaw<
+            Array<{
+              productId: string;
+              unitCost: any;
+              conversionFactor: any;
+              costIncludesTax: boolean | null;
+              taxRate: any;
+            }>
+          >`
+            SELECT DISTINCT ON (pi."productId")
+              pi."productId",
+              pi."unitCost",
+              pi."conversionFactor",
+              p."costIncludesTax",
+              p."taxRate"
+            FROM "pos_purchase_items" pi
+            INNER JOIN "pos_purchases" p ON p."id" = pi."purchaseId"
+            WHERE p."businessId" = ${businessId}
+              AND p."supplierId" = ${matchedSupplierId}
+              AND p."status" = 'RECEIVED'
+            ORDER BY pi."productId", p."purchaseDate" DESC, pi."createdAt" DESC
+          `
+        : Promise.resolve(
+            [] as Array<{
+              productId: string;
+              unitCost: any;
+              conversionFactor: any;
+              costIncludesTax: boolean | null;
+              taxRate: any;
+            }>,
+          ),
+      matchedSupplierId
+        ? this.prisma.supplierProductPackaging.findMany({
+            where: {
+              businessId,
+              supplierId: matchedSupplierId,
+            },
+            select: {
+              productId: true,
+              presentationId: true,
+              packagingName: true,
+              conversionFactor: true,
+              packagingLevels: true,
+              lastBaseUnitCost: true,
+            },
+          })
+        : Promise.resolve([]),
+      this.prisma.$queryRaw<
+        Array<{
+          productId: string;
+          supplierId: string | null;
+          supplierName: string | null;
+          unitCost: any;
+          conversionFactor: any;
+          costIncludesTax: boolean | null;
+          taxRate: any;
+        }>
+      >`
+        SELECT DISTINCT ON (pi."productId")
+          pi."productId",
+          p."supplierId",
+          s."name" AS "supplierName",
+          pi."unitCost",
+          pi."conversionFactor",
+          p."costIncludesTax",
+          p."taxRate"
+        FROM "pos_purchase_items" pi
+        INNER JOIN "pos_purchases" p ON p."id" = pi."purchaseId"
+        LEFT JOIN "pos_suppliers" s ON s."id" = p."supplierId"
+        WHERE p."businessId" = ${businessId}
+          AND p."status" = 'RECEIVED'
+        ORDER BY pi."productId", p."purchaseDate" DESC, pi."createdAt" DESC
+      `,
+    ]);
+
+    const anyLastPurchaseByProduct = new Map<
+      string,
+      {
+        supplierId: string | null;
+        supplierName: string | null;
+        baseCost: number | null;
+        costIncludesTax: boolean | null;
+        taxRate: number | null;
+      }
+    >();
+    for (const row of anyLastPurchaseRows) {
+      const factor =
+        row.conversionFactor != null && Number(row.conversionFactor) > 0
+          ? Number(row.conversionFactor)
+          : 1;
+      const baseCost =
+        row.unitCost != null
+          ? Number(
+              new Prisma.Decimal(row.unitCost.toString()).div(factor).toDecimalPlaces(4),
+            )
+          : null;
+      anyLastPurchaseByProduct.set(row.productId, {
+        supplierId: row.supplierId ?? null,
+        supplierName: row.supplierName?.trim() || null,
+        baseCost: baseCost != null && Number.isFinite(baseCost) ? baseCost : null,
+        costIncludesTax:
+          row.costIncludesTax === true
+            ? true
+            : row.costIncludesTax === false
+              ? false
+              : null,
+        taxRate: row.taxRate != null ? Number(row.taxRate) : null,
+      });
+    }
+
+    const catalogTruncated = activeProductsRaw.length > INVOICE_MATCH_MAX_PRODUCTS;
+    const activeProducts: CatalogProductItem[] = (
+      catalogTruncated
+        ? activeProductsRaw.slice(0, INVOICE_MATCH_MAX_PRODUCTS)
+        : activeProductsRaw
+    ).map((p) => {
+      const attrs =
+        p.attributes && typeof p.attributes === 'object'
+          ? (p.attributes as Record<string, any>)
+          : null;
+      const rawBrand = attrs?.marca ?? attrs?.brand ?? null;
+      const brand =
+        typeof rawBrand === 'string' && rawBrand.trim().length > 0
+          ? rawBrand.trim()
+          : null;
+      const lastP = anyLastPurchaseByProduct.get(p.id) ?? null;
+      return {
+        id: p.id,
+        name: p.name,
+        sku: p.sku,
+        barcode: p.barcode,
+        unit: p.unit,
+        baseUnitName: p.baseUnitName ?? null,
+        cost: p.cost != null ? Number(p.cost) : null,
+        price: p.price != null ? Number(p.price) : null,
+        markupPct: p.markupPct != null ? Number(p.markupPct) : null,
+        tracksBatches: p.tracksBatches,
+        brand,
+        supplierId: p.supplierId ?? null,
+        supplierName: p.supplier?.name ?? null,
+        lastPurchaseSupplierId: lastP?.supplierId ?? null,
+        lastPurchaseSupplierName: lastP?.supplierName ?? null,
+        lastPurchaseBaseCost: lastP?.baseCost ?? null,
+        lastPurchaseCostIncludesTax: lastP?.costIncludesTax ?? null,
+        lastPurchaseTaxRate: lastP?.taxRate ?? null,
+        presentations: p.presentations.map((pr) => ({
+          id: pr.id,
+          productId: pr.productId,
+          name: pr.name,
+          factor: Number(pr.factor),
+          price: pr.price != null ? Number(pr.price) : null,
+          cost: pr.cost != null ? Number(pr.cost) : null,
+          barcode: pr.barcode,
+          sku: pr.sku,
+          isDefaultPurchase: Boolean(pr.isDefaultPurchase),
+          isActive: pr.isActive,
+          sellEnabled: pr.sellEnabled !== false,
+          childPresentationId: pr.childPresentationId ?? null,
+          unitsPerParent: pr.unitsPerParent != null ? Number(pr.unitsPerParent) : null,
+        })),
+      };
+    });
+
+    const learnedCodes: LearnedCodeEntry[] = (learnedCodesRaw as any[]).map((lc) => ({
+      supplierCode: lc.supplierCode,
+      productId: lc.productId,
+      presentationId: lc.presentationId ?? null,
+      packagingName: lc.packagingName ?? null,
+      conversionFactor: lc.conversionFactor != null ? Number(lc.conversionFactor) : null,
+      packagingLevels: normalizeStoredPackagingLevels(lc.packagingLevels),
+    }));
+
+    const supplierPackagings: SupplierPackagingHistoryEntry[] = (
+      supplierPackagingsRaw as any[]
+    ).map((sp) => ({
+      productId: sp.productId,
+      presentationId: sp.presentationId ?? null,
+      packagingName: sp.packagingName ?? null,
+      conversionFactor: sp.conversionFactor != null ? Number(sp.conversionFactor) : 1,
+      packagingLevels: normalizeStoredPackagingLevels(sp.packagingLevels),
+      lastBaseUnitCost: sp.lastBaseUnitCost != null ? Number(sp.lastBaseUnitCost) : null,
+    }));
+
+    const supplierPurchasedProductIds = new Set<string>();
+    const sameSupplierLastBaseCostByProduct = new Map<string, number>();
+    const sameSupplierLastCostInfoByProduct = new Map<string, SupplierLastCostInfo>();
+    for (const row of supplierLastCostRows) {
+      supplierPurchasedProductIds.add(row.productId);
+      const factor =
+        row.conversionFactor != null && Number(row.conversionFactor) > 0
+          ? Number(row.conversionFactor)
+          : 1;
+      const baseCost = Number(
+        new Prisma.Decimal(row.unitCost.toString()).div(factor).toDecimalPlaces(4),
+      );
+      if (Number.isFinite(baseCost) && baseCost > 0) {
+        sameSupplierLastBaseCostByProduct.set(row.productId, baseCost);
+        sameSupplierLastCostInfoByProduct.set(row.productId, {
+          baseCost,
+          costIncludesTax:
+            row.costIncludesTax === true
+              ? true
+              : row.costIncludesTax === false
+                ? false
+                : null,
+          taxRate: row.taxRate != null ? Number(row.taxRate) : null,
+        });
+      }
+    }
+
+    return {
+      activeProducts,
+      catalogTruncated,
+      learnedCodes,
+      supplierPackagings,
+      supplierPurchasedProductIds,
+      sameSupplierLastBaseCostByProduct,
+      sameSupplierLastCostInfoByProduct,
     };
   }
 }

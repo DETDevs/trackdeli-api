@@ -9,6 +9,7 @@ import { Observable } from 'rxjs';
 import { tap, catchError } from 'rxjs/operators';
 import { throwError } from 'rxjs';
 import * as Sentry from '@sentry/nestjs';
+import { stripUrlQuery } from '../utils/url-sanitize.util';
 
 @Injectable()
 export class LoggingInterceptor implements NestInterceptor {
@@ -21,15 +22,16 @@ export class LoggingInterceptor implements NestInterceptor {
 
     const req = context.switchToHttp().getRequest();
     const { method, url, user } = req;
+    const safeUrl = stripUrlQuery(url);
 
-    if (url.includes('/health')) {
+    if (safeUrl.includes('/health')) {
       return next.handle();
     }
 
     const userId = user?.sub ?? 'anon';
     const start = Date.now();
 
-    this.logger.log(`→ ${method} ${url} | userId=${userId}`);
+    this.logger.log(`→ ${method} ${safeUrl} | userId=${userId}`);
 
     return next.handle().pipe(
       tap(() => {
@@ -37,11 +39,11 @@ export class LoggingInterceptor implements NestInterceptor {
         const res = context.switchToHttp().getResponse();
         const statusCode = res.statusCode;
         this.logger.log(
-          `← ${method} ${url} | ${statusCode} | ${ms}ms | userId=${userId}`
+          `← ${method} ${safeUrl} | ${statusCode} | ${ms}ms | userId=${userId}`
         );
-        Sentry.logger.info(`← ${method} ${url} [${statusCode}] ${ms}ms`, {
+        Sentry.logger.info(`← ${method} ${safeUrl} [${statusCode}] ${ms}ms`, {
           method,
-          url,
+          url: safeUrl,
           statusCode,
           durationMs: ms,
           userId,
@@ -51,22 +53,22 @@ export class LoggingInterceptor implements NestInterceptor {
         const ms = Date.now() - start;
         const status = error.status ?? error.statusCode ?? 500;
         this.logger.error(
-          `← ${method} ${url} | ${status} | ${ms}ms | userId=${userId} | ${error.message}`,
+          `← ${method} ${safeUrl} | ${status} | ${ms}ms | userId=${userId} | ${error.message}`,
           status >= 500 ? error.stack : undefined
         );
         if (status >= 500) {
-          Sentry.logger.error(`← ${method} ${url} [${status}] ${ms}ms | ${error.message}`, {
+          Sentry.logger.error(`← ${method} ${safeUrl} [${status}] ${ms}ms | ${error.message}`, {
             method,
-            url,
+            url: safeUrl,
             statusCode: status,
             durationMs: ms,
             userId,
             error: error.message,
           });
         } else {
-          Sentry.logger.warn(`← ${method} ${url} [${status}] ${ms}ms | ${error.message}`, {
+          Sentry.logger.warn(`← ${method} ${safeUrl} [${status}] ${ms}ms | ${error.message}`, {
             method,
-            url,
+            url: safeUrl,
             statusCode: status,
             durationMs: ms,
             userId,

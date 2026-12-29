@@ -323,6 +323,12 @@ export class SupplierReturnsService {
         factor !== 1
           ? unitCostDec.dividedBy(new Prisma.Decimal(factor)).toDecimalPlaces(4)
           : unitCostDec.toDecimalPlaces(4);
+      const itemSubtotalDec = new Prisma.Decimal(item.subtotal.toString()).toDecimalPlaces(2);
+      const itemTaxDec =
+        purchase.costIncludesTax === false && item.taxAmount != null
+          ? new Prisma.Decimal(item.taxAmount.toString()).toDecimalPlaces(2)
+          : new Prisma.Decimal(0);
+      const financialSubtotalDec = itemSubtotalDec.plus(itemTaxDec).toDecimalPlaces(2);
 
       items.push({
         purchaseItemId: item.id,
@@ -349,7 +355,10 @@ export class SupplierReturnsService {
         maxReturnableBaseQuantity: maxReturnableBaseQty,
         unitCostExact: Number(unitCostDec.toDecimalPlaces(4)),
         baseUnitCostExact: Number(baseUnitCostDec),
-        subtotal: Number(new Prisma.Decimal(item.subtotal.toString()).toDecimalPlaces(2)),
+        subtotal: Number(itemSubtotalDec),
+        taxExempt: item.taxExempt ?? null,
+        taxAmount: item.taxAmount != null ? Number(new Prisma.Decimal(item.taxAmount.toString()).toDecimalPlaces(2)) : null,
+        financialSubtotal: Number(financialSubtotalDec),
         alreadyReturnedSubtotal: Number(
           (returnedSubtotalByItem.get(item.id) || new Prisma.Decimal(0)).toDecimalPlaces(2),
         ),
@@ -363,6 +372,10 @@ export class SupplierReturnsService {
       purchaseDate: purchase.purchaseDate,
       status: purchase.status,
       total: Number(new Prisma.Decimal(purchase.total.toString()).toDecimalPlaces(2)),
+      subtotal: purchase.subtotal != null ? Number(new Prisma.Decimal(purchase.subtotal.toString()).toDecimalPlaces(2)) : null,
+      discountAmount: purchase.discountAmount != null ? Number(new Prisma.Decimal(purchase.discountAmount.toString()).toDecimalPlaces(2)) : null,
+      taxAmount: purchase.taxAmount != null ? Number(new Prisma.Decimal(purchase.taxAmount.toString()).toDecimalPlaces(2)) : null,
+      costIncludesTax: purchase.costIncludesTax ?? null,
       supplier: purchase.supplier,
       payableAccount: pa
         ? {
@@ -735,6 +748,14 @@ export class SupplierReturnsService {
 
           const piUnitCostDec = new Prisma.Decimal(pi.unitCost.toString());
           const piSubtotalDec = new Prisma.Decimal(pi.subtotal.toString()).toDecimalPlaces(2);
+          // 452a (Decisión 2): Kárdex usa costo de inventario (pi.unitCost); deuda/crédito/reembolso
+          // incluye el IVA de la línea si los costos se guardaron sin IVA (costIncludesTax === false).
+          const piTaxDec =
+            purchase?.costIncludesTax === false && pi.taxAmount != null
+              ? new Prisma.Decimal(pi.taxAmount.toString()).toDecimalPlaces(2)
+              : new Prisma.Decimal(0);
+          const piFinancialTotalDec = piSubtotalDec.plus(piTaxDec).toDecimalPlaces(2);
+
           baseUnitCostDec =
             piFactor !== 1
               ? piUnitCostDec.dividedBy(new Prisma.Decimal(piFactor)).toDecimalPlaces(4)
@@ -751,8 +772,13 @@ export class SupplierReturnsService {
               runningReturnedSubtotalByPurchaseItem.get(pi.id) || new Prisma.Decimal(0);
             subtotalDec = Prisma.Decimal.max(
               new Prisma.Decimal(0),
-              piSubtotalDec.minus(prevSub),
+              piFinancialTotalDec.minus(prevSub),
             ).toDecimalPlaces(2);
+          } else if (piTaxDec.gt(0) && piPurchasedBase > 0) {
+            subtotalDec = piFinancialTotalDec
+              .times(new Prisma.Decimal(baseQuantity))
+              .dividedBy(new Prisma.Decimal(piPurchasedBase))
+              .toDecimalPlaces(2);
           } else if (samePresentation) {
             subtotalDec = new Prisma.Decimal(validQty).times(piUnitCostDec).toDecimalPlaces(2);
           } else {
@@ -870,6 +896,47 @@ export class SupplierReturnsService {
         totalAmountDec = totalAmountDec.plus(line.subtotalDec);
       }
       totalAmountDec = totalAmountDec.toDecimalPlaces(2);
+
+      // 452a (Decisión 2): Si se completa la devolución del 100 % de una compra con desglose financiero,
+      // absorber cualquier residuo pequeño de redondeo respecto a purchase.total para que la deuda quede en 0.00.
+      const purchaseHasFinancialBreakdown =
+        purchase &&
+        (purchase.costIncludesTax !== null ||
+          purchase.taxAmount !== null ||
+          purchase.discountAmount !== null);
+      if (purchase && purchaseHasFinancialBreakdown && preparedLines.length > 0) {
+        const allItemsFullyReturned = purchase.items.every((pi: any) => {
+          const piPurchasedBase = round3(Number(pi.quantity) * Number(pi.conversionFactor ?? 1));
+          const totalRetBase = runningReturnedBaseByPurchaseItem.get(pi.id) || 0;
+          return totalRetBase >= piPurchasedBase - 0.0005;
+        });
+
+        if (allItemsFullyReturned) {
+          const prevReturnsAgg = await tx.supplierReturn.aggregate({
+            where: { purchaseId: purchase.id, businessId, status: 'ACTIVE' },
+            _sum: { totalAmount: true },
+          });
+          const prevReturnsTotalDec = new Prisma.Decimal(
+            (prevReturnsAgg._sum.totalAmount ?? 0).toString(),
+          ).toDecimalPlaces(2);
+          const purchaseTotalDec = new Prisma.Decimal(
+            purchase.total.toString(),
+          ).toDecimalPlaces(2);
+          const expectedFinalDec = purchaseTotalDec
+            .minus(prevReturnsTotalDec)
+            .toDecimalPlaces(2);
+          const residualDec = expectedFinalDec.minus(totalAmountDec).toDecimalPlaces(2);
+
+          if (residualDec.abs().gt(0) && residualDec.abs().lte(2.0)) {
+            const lastLine = preparedLines[preparedLines.length - 1];
+            const adjustedLast = lastLine.subtotalDec.plus(residualDec).toDecimalPlaces(2);
+            if (adjustedLast.gte(0)) {
+              lastLine.subtotalDec = adjustedLast;
+              totalAmountDec = expectedFinalDec;
+            }
+          }
+        }
+      }
 
       // Resolver impacto financiero según resolución elegida
       let appliedToPayableDec = new Prisma.Decimal(0);

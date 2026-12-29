@@ -109,7 +109,7 @@ export class PreventaController {
 
   @Post('sellers')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   createSeller(
     @Body() dto: CreateRouteSellerDto,
     @CurrentUser() user: JwtPayload,
@@ -120,7 +120,7 @@ export class PreventaController {
 
   @Patch('sellers/:id')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   @HttpCode(HttpStatus.OK)
   updateSeller(
     @Param('id') id: string,
@@ -240,7 +240,7 @@ export class PreventaController {
 
   @Post('customers/:id/approve')
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
-  @RequirePermission('customers_credit', 'EDIT')
+  @RequirePermission('customers_credit', 'EDIT', { noRoleBypass: true })
   @HttpCode(HttpStatus.OK)
   approveCustomer(
     @Param('id') id: string,

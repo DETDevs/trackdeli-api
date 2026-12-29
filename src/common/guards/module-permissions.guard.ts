@@ -68,6 +68,12 @@ export function evaluateModulePermissionRequirement(
       return 'DENY';
     }
 
+    // 457a: Rutas marcadas con noRoleBypass nunca elevan permisos por encima de @Roles
+    // (siguen pudiendo denegar con DENY si un rol autorizado fue restringido por excepción).
+    if (req.noRoleBypass) {
+      return 'PASSTHROUGH';
+    }
+
     const elevatedByModule = satisfiedOpts.some(
       (opt) =>
         ctx.overrides.modules[opt.module] !== undefined &&
@@ -92,6 +98,7 @@ export function evaluateModulePermissionRequirement(
 
   // Solo requireFlag sin anyOf
   if (
+    !req.noRoleBypass &&
     req.requireFlag &&
     ctx.overrides.flags[req.requireFlag] === true &&
     !ctx.template.flags[req.requireFlag]

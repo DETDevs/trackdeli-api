@@ -2509,6 +2509,10 @@ WHERE a."customerId" = c."id"
       await this.ensurePushUserSchedulesSchema();
       await this.ensureSupplierReturnsSchema();
       await this.ensurePreorderReceiptLinksConstraintSchema();
+      await this.ensurePurchaseFinancialsSchema();
+      await this.ensurePerformanceAndSnapshotSchema();
+      await this.ensurePreventaOverDispatchSchema();
+      await this.ensureCreditPaymentCashRegisterSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -10833,8 +10837,6 @@ WHERE a."customerId" = c."id"
         await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_purchaseId_idx"
           ON "pos_supplier_returns"("businessId", "purchaseId");
-        `);
-        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_status_idx"
           ON "pos_supplier_returns"("businessId", "status");
         `);
@@ -11049,6 +11051,196 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 447b - Constraint pos_receipt_links_document_target_check actualizado para aceptar PREORDER.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 452a - Desglose financiero real en compras (subtotal y descuento siempre sin IVA,
+   * IVA total/por línea, exento y bandera costIncludesTax). Todas nullable para no tocar
+   * compras históricas. DDL idempotente con withAdvisoryLock(340041).
+   */
+  private async ensurePurchaseFinancialsSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340041,
+      'ensurePurchaseFinancialsSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_purchases"
+            ADD COLUMN IF NOT EXISTS "subtotal" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "discountAmount" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "discountPct" DECIMAL(7, 4),
+            ADD COLUMN IF NOT EXISTS "taxAmount" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "taxRate" DECIMAL(5, 4),
+            ADD COLUMN IF NOT EXISTS "costIncludesTax" BOOLEAN;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_purchase_items"
+            ADD COLUMN IF NOT EXISTS "grossUnitCost" DECIMAL(12, 4),
+            ADD COLUMN IF NOT EXISTS "lineDiscountPct" DECIMAL(7, 4),
+            ADD COLUMN IF NOT EXISTS "lineDiscountAmount" DECIMAL(12, 2),
+            ADD COLUMN IF NOT EXISTS "taxExempt" BOOLEAN,
+            ADD COLUMN IF NOT EXISTS "taxAmount" DECIMAL(12, 2);
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 452a - Columnas financieras de compras (pos_purchases y pos_purchase_items) sincronizadas.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 458a - Optimización de consumo (Railway/Postgres):
+   * - Columna nullable businesses.catalogUpdatedAt para sellar borrados físicos y cambios de configuración/módulos.
+   * - Índices aditivos e idempotentes en tablas de mayor tráfico (/catalog-snapshot, /cash-register/current,
+   *   cron de despachos y guard móvil).
+   * DDL idempotente con withAdvisoryLock(340042).
+   */
+  private async ensurePerformanceAndSnapshotSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340042,
+      'ensurePerformanceAndSnapshotSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "catalogUpdatedAt" TIMESTAMP(3);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_sales_cashRegisterId_createdAt_idx"
+          ON "pos_sales"("cashRegisterId", "createdAt" DESC)
+          WHERE "cashRegisterId" IS NOT NULL;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_cash_movements_cashRegisterId_idx"
+          ON "pos_cash_movements"("cashRegisterId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "order_dispatches_sent_timeout_idx"
+          ON "order_dispatches"("timeoutAt")
+          WHERE "status" = 'SENT';
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_products_businessId_updatedAt_idx"
+          ON "pos_products"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_products_businessId_isActive_isVariantParent_idx"
+          ON "pos_products"("businessId", "isActive", "isVariantParent");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_product_batches_businessId_updatedAt_idx"
+          ON "pos_product_batches"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_credit_accounts_businessId_updatedAt_idx"
+          ON "pos_credit_accounts"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "customers_businessId_updatedAt_idx"
+          ON "customers"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_devices_deviceId_idx"
+          ON "pos_devices"("deviceId");
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 458a - businesses.catalogUpdatedAt e índices de rendimiento sincronizados.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 462a - Despachar más de lo pedido (cobradas y/o regalía) en preventa:
+   * - pos_preventa_settings."allowOverDispatch" (apagado por defecto)
+   * - pos_preorder_items."deliveredBonusQty" (regalía efectivamente entregada)
+   * - pos_sale_items."isBonus" (marca explícita de líneas de regalía en ventas/comprobantes/devoluciones)
+   * DDL idempotente con withAdvisoryLock(340043).
+   */
+  private async ensurePreventaOverDispatchSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340043,
+      'ensurePreventaOverDispatchSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_preventa_settings"
+            ADD COLUMN IF NOT EXISTS "allowOverDispatch" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_preorder_items"
+            ADD COLUMN IF NOT EXISTS "deliveredBonusQty" DECIMAL(12, 3);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_sale_items"
+            ADD COLUMN IF NOT EXISTS "isBonus" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 462a - Columnas allowOverDispatch, deliveredBonusQty e isBonus sincronizadas.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 463a - Abonos de clientes en efectivo ligados al cierre de caja:
+   * - pos_cash_movements."source" VARCHAR(40) para separar "Abonos de clientes" de otras entradas
+   * - pos_credit_payments."cashMovementId" (N:1, sin UNIQUE, para permitir 1 movimiento por corte/abono FIFO)
+   * DDL idempotente con withAdvisoryLock(340044).
+   */
+  private async ensureCreditPaymentCashRegisterSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340044,
+      'ensureCreditPaymentCashRegisterSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_cash_movements"
+            ADD COLUMN IF NOT EXISTS "source" VARCHAR(40);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_credit_payments"
+            ADD COLUMN IF NOT EXISTS "cashMovementId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_credit_payments_cashMovementId_idx"
+            ON "pos_credit_payments"("cashMovementId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint WHERE conname = 'pos_credit_payments_cashMovementId_fkey'
+            ) THEN
+              ALTER TABLE "pos_credit_payments"
+                ADD CONSTRAINT "pos_credit_payments_cashMovementId_fkey"
+                FOREIGN KEY ("cashMovementId")
+                REFERENCES "pos_cash_movements"("id")
+                ON DELETE SET NULL
+                ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 463a - Columnas pos_cash_movements.source y pos_credit_payments.cashMovementId sincronizadas.',
         );
       },
     );

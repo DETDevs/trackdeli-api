@@ -81,7 +81,7 @@ export class WaitersController {
   }
 
   @UseGuards(JwtAuthGuard, PosGuard)
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Post('pos/waiters')
   create(
@@ -93,7 +93,7 @@ export class WaitersController {
   }
 
   @UseGuards(JwtAuthGuard, PosGuard)
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Patch('pos/waiters/:id')
   update(
@@ -106,7 +106,7 @@ export class WaitersController {
   }
 
   @UseGuards(JwtAuthGuard, PosGuard)
-  @RequirePermission('users', 'EDIT')
+  @RequirePermission('users', 'EDIT', { noRoleBypass: true })
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
   @Delete('pos/waiters/:id')
   remove(

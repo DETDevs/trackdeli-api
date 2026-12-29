@@ -8,6 +8,7 @@ import {
 } from "@nestjs/common";
 import { BusinessProductType, InventoryAdjustmentType, PosVertical, Prisma, ProductFieldDataType, StockMovementType, UserRole } from "@prisma/client";
 import { PrismaService } from "../../../prisma/prisma.service";
+import { invalidateProductFieldsCache } from "../product-fields/product-fields.service";
 import { AuditService } from "../audit/audit.service";
 import { JwtPayload } from "../../../common/types/jwt-payload.interface";
 import { CreateProductDto } from "./dto/create-product.dto";
@@ -110,6 +111,7 @@ export class ProductsService {
         });
       }
     }
+    invalidateProductFieldsCache(businessId);
   }
 
   private mapProductWithInventory(
@@ -372,6 +374,7 @@ export class ProductsService {
         });
         field.fieldOptions = field.fieldOptions || [];
         field.fieldOptions.push(newOpt);
+        invalidateProductFieldsCache(businessId);
       }
     }
 

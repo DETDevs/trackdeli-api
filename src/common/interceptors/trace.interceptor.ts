@@ -3,6 +3,7 @@ import { Observable } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { v4 as uuidv4 } from 'uuid';
 import { traceContext, TraceContextData } from '../trace-context';
+import { stripUrlQuery } from '../utils/url-sanitize.util';
 
 @Injectable()
 export class TraceInterceptor implements NestInterceptor {
@@ -54,7 +55,7 @@ export class TraceInterceptor implements NestInterceptor {
     const businessId = user ? user.businessId : null;
     const role = user ? user.role : null;
     const client = req.headers['x-client'] || req.headers['user-agent'] || 'unknown';
-    const route = req.route ? req.route.path : req.url;
+    const route = req.route ? req.route.path : stripUrlQuery(req.url);
 
     const logEntry = {
       requestId: traceData.requestId,

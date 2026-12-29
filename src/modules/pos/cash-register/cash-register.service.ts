@@ -191,6 +191,7 @@ export class CashRegisterService {
       ...m,
       type: m.type === 'SALIDA' ? 'OUT' : (m.type === 'ENTRADA' ? 'IN' : m.type),
       rawType: m.type,
+      source: m.source ?? null,
       reason: m.concept || m.reason || 'Movimiento de caja',
       concept: m.concept || m.reason || 'Movimiento de caja',
       amount: Number(new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0).toDecimalPlaces(2)),
@@ -244,15 +245,34 @@ export class CashRegisterService {
     let decMovementsOutNio = new Prisma.Decimal(0);
     let decMovementsInUsd = new Prisma.Decimal(0);
     let decMovementsOutUsd = new Prisma.Decimal(0);
+    let decCreditPaymentsInNio = new Prisma.Decimal(0);
+    let decOtherMovementsInNio = new Prisma.Decimal(0);
+    let decCreditPaymentsInUsd = new Prisma.Decimal(0);
+    let decOtherMovementsInUsd = new Prisma.Decimal(0);
 
     for (const m of movements) {
       const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0);
       const isUsd = (m.currency || '').toUpperCase() === 'USD';
+      const isCreditPayment = m.source === 'CREDIT_PAYMENT';
       if (isUsd) {
-        if (m.type === 'IN') decMovementsInUsd = decMovementsInUsd.plus(amt);
+        if (m.type === 'IN') {
+          decMovementsInUsd = decMovementsInUsd.plus(amt);
+          if (isCreditPayment) {
+            decCreditPaymentsInUsd = decCreditPaymentsInUsd.plus(amt);
+          } else {
+            decOtherMovementsInUsd = decOtherMovementsInUsd.plus(amt);
+          }
+        }
         if (m.type === 'OUT') decMovementsOutUsd = decMovementsOutUsd.plus(amt);
       } else {
-        if (m.type === 'IN') decMovementsInNio = decMovementsInNio.plus(amt);
+        if (m.type === 'IN') {
+          decMovementsInNio = decMovementsInNio.plus(amt);
+          if (isCreditPayment) {
+            decCreditPaymentsInNio = decCreditPaymentsInNio.plus(amt);
+          } else {
+            decOtherMovementsInNio = decOtherMovementsInNio.plus(amt);
+          }
+        }
         if (m.type === 'OUT') decMovementsOutNio = decMovementsOutNio.plus(amt);
       }
     }
@@ -319,6 +339,27 @@ export class CashRegisterService {
     const movementsOutUsd = Number(decMovementsOutUsd.toDecimalPlaces(2));
 
     const closingBreakdown = (register.closingBreakdown as any) || {};
+    const hasLoadedMovements = Array.isArray(register.movements) && register.movements.length > 0;
+    const creditPaymentsIn = hasLoadedMovements
+      ? Number(decCreditPaymentsInNio.toDecimalPlaces(2))
+      : Number(new Prisma.Decimal(closingBreakdown.creditPaymentsIn ?? 0).toDecimalPlaces(2));
+    const creditPaymentsInUsd = hasLoadedMovements
+      ? Number(decCreditPaymentsInUsd.toDecimalPlaces(2))
+      : Number(new Prisma.Decimal(closingBreakdown.creditPaymentsInUsd ?? 0).toDecimalPlaces(2));
+    const otherMovementsIn = hasLoadedMovements
+      ? Number(decOtherMovementsInNio.toDecimalPlaces(2))
+      : Number(
+          new Prisma.Decimal(
+            closingBreakdown.otherMovementsIn ?? Math.max(0, movementsIn - creditPaymentsIn),
+          ).toDecimalPlaces(2),
+        );
+    const otherMovementsInUsd = hasLoadedMovements
+      ? Number(decOtherMovementsInUsd.toDecimalPlaces(2))
+      : Number(
+          new Prisma.Decimal(
+            closingBreakdown.otherMovementsInUsd ?? Math.max(0, movementsInUsd - creditPaymentsInUsd),
+          ).toDecimalPlaces(2),
+        );
     const byMethodAndBank = closingBreakdown.byMethodAndBank || (closingBreakdown.CARD || closingBreakdown.TRANSFER || closingBreakdown.CASH ? closingBreakdown : this.calculateByMethodAndBank(register));
     const denominations = closingBreakdown.denominations || null;
     const countMode = closingBreakdown.countMode || (denominations?.length ? 'DENOMINATIONS' : 'TOTAL');
@@ -364,6 +405,10 @@ export class CashRegisterService {
       movementsOut,
       movementsInUsd,
       movementsOutUsd,
+      creditPaymentsIn,
+      creditPaymentsInUsd,
+      otherMovementsIn,
+      otherMovementsInUsd,
       salesCount: activeSales.length || register._count?.sales || 0,
       salesByChannel,
       openedById: register.cashierId || register.openedById,
@@ -568,6 +613,10 @@ export class CashRegisterService {
         movementsOut: null,
         movementsInUsd: null,
         movementsOutUsd: null,
+        creditPaymentsIn: null,
+        creditPaymentsInUsd: null,
+        otherMovementsIn: null,
+        otherMovementsInUsd: null,
         salesByChannel: null,
         tipsSummary: null,
       };
@@ -588,6 +637,10 @@ export class CashRegisterService {
           movementsOut: null,
           movementsInUsd: null,
           movementsOutUsd: null,
+          creditPaymentsIn: null,
+          creditPaymentsInUsd: null,
+          otherMovementsIn: null,
+          otherMovementsInUsd: null,
           tipsSummary: null,
         },
       };
@@ -605,7 +658,20 @@ export class CashRegisterService {
   ) {
     const cleanDeviceId = deviceId?.trim() || null;
     const isWeb = this.isWebPlatform(clientPlatform);
-    let register = null;
+    const isCashierOrSeller = userRole === UserRole.CAJERO || userRole === UserRole.VENDEDOR;
+    let isBlindClose = false;
+    if (isCashierOrSeller) {
+      const policies = await this.policiesService.get(businessId);
+      isBlindClose = Boolean(policies?.blindCashClose);
+    }
+
+    let register: any = null;
+
+    const blindInclude = {
+      cashier: { select: { id: true, name: true } },
+      discrepancyAuthorizer: { select: { id: true, name: true, role: true } },
+      _count: { select: { sales: true } },
+    };
 
     const fullInclude = {
       cashier: { select: { id: true, name: true } },
@@ -619,23 +685,32 @@ export class CashRegisterService {
       _count: { select: { sales: true } },
     };
 
+    const activeInclude = isBlindClose ? blindInclude : fullInclude;
     let otherOpenWebRegisters: ReturnType<typeof this.formatOtherOpenWebRegisters> | undefined;
 
     if (isWeb) {
       if (cashierId) {
-        const openWebRegisters = await this.prisma.cashRegister.findMany({
+        // 458a: Cargar liviano el listado de cajas web abiertas; solo cargar detalle completo en la principal si no es cierre a ciegas
+        const openWebList = await this.prisma.cashRegister.findMany({
           where: {
             businessId,
             cashierId,
             status: "OPEN",
             registerSource: "WEB",
           },
-          include: fullInclude,
+          include: blindInclude,
           orderBy: { openedAt: "desc" },
         });
-        register = openWebRegisters[0] ?? null;
-        if (register) {
-          otherOpenWebRegisters = this.formatOtherOpenWebRegisters(openWebRegisters.slice(1));
+        if (openWebList.length > 0) {
+          otherOpenWebRegisters = this.formatOtherOpenWebRegisters(openWebList.slice(1));
+          if (isBlindClose) {
+            register = openWebList[0];
+          } else {
+            register = await this.prisma.cashRegister.findUnique({
+              where: { id: openWebList[0].id },
+              include: fullInclude,
+            });
+          }
         }
       }
     } else if (cleanDeviceId) {
@@ -646,7 +721,7 @@ export class CashRegisterService {
           status: "OPEN",
           ...NON_WEB_REGISTER_SOURCE_WHERE,
         },
-        include: fullInclude,
+        include: activeInclude,
         orderBy: { openedAt: "desc" },
       });
 
@@ -673,7 +748,7 @@ export class CashRegisterService {
               deviceId: cleanDeviceId,
               deviceName: posDev?.name || legacyShift.deviceName,
             },
-            include: fullInclude,
+            include: activeInclude,
           });
         }
       }
@@ -686,12 +761,99 @@ export class CashRegisterService {
           status: "OPEN",
           ...NON_WEB_REGISTER_SOURCE_WHERE,
         },
-        include: fullInclude,
+        include: activeInclude,
         orderBy: { openedAt: "desc" },
       });
     }
 
     if (!register) return null;
+
+    if (isBlindClose) {
+      // 458a: En cierre a ciegas, no cargar ventas, pagos, devoluciones, movimientos ni propinas.
+      // Solo se consultan el conteo de ventas activas y los bancos distintos usados en el turno (0-5 filas)
+      // para devolver exactamente la misma estructura ofuscada.
+      const closingBreakdown = (register.closingBreakdown as any) || {};
+      const hasStoredBreakdown = Boolean(
+        closingBreakdown.byMethodAndBank ||
+          closingBreakdown.CARD ||
+          closingBreakdown.TRANSFER ||
+          closingBreakdown.CASH,
+      );
+
+      const [activeSalesCount, distinctBanks] = await Promise.all([
+        this.prisma.sale.count({
+          where: {
+            cashRegisterId: register.id,
+            status: { in: ['COMPLETED', 'PARTIALLY_RETURNED', 'RETURNED'] },
+          },
+        }),
+        hasStoredBreakdown
+          ? Promise.resolve([] as Array<{ bankId: string; bankName: string | null }>)
+          : this.prisma.$queryRaw<Array<{ bankId: string; bankName: string | null }>>`
+              SELECT DISTINCT p."bankId", p."bankName"
+              FROM "pos_payments" p
+              INNER JOIN "pos_sales" s ON s."id" = p."saleId"
+              WHERE s."cashRegisterId" = ${register.id}
+                AND s."status"::text NOT IN ('CANCELLED', 'VOIDED')
+                AND UPPER(p."method"::text) IN ('TARJETA', 'TRANSFERENCIA')
+                AND p."bankId" IS NOT NULL;
+            `,
+      ]);
+
+      const formatted = this.formatRegister(register);
+      formatted.salesCount = activeSalesCount || register._count?.sales || 0;
+
+      if (!hasStoredBreakdown) {
+        const bankMap = new Map<string, { bankId: string; bankName: string }>();
+        for (const row of distinctBanks) {
+          if (row.bankId && !bankMap.has(row.bankId)) {
+            bankMap.set(row.bankId, {
+              bankId: row.bankId,
+              bankName: row.bankName || 'Sin banco',
+            });
+          }
+        }
+        const sortedBanks = Array.from(bankMap.values()).sort((a, b) =>
+          a.bankName.localeCompare(b.bankName),
+        );
+        const byBankEntries = [
+          ...sortedBanks.map((b) => ({
+            bankId: b.bankId,
+            bankName: b.bankName,
+            expected: 0,
+            reported: null,
+            difference: null,
+          })),
+          {
+            bankId: null,
+            bankName: 'Sin banco',
+            expected: 0,
+            reported: null,
+            difference: null,
+          },
+        ];
+        formatted.byMethodAndBank = {
+          CARD: {
+            expected: 0,
+            reported: null,
+            difference: null,
+            byBank: byBankEntries.map((x) => ({ ...x })),
+          },
+          TRANSFER: {
+            expected: 0,
+            reported: null,
+            difference: null,
+            byBank: byBankEntries.map((x) => ({ ...x })),
+          },
+        };
+      }
+
+      if (isWeb) {
+        formatted.otherOpenWebRegisters = otherOpenWebRegisters ?? [];
+      }
+      return this.obfuscateRegister(formatted, businessId, userRole, cashierId, cleanDeviceId);
+    }
+
     const formatted = this.formatRegister(register);
     if (isWeb) {
       formatted.otherOpenWebRegisters = otherOpenWebRegisters ?? [];
@@ -1195,13 +1357,23 @@ export class CashRegisterService {
     let movementsOutNioDec = new Prisma.Decimal(0);
     let movementsInUsdDec = new Prisma.Decimal(0);
     let movementsOutUsdDec = new Prisma.Decimal(0);
+    let creditPaymentsInNioDec = new Prisma.Decimal(0);
+    let otherMovementsInNioDec = new Prisma.Decimal(0);
+    let creditPaymentsInUsdDec = new Prisma.Decimal(0);
+    let otherMovementsInUsdDec = new Prisma.Decimal(0);
 
     for (const m of register.movements) {
       const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0).toDecimalPlaces(2);
       const isUsd = (m.currency || '').toUpperCase() === 'USD';
+      const isCreditPayment = (m as any).source === 'CREDIT_PAYMENT';
       if (isUsd) {
         if (m.type === "ENTRADA" || (m as any).type === "IN") {
           movementsInUsdDec = movementsInUsdDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInUsdDec = creditPaymentsInUsdDec.plus(amt);
+          } else {
+            otherMovementsInUsdDec = otherMovementsInUsdDec.plus(amt);
+          }
         }
         if (m.type === "SALIDA" || (m as any).type === "OUT") {
           movementsOutUsdDec = movementsOutUsdDec.plus(amt);
@@ -1209,6 +1381,11 @@ export class CashRegisterService {
       } else {
         if (m.type === "ENTRADA" || (m as any).type === "IN") {
           movementsInNioDec = movementsInNioDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInNioDec = creditPaymentsInNioDec.plus(amt);
+          } else {
+            otherMovementsInNioDec = otherMovementsInNioDec.plus(amt);
+          }
         }
         if (m.type === "SALIDA" || (m as any).type === "OUT") {
           movementsOutNioDec = movementsOutNioDec.plus(amt);
@@ -1445,6 +1622,10 @@ export class CashRegisterService {
       denominations,
       countMode,
       tipsSummary: closeTipsCalc.tipsSummary,
+      creditPaymentsIn: Number(creditPaymentsInNioDec.toDecimalPlaces(2)),
+      creditPaymentsInUsd: Number(creditPaymentsInUsdDec.toDecimalPlaces(2)),
+      otherMovementsIn: Number(otherMovementsInNioDec.toDecimalPlaces(2)),
+      otherMovementsInUsd: Number(otherMovementsInUsdDec.toDecimalPlaces(2)),
     };
 
     const updateResult = await this.prisma.cashRegister.updateMany({
@@ -1536,14 +1717,16 @@ export class CashRegisterService {
               const dec = Number(item.reservedQty);
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                    "updatedAt" = NOW()
                 WHERE "id" = ${item.productId}
               `;
             }
             for (const rc of parsePresaleReservedComponents((item as any).reservedComponents)) {
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" - ${rc.reservedQty})
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${rc.reservedQty}),
+                    "updatedAt" = NOW()
                 WHERE "id" = ${rc.productId}
               `;
             }
@@ -1556,32 +1739,42 @@ export class CashRegisterService {
       }
 
       await this.prisma.$executeRaw`
+        WITH calc AS (
+          SELECT
+            p.id,
+            COALESCE((
+              SELECT SUM(ti."reservedQty")
+              FROM pos_presale_ticket_items ti
+              JOIN pos_presale_tickets t ON t.id = ti."ticketId"
+              WHERE ti."productId" = p.id
+                AND t.status = 'PENDING'
+                AND ti."removedAt" IS NULL
+            ), 0) + COALESCE((
+              SELECT SUM((rc->>'reservedQty')::numeric)
+              FROM pos_presale_ticket_items ti
+              JOIN pos_presale_tickets t ON t.id = ti."ticketId"
+              CROSS JOIN LATERAL jsonb_array_elements(ti."reservedComponents") AS rc
+              WHERE (rc->>'productId') = p.id
+                AND t.status = 'PENDING'
+                AND ti."removedAt" IS NULL
+                AND ti."reservedComponents" IS NOT NULL
+                AND jsonb_typeof(ti."reservedComponents") = 'array'
+            ), 0) + COALESCE((
+              SELECT SUM(pi."reservedBaseQty")
+              FROM pos_preorder_items pi
+              JOIN pos_preorders po ON po.id = pi."preorderId"
+              WHERE pi."productId" = p.id
+                AND po.status IN ('RAISED', 'PREPARING', 'READY')
+            ), 0) AS next_reserved
+          FROM pos_products p
+          WHERE p."businessId" = ${businessId}
+        )
         UPDATE pos_products p
-        SET "reservedStock" = COALESCE((
-          SELECT SUM(ti."reservedQty")
-          FROM pos_presale_ticket_items ti
-          JOIN pos_presale_tickets t ON t.id = ti."ticketId"
-          WHERE ti."productId" = p.id
-            AND t.status = 'PENDING'
-            AND ti."removedAt" IS NULL
-        ), 0) + COALESCE((
-          SELECT SUM((rc->>'reservedQty')::numeric)
-          FROM pos_presale_ticket_items ti
-          JOIN pos_presale_tickets t ON t.id = ti."ticketId"
-          CROSS JOIN LATERAL jsonb_array_elements(ti."reservedComponents") AS rc
-          WHERE (rc->>'productId') = p.id
-            AND t.status = 'PENDING'
-            AND ti."removedAt" IS NULL
-            AND ti."reservedComponents" IS NOT NULL
-            AND jsonb_typeof(ti."reservedComponents") = 'array'
-        ), 0) + COALESCE((
-          SELECT SUM(pi."reservedBaseQty")
-          FROM pos_preorder_items pi
-          JOIN pos_preorders po ON po.id = pi."preorderId"
-          WHERE pi."productId" = p.id
-            AND po.status IN ('RAISED', 'PREPARING', 'READY')
-        ), 0)
-        WHERE p."businessId" = ${businessId};
+        SET "reservedStock" = calc.next_reserved,
+            "updatedAt" = NOW()
+        FROM calc
+        WHERE p.id = calc.id
+          AND p."reservedStock" IS DISTINCT FROM calc.next_reserved;
       `;
     } catch (err: any) {
       this.logger.warn(`[close] Error en barrido de preventa al cerrar turno: ${err.message}`);
@@ -1786,6 +1979,7 @@ export class CashRegisterService {
         cashRegisterId: register.id,
         userId,
         type: movementType,
+        source: null,
         amount: amountDec,
         concept,
         currency,
@@ -1811,6 +2005,7 @@ export class CashRegisterService {
       ...movement,
       type: movement.type === 'SALIDA' ? 'OUT' : 'IN',
       rawType: movement.type,
+      source: movement.source ?? null,
       reason: movement.concept,
       amount: Number(movement.amount),
       currency: movement.currency,
@@ -1870,15 +2065,34 @@ export class CashRegisterService {
     let movementsOutNioDec = new Prisma.Decimal(0);
     let movementsInUsdDec = new Prisma.Decimal(0);
     let movementsOutUsdDec = new Prisma.Decimal(0);
+    let creditPaymentsInNioDec = new Prisma.Decimal(0);
+    let otherMovementsInNioDec = new Prisma.Decimal(0);
+    let creditPaymentsInUsdDec = new Prisma.Decimal(0);
+    let otherMovementsInUsdDec = new Prisma.Decimal(0);
 
     for (const m of register.movements) {
       const amt = new Prisma.Decimal(m.amount != null ? m.amount.toString() : 0);
       const isUsd = (m.currency || '').toUpperCase() === 'USD';
+      const isCreditPayment = (m as any).source === 'CREDIT_PAYMENT';
       if (isUsd) {
-        if (m.type === "ENTRADA" || (m as any).type === "IN") movementsInUsdDec = movementsInUsdDec.plus(amt);
+        if (m.type === "ENTRADA" || (m as any).type === "IN") {
+          movementsInUsdDec = movementsInUsdDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInUsdDec = creditPaymentsInUsdDec.plus(amt);
+          } else {
+            otherMovementsInUsdDec = otherMovementsInUsdDec.plus(amt);
+          }
+        }
         if (m.type === "SALIDA" || (m as any).type === "OUT") movementsOutUsdDec = movementsOutUsdDec.plus(amt);
       } else {
-        if (m.type === "ENTRADA" || (m as any).type === "IN") movementsInNioDec = movementsInNioDec.plus(amt);
+        if (m.type === "ENTRADA" || (m as any).type === "IN") {
+          movementsInNioDec = movementsInNioDec.plus(amt);
+          if (isCreditPayment) {
+            creditPaymentsInNioDec = creditPaymentsInNioDec.plus(amt);
+          } else {
+            otherMovementsInNioDec = otherMovementsInNioDec.plus(amt);
+          }
+        }
         if (m.type === "SALIDA" || (m as any).type === "OUT") movementsOutNioDec = movementsOutNioDec.plus(amt);
       }
     }
@@ -1916,6 +2130,10 @@ export class CashRegisterService {
         movementsOut: Number(movementsOutNioDec.toDecimalPlaces(2)),
         movementsInUsd: Number(movementsInUsdDec.toDecimalPlaces(2)),
         movementsOutUsd: Number(movementsOutUsdDec.toDecimalPlaces(2)),
+        creditPaymentsIn: Number(creditPaymentsInNioDec.toDecimalPlaces(2)),
+        creditPaymentsInUsd: Number(creditPaymentsInUsdDec.toDecimalPlaces(2)),
+        otherMovementsIn: Number(otherMovementsInNioDec.toDecimalPlaces(2)),
+        otherMovementsInUsd: Number(otherMovementsInUsdDec.toDecimalPlaces(2)),
         currentCash: Number(currentCashDec.toDecimalPlaces(2)),
         currentCashUsd: Number(currentCashUsdDec.toDecimalPlaces(2)),
         salesCount: register.sales.length,

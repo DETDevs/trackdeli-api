@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
+import { touchBusinessCatalogVersion } from '../../common/utils/catalog-version.util';
 import { TrackingGateway } from '../tracking/tracking.gateway';
 import { UpdateCustomerLocationDto } from './dto/update-customer-location.dto';
 import { CreateCustomerDto } from './dto/create-customer.dto';
@@ -1704,6 +1705,7 @@ export class CustomersService {
       });
     }
     await this.prisma.customer.delete({ where: { id } });
+    await touchBusinessCatalogVersion(this.prisma, businessId).catch(() => {});
     return { deleted: true, id };
   }
 

@@ -522,6 +522,8 @@ model Business {
   contactNotes                 String?                 @map("contact_notes") @db.Text
   // 383b - lastActivityAt = última conexión autenticada, no última acción del usuario
   lastActivityAt               DateTime?
+  // 458a - Marca de cambios del catálogo para cortocircuitar /pos/catalog-snapshot con since
+  catalogUpdatedAt             DateTime?
   // 400a - Permisos por usuario (opt-in por negocio desde Superadmin, apagado por defecto)
   userPermissionsEnabled       Boolean                 @default(false)
   userModulePermissions        UserModulePermission[]
@@ -1509,6 +1511,9 @@ model SaleItem {
   // 356a: Snapshot de componentes consumidos al vender un combo/receta
   recipeBreakdown     Json?
 
+  // 462a: Línea de regalía (precio C$0, descuenta inventario y registra costo en utilidad)
+  isBonus             Boolean              @default(false)
+
   returnItems      SaleReturnItem[]
   batchAllocations SaleItemBatch[]
   warranties       PosWarranty[]
@@ -1756,10 +1761,15 @@ model CreditPayment {
   bankName         String?          @db.VarChar(100)
   bank             PosBank?         @relation(fields: [bankId], references: [id], onDelete: Restrict)
 
+  // 463a: Movimiento de entrada en caja cuando el abono en efectivo entra al turno abierto
+  cashMovementId   String?
+  cashMovement     CashMovement?    @relation(fields: [cashMovementId], references: [id], onDelete: SetNull)
+
   createdAt        DateTime         @default(now())
 
   @@index([creditAccountId])
   @@index([bankId])
+  @@index([cashMovementId])
   @@map("pos_credit_payments")
 }
 
@@ -2036,12 +2046,15 @@ model CashMovement {
   currency       String       @default("NIO") @db.VarChar(10)
   exchangeRate   Decimal      @default(1) @db.Decimal(10,4)
   amountBase     Decimal      @default(0) @db.Decimal(12,2)
+  // 463a: Origen estructurado del movimiento (ej. 'CREDIT_PAYMENT'); NULL para movimientos manuales/históricos
+  source         String?      @db.VarChar(40)
 
   createdAt      DateTime     @default(now())
 
   supplierPayment SupplierPayment?
   expense         Expense?
   supplierReturn  SupplierReturn?
+  creditPayments  CreditPayment[]
 
   @@map("pos_cash_movements")
 }
@@ -2074,6 +2087,13 @@ model Purchase {
   notes         String?
   status        PurchaseStatus @default(RECEIVED)
   total         Decimal        @db.Decimal(12, 2)
+  // 452a - Desglose financiero real de la factura (subtotal y descuento siempre sin IVA)
+  subtotal        Decimal? @db.Decimal(12, 2)
+  discountAmount  Decimal? @db.Decimal(12, 2)
+  discountPct     Decimal? @db.Decimal(7, 4)
+  taxAmount       Decimal? @db.Decimal(12, 2)
+  taxRate         Decimal? @db.Decimal(5, 4)
+  costIncludesTax Boolean?
   createdById   String
   createdBy     User           @relation("UserPurchases", fields: [createdById], references: [id])
   voidedAt      DateTime?
@@ -2134,6 +2154,12 @@ model PurchaseItem {
   presentationName String?              @db.VarChar(100)
   conversionFactor Decimal              @default(1) @db.Decimal(12, 3)
   packagingLevels  Json?
+  // 452a - Descuentos e IVA por línea
+  grossUnitCost      Decimal? @db.Decimal(12, 4)
+  lineDiscountPct    Decimal? @db.Decimal(7, 4)
+  lineDiscountAmount Decimal? @db.Decimal(12, 2)
+  taxExempt          Boolean?
+  taxAmount          Decimal? @db.Decimal(12, 2)
   createdAt        DateTime             @default(now())
 
   batches    ProductBatch[]
@@ -2638,6 +2664,7 @@ model PosPreventaSettings {
   allowSellerCreateCustomers    Boolean  @default(true)
   requireGpsOnVisit             Boolean  @default(false)
   allowCreditDeliveryWithoutShift Boolean @default(true)
+  allowOverDispatch             Boolean  @default(false)
   preorderNumberPrefix          String   @default("PV") @db.VarChar(10)
   reservationExpireDays         Int?
   createdAt                     DateTime @default(now())
@@ -2763,6 +2790,7 @@ model PosPreorderItem {
   preparedQty          Decimal              @db.Decimal(12, 3)
   deliveredQty         Decimal?             @db.Decimal(12, 3)
   bonusQty             Decimal              @default(0) @db.Decimal(12, 3)
+  deliveredBonusQty    Decimal?             @db.Decimal(12, 3)
   reservedBaseQty      Decimal              @default(0) @db.Decimal(12, 3)
   unitPrice            Decimal              @db.Decimal(12, 2)
   priceTierApplied     String               @default("RETAIL") @db.VarChar(20)
