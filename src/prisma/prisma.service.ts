@@ -170,6 +170,27 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
     }
   }
 
+  /**
+   * 466a — Aísla cada paso de esquema del arranque para que un fallo en un paso
+   * quede registrado con su nombre y nunca salte los pasos siguientes.
+   * Mantiene la política de #384a: StartupAdvisoryLockTimeoutError sigue propagándose.
+   */
+  private async runStartupSchemaStep(
+    stepName: string,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await fn();
+    } catch (err: any) {
+      if (err instanceof StartupAdvisoryLockTimeoutError) {
+        throw err;
+      }
+      this.logger.error(
+        `[PrismaService] ⚠️ Paso de esquema falló (${stepName}) — los pasos siguientes continuarán: ${err?.message || err}`,
+      );
+    }
+  }
+
   private async ensureSchemaSynced() {
     try {
       this.logger.log('[PrismaService] Verificando y sincronizando esquema de base de datos...');
@@ -2404,119 +2425,116 @@ WHERE a."customerId" = c."id"
 
       this.logger.log('[PrismaService] Esquema de base de datos verificado y listo.');
 
-      await this.ensureProductTypeColumn();
-      await this.ensureWebBillingColumns();
-      await this.ensureWebAdminColumns();
-      await this.ensureKitchenModuleSchema();
-      await this.ensureSplitOrderSchema();
-      await this.ensureMembershipBillingSchema();
-      await this.ensureWholesaleSchema();
-      await this.ensureFinancesSchema();
-      await this.ensurePrintAuditAndReceiptSchema();
-      await this.ensureBatchesSchema();
-      await this.ensureCreditInstallmentsSchema();
-      await this.ensureReceiptLinksSchema();
-      await this.ensureProductTaxAndMarkupSchema();
-      await this.ensureTwoStepSaleSchema();
-      await this.ensureBankPaymentsSchema();
-      await this.ensureSalesChannelsSchema();
-      await this.ensureCashCloseAuthSchema();
-      await this.ensureDeviceCashRegisterSchema();
-      await this.ensureMultiBranchSchema();
-      await this.ensureMultiBranchPhase1Schema();
-      await this.ensureDeviceBranchSeriesSchema();
-      await this.ensureSharedCatalogSchema();
-      await this.ensureInventoryTrackingBatchSchema();
-      await this.ensureStockTransfersSchema();
-      await this.ensureOrganizationIndustrySchema();
-      await this.ensureCommercialAgreementsSchema();
-      await this.ensureCommercial302aSchema();
-      await this.ensureBarcodeSequenceSchema();
-      await this.ensureProductBaseUnitNameSchema();
-      await this.ensureBusinessAccountAndContactSchema();
-      await this.ensureProductFieldCatalogFlagsSchema();
-      await this.ensureSaleItemCostSchema();
-      await this.ensurePosPoliciesRequireShiftSchema();
-      await this.ensureMembershipTypeSchema();
-      await this.ensureTipsSchema();
-      await this.ensureTipsControlSchema();
-      await this.ensurePreventaBaseSchema();
-      await this.ensurePreventaRoutesAndVisitsSchema();
-      await this.ensurePreordersSchema();
-      await this.ensurePreorderDeliverySchema();
-      await this.ensureOfflineLoginSettingsSchema();
-      await this.ensureOfflinePhase2Schema();
-      await this.ensureOfflinePhase3Schema();
-      await this.ensureOfflinePhase4Schema();
-      await this.ensureProductOwnBillingSchema();
-      await this.ensureProductTrialAndFirstActivatedSchema();
-      await this.ensureCustomerDeliveryReferenceSchema();
-      await this.ensureQuotesSchema();
-      await this.ensureQuoteReceiptLinksSchema();
-      await this.ensureWebUserCashRegisterSchema();
-      await this.ensureProductDiscountSchema();
-      await this.ensureTableOrderBillsSchema();
-      await this.ensurePosUnitsAndSaleItemUnitSchema();
-      await this.ensureProductPresentationsSchema();
-      await this.ensureProductVariantsSchema();
-      await this.ensurePromotionsSchema();
-      await this.ensureMobileDevicesSchema();
-      await this.ensureDeviceArchiveSchema();
-      await this.ensurePushNotificationsSchema();
-      await this.ensureComboRecipeAndPresaleReservationsSchema();
-      await this.ensureDistributorFeaturesSchema();
-      await this.ensureWarrantiesSchema();
-      await this.ensureWarrantiesClaimsSchema();
-      await this.ensureCobrosBaseSchema();
-      await this.ensureCobrosStructureSchema();
-      await this.ensureCobrosChargesSchema();
-      await this.ensureCobrosCashAndPaymentsSchema();
-      await this.ensureCobrosOperationsAndRolloverSchema();
-      await this.ensureSalesSellerTrackingSchema();
+      const startupSteps: Array<[string, () => Promise<void>]> = [
+        ['160d · ensureProductTypeColumn', () => this.ensureProductTypeColumn()],
+        ['ensureWebBillingColumns', () => this.ensureWebBillingColumns()],
+        ['ensureWebAdminColumns', () => this.ensureWebAdminColumns()],
+        ['ensureKitchenModuleSchema', () => this.ensureKitchenModuleSchema()],
+        ['ensureSplitOrderSchema', () => this.ensureSplitOrderSchema()],
+        ['ensureMembershipBillingSchema', () => this.ensureMembershipBillingSchema()],
+        ['ensureWholesaleSchema', () => this.ensureWholesaleSchema()],
+        ['ensureFinancesSchema', () => this.ensureFinancesSchema()],
+        ['ensurePrintAuditAndReceiptSchema', () => this.ensurePrintAuditAndReceiptSchema()],
+        ['ensureBatchesSchema', () => this.ensureBatchesSchema()],
+        ['ensureCreditInstallmentsSchema', () => this.ensureCreditInstallmentsSchema()],
+        ['ensureReceiptLinksSchema', () => this.ensureReceiptLinksSchema()],
+        ['ensureProductTaxAndMarkupSchema', () => this.ensureProductTaxAndMarkupSchema()],
+        ['213a · ensureTwoStepSaleSchema', () => this.ensureTwoStepSaleSchema()],
+        ['218a · ensureBankPaymentsSchema', () => this.ensureBankPaymentsSchema()],
+        ['ensureSalesChannelsSchema', () => this.ensureSalesChannelsSchema()],
+        ['ensureCashCloseAuthSchema', () => this.ensureCashCloseAuthSchema()],
+        ['ensureDeviceCashRegisterSchema', () => this.ensureDeviceCashRegisterSchema()],
+        ['ensureMultiBranchSchema', () => this.ensureMultiBranchSchema()],
+        ['ensureMultiBranchPhase1Schema', () => this.ensureMultiBranchPhase1Schema()],
+        ['ensureDeviceBranchSeriesSchema', () => this.ensureDeviceBranchSeriesSchema()],
+        ['ensureSharedCatalogSchema', () => this.ensureSharedCatalogSchema()],
+        ['ensureInventoryTrackingBatchSchema', () => this.ensureInventoryTrackingBatchSchema()],
+        ['ensureStockTransfersSchema', () => this.ensureStockTransfersSchema()],
+        ['ensureOrganizationIndustrySchema', () => this.ensureOrganizationIndustrySchema()],
+        ['ensureCommercialAgreementsSchema', () => this.ensureCommercialAgreementsSchema()],
+        ['302a · ensureCommercial302aSchema', () => this.ensureCommercial302aSchema()],
+        ['ensureBarcodeSequenceSchema', () => this.ensureBarcodeSequenceSchema()],
+        ['ensureProductBaseUnitNameSchema', () => this.ensureProductBaseUnitNameSchema()],
+        ['ensureBusinessAccountAndContactSchema', () => this.ensureBusinessAccountAndContactSchema()],
+        ['ensureProductFieldCatalogFlagsSchema', () => this.ensureProductFieldCatalogFlagsSchema()],
+        ['ensureSaleItemCostSchema', () => this.ensureSaleItemCostSchema()],
+        ['ensurePosPoliciesRequireShiftSchema', () => this.ensurePosPoliciesRequireShiftSchema()],
+        ['ensureMembershipTypeSchema', () => this.ensureMembershipTypeSchema()],
+        ['ensureTipsSchema', () => this.ensureTipsSchema()],
+        ['ensureTipsControlSchema', () => this.ensureTipsControlSchema()],
+        ['ensurePreventaBaseSchema', () => this.ensurePreventaBaseSchema()],
+        ['ensurePreventaRoutesAndVisitsSchema', () => this.ensurePreventaRoutesAndVisitsSchema()],
+        ['ensurePreordersSchema', () => this.ensurePreordersSchema()],
+        ['ensurePreorderDeliverySchema', () => this.ensurePreorderDeliverySchema()],
+        ['ensureOfflineLoginSettingsSchema', () => this.ensureOfflineLoginSettingsSchema()],
+        ['ensureOfflinePhase2Schema', () => this.ensureOfflinePhase2Schema()],
+        ['ensureOfflinePhase3Schema', () => this.ensureOfflinePhase3Schema()],
+        ['ensureOfflinePhase4Schema', () => this.ensureOfflinePhase4Schema()],
+        ['ensureProductOwnBillingSchema', () => this.ensureProductOwnBillingSchema()],
+        ['ensureProductTrialAndFirstActivatedSchema', () => this.ensureProductTrialAndFirstActivatedSchema()],
+        ['ensureCustomerDeliveryReferenceSchema', () => this.ensureCustomerDeliveryReferenceSchema()],
+        ['ensureQuotesSchema', () => this.ensureQuotesSchema()],
+        ['ensureQuoteReceiptLinksSchema', () => this.ensureQuoteReceiptLinksSchema()],
+        ['ensureWebUserCashRegisterSchema', () => this.ensureWebUserCashRegisterSchema()],
+        ['ensureProductDiscountSchema', () => this.ensureProductDiscountSchema()],
+        ['ensureTableOrderBillsSchema', () => this.ensureTableOrderBillsSchema()],
+        ['ensurePosUnitsAndSaleItemUnitSchema', () => this.ensurePosUnitsAndSaleItemUnitSchema()],
+        ['ensureProductPresentationsSchema', () => this.ensureProductPresentationsSchema()],
+        ['ensureProductVariantsSchema', () => this.ensureProductVariantsSchema()],
+        ['ensurePromotionsSchema', () => this.ensurePromotionsSchema()],
+        ['ensureMobileDevicesSchema', () => this.ensureMobileDevicesSchema()],
+        ['ensureDeviceArchiveSchema', () => this.ensureDeviceArchiveSchema()],
+        ['ensurePushNotificationsSchema', () => this.ensurePushNotificationsSchema()],
+        ['ensureComboRecipeAndPresaleReservationsSchema', () => this.ensureComboRecipeAndPresaleReservationsSchema()],
+        ['ensureDistributorFeaturesSchema', () => this.ensureDistributorFeaturesSchema()],
+        ['ensureWarrantiesSchema', () => this.ensureWarrantiesSchema()],
+        ['ensureWarrantiesClaimsSchema', () => this.ensureWarrantiesClaimsSchema()],
+        ['ensureCobrosBaseSchema', () => this.ensureCobrosBaseSchema()],
+        ['ensureCobrosStructureSchema', () => this.ensureCobrosStructureSchema()],
+        ['ensureCobrosChargesSchema', () => this.ensureCobrosChargesSchema()],
+        ['ensureCobrosCashAndPaymentsSchema', () => this.ensureCobrosCashAndPaymentsSchema()],
+        ['ensureCobrosOperationsAndRolloverSchema', () => this.ensureCobrosOperationsAndRolloverSchema()],
+        ['ensureSalesSellerTrackingSchema', () => this.ensureSalesSellerTrackingSchema()],
+        ['ensureBusinessProductsBackfilled', () => this.ensureBusinessProductsBackfilled()],
+        ['reconcileProductTrackStock', () => this.reconcileProductTrackStock()],
+        ['ensureBusinessSlugsBackfilled', () => this.ensureBusinessSlugsBackfilled()],
+        ['ensureServicesMigrated', () => this.ensureServicesMigrated()],
+        ['ensureProfessionsMigrated', () => this.ensureProfessionsMigrated()],
+        ['ensureFieldHelpTextColumn', () => this.ensureFieldHelpTextColumn()],
+        ['ensureIndustriesAndFieldTemplatesSeeded', () => this.ensureIndustriesAndFieldTemplatesSeeded()],
+        ['ensureRepuestosMotosIndustrySeeded', () => this.ensureRepuestosMotosIndustrySeeded()],
+        ['ensureColegioIndustrySchema', () => this.ensureColegioIndustrySchema()],
+        ['ensureBusinessesMigratedToIndustries', () => this.ensureBusinessesMigratedToIndustries()],
+        ['372a · ensurePharmacyItemTypeSchema', () => this.ensurePharmacyItemTypeSchema()],
+        ['375a · ensureWarrantyReplacementPolicySchema', () => this.ensureWarrantyReplacementPolicySchema()],
+        ['378a · ensureWarrantyReportsSchema', () => this.ensureWarrantyReportsSchema()],
+        ['380a · ensureServiceComboSchema', () => this.ensureServiceComboSchema()],
+        ['381a · ensurePurchaseCorrectionSchema', () => this.ensurePurchaseCorrectionSchema()],
+        ['382a · ensureAiInvoiceScanSchema', () => this.ensureAiInvoiceScanSchema()],
+        ['382i · ensureAiInvoiceScanTelemetrySchema', () => this.ensureAiInvoiceScanTelemetrySchema()],
+        ['383b · ensureBusinessActivitySchema', () => this.ensureBusinessActivitySchema()],
+        ['388d · ensureCobrosUnitsSchema', () => this.ensureCobrosUnitsSchema()],
+        ['390c · ensurePurchasePackagingLevelsSchema', () => this.ensurePurchasePackagingLevelsSchema()],
+        ['391a · ensureSupplierInvoiceTaxMemorySchema', () => this.ensureSupplierInvoiceTaxMemorySchema()],
+        ['398a · ensureUserTokenVersionSchema', () => this.ensureUserTokenVersionSchema()],
+        ['400a · ensureUserModulePermissionsSchema', () => this.ensureUserModulePermissionsSchema()],
+        ['424a · ensurePushUsefulAlertsSchema', () => this.ensurePushUsefulAlertsSchema()],
+        ['430a · ensurePushUserSchedulesSchema', () => this.ensurePushUserSchedulesSchema()],
+        ['443a · ensureSupplierReturnsSchema', () => this.ensureSupplierReturnsSchema()],
+        ['447b · ensurePreorderReceiptLinksConstraintSchema', () => this.ensurePreorderReceiptLinksConstraintSchema()],
+        ['452a · ensurePurchaseFinancialsSchema', () => this.ensurePurchaseFinancialsSchema()],
+        ['458a · ensurePerformanceAndSnapshotSchema', () => this.ensurePerformanceAndSnapshotSchema()],
+        ['462a · ensurePreventaOverDispatchSchema', () => this.ensurePreventaOverDispatchSchema()],
+        ['463a · ensureCreditPaymentCashRegisterSchema', () => this.ensureCreditPaymentCashRegisterSchema()],
+        ['ensureTaxConfigurationBackfilled', () => this.ensureTaxConfigurationBackfilled()],
+        ['ensurePosPoliciesBackfilled', () => this.ensurePosPoliciesBackfilled()],
+        ['ensurePosPaymentsBackfilled', () => this.ensurePosPaymentsBackfilled()],
+        ['ensureSalonZonesBackfilled', () => this.ensureSalonZonesBackfilled()],
+      ];
 
-      await this.ensureBusinessProductsBackfilled();
-
-      await this.reconcileProductTrackStock();
-
-      await this.ensureBusinessSlugsBackfilled();
-
-      await this.ensureServicesMigrated();
-
-      await this.ensureProfessionsMigrated();
-
-      await this.ensureFieldHelpTextColumn();
-
-      await this.ensureIndustriesAndFieldTemplatesSeeded();
-
-      await this.ensureRepuestosMotosIndustrySeeded();
-      await this.ensureColegioIndustrySchema();
-
-      await this.ensureBusinessesMigratedToIndustries();
-      await this.ensurePharmacyItemTypeSchema();
-      await this.ensureWarrantyReplacementPolicySchema();
-      await this.ensureWarrantyReportsSchema();
-      await this.ensureServiceComboSchema();
-      await this.ensurePurchaseCorrectionSchema();
-      await this.ensureAiInvoiceScanSchema();
-      await this.ensureAiInvoiceScanTelemetrySchema();
-      await this.ensureBusinessActivitySchema();
-      await this.ensureCobrosUnitsSchema();
-      await this.ensurePurchasePackagingLevelsSchema();
-      await this.ensureSupplierInvoiceTaxMemorySchema();
-      await this.ensureUserTokenVersionSchema();
-      await this.ensureUserModulePermissionsSchema();
-      await this.ensurePushUsefulAlertsSchema();
-      await this.ensurePushUserSchedulesSchema();
-      await this.ensureSupplierReturnsSchema();
-      await this.ensurePreorderReceiptLinksConstraintSchema();
-      await this.ensurePurchaseFinancialsSchema();
-      await this.ensurePerformanceAndSnapshotSchema();
-      await this.ensurePreventaOverDispatchSchema();
-      await this.ensureCreditPaymentCashRegisterSchema();
-      await this.ensureTaxConfigurationBackfilled();
-      await this.ensurePosPoliciesBackfilled();
-      await this.ensurePosPaymentsBackfilled();
-      await this.ensureSalonZonesBackfilled();
+      for (const [stepName, stepFn] of startupSteps) {
+        await this.runStartupSchemaStep(stepName, stepFn);
+      }
     } catch (err: any) {
       if (err instanceof StartupAdvisoryLockTimeoutError) {
         throw err;
@@ -10837,6 +10855,8 @@ WHERE a."customerId" = c."id"
         await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_purchaseId_idx"
           ON "pos_supplier_returns"("businessId", "purchaseId");
+        `);
+        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_supplier_returns_businessId_status_idx"
           ON "pos_supplier_returns"("businessId", "status");
         `);
