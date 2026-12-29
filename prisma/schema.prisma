@@ -522,6 +522,8 @@ model Business {
   contactNotes                 String?                 @map("contact_notes") @db.Text
   // 383b - lastActivityAt = última conexión autenticada, no última acción del usuario
   lastActivityAt               DateTime?
+  // 458a - Marca de cambios del catálogo para cortocircuitar /pos/catalog-snapshot con since
+  catalogUpdatedAt             DateTime?
   // 400a - Permisos por usuario (opt-in por negocio desde Superadmin, apagado por defecto)
   userPermissionsEnabled       Boolean                 @default(false)
   userModulePermissions        UserModulePermission[]

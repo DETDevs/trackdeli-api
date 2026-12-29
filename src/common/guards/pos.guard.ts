@@ -11,6 +11,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { BusinessProductsService } from '../../modules/business-products/business-products.service';
 import { resolveBusinessCoverage } from '../../modules/superadmin/utils/membership-billing.util';
 import { resolveAuthorizedMobileDevice } from '../../modules/pos/devices/mobile-device-access.util';
+import { shouldWriteMobileDeviceLastSeen } from '../activity/business-activity.service';
 
 @Injectable()
 export class PosGuard implements CanActivate {
@@ -149,10 +150,13 @@ export class PosGuard implements CanActivate {
         maxMobileDevices: (posSub as any)?.maxMobileDevices ?? 0,
       });
 
-      // Actualizar lastSeenAt/lastUserId en la fila real del teléfono sin modificar updatedAt (383b)
-      this.prisma
-        .$executeRaw`UPDATE "pos_devices" SET "lastSeenAt" = NOW(), "lastUserId" = ${user.sub} WHERE "id" = ${resolvedMobile.id}`
-        .catch(() => {});
+      // Actualizar lastSeenAt/lastUserId en la fila real del teléfono sin modificar updatedAt (383b),
+      // amortiguado a 5 min por dispositivo salvo cambio de usuario (458a)
+      if (shouldWriteMobileDeviceLastSeen(resolvedMobile.id, user.sub)) {
+        this.prisma
+          .$executeRaw`UPDATE "pos_devices" SET "lastSeenAt" = NOW(), "lastUserId" = ${user.sub} WHERE "id" = ${resolvedMobile.id}`
+          .catch(() => {});
+      }
     }
 
     // 166a / 167a: Restricción webAdminEnabled solo aplica a usuarios del backoffice/admin (CAJERO, ENCARGADO).

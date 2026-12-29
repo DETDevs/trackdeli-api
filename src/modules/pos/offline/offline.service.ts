@@ -63,15 +63,26 @@ export class OfflineService {
         });
 
         if (terminal) {
-          const updateData: any = { lastSeenAt: new Date() };
-          if (pendingCount !== undefined) {
-            updateData.pendingSalesCount = Math.max(0, pendingCount);
-            updateData.hasPendingOfflineSales = pendingCount > 0;
+          const nextPending = pendingCount !== undefined ? Math.max(0, pendingCount) : undefined;
+          const pendingChanged =
+            nextPending !== undefined &&
+            (terminal.pendingSalesCount !== nextPending ||
+              terminal.hasPendingOfflineSales !== (nextPending > 0));
+          const lastSeenMs = terminal.lastSeenAt ? new Date(terminal.lastSeenAt).getTime() : 0;
+          const staleLastSeen = Date.now() - lastSeenMs >= 5 * 60 * 1000;
+
+          // 458a: Evitar escritura repetitiva de lastSeenAt si ya se registró hace < 5 min y no cambió pendingCount
+          if (pendingChanged || staleLastSeen) {
+            const updateData: any = { lastSeenAt: new Date() };
+            if (nextPending !== undefined) {
+              updateData.pendingSalesCount = nextPending;
+              updateData.hasPendingOfflineSales = nextPending > 0;
+            }
+            await this.prisma.posTerminal.update({
+              where: { id: terminal.id },
+              data: updateData,
+            });
           }
-          await this.prisma.posTerminal.update({
-            where: { id: terminal.id },
-            data: updateData,
-          });
         }
       } catch (err: any) {
         this.logger.warn(`[checkEligibility] Error actualizando terminal ${deviceIdentifier}: ${err.message}`);
@@ -934,14 +945,16 @@ export class OfflineService {
                     const dec = Number(tItem.reservedQty);
                     await tx.$executeRaw`
                       UPDATE "pos_products"
-                      SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+                      SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                          "updatedAt" = NOW()
                       WHERE "id" = ${tItem.productId}
                     `;
                   }
                   for (const rc of parsePresaleReservedComponents((tItem as any).reservedComponents)) {
                     await tx.$executeRaw`
                       UPDATE "pos_products"
-                      SET "reservedStock" = GREATEST(0, "reservedStock" - ${rc.reservedQty})
+                      SET "reservedStock" = GREATEST(0, "reservedStock" - ${rc.reservedQty}),
+                          "updatedAt" = NOW()
                       WHERE "id" = ${rc.productId}
                     `;
                   }
@@ -1413,8 +1426,176 @@ export class OfflineService {
     userRole?: UserRole | string,
     userPermissions?: ResolvedUserPermissionsContext,
   ) {
+    const LATE_COMMIT_MARGIN_MS = 30_000;
     const hideCost = !canUserViewCosts(userPermissions, userRole);
-    const [categories, products, business, activeFieldsWithOptions, presentationAgg, soldAggs] = await Promise.all([
+    const now = new Date();
+    const nowMs = now.getTime();
+    const todayManaguaYmd = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Managua',
+    }).format(now);
+    // America/Managua es UTC-6 fijo sin horario de verano (00:00 Managua = 06:00 UTC)
+    const todayManaguaStartUtc = new Date(`${todayManaguaYmd}T06:00:00.000Z`);
+
+    // 458a: Primero cargar solo la fila del negocio (PK) y estado de módulos activos
+    const [business, isPreventaActive, hasCartera] = await Promise.all([
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: {
+          type: true,
+          posVertical: true,
+          catalogUpdatedAt: true,
+          industry: { select: { code: true, name: true } },
+          wholesaleEnabled: true,
+          tracksBatches: true,
+          useListPrice: true,
+          defaultMarkupPct: true,
+          autoUpdatePriceOnPurchase: true,
+          twoStepSaleEnabled: true,
+          twoStepTicketTtlHours: true,
+          distributorFeaturesEnabled: true,
+          warrantiesEnabled: true,
+          warrantyReplacementPolicy: true,
+          warrantyMaxReplacementsPerUnit: true,
+          warrantyLimitAction: true,
+          organization: { select: { sharedCatalogEnabled: true, updatedAt: true } },
+        },
+      }),
+      this.businessProductsService
+        .isActive(businessId, BusinessProductType.PREVENTA)
+        .catch(() => false),
+      this.businessProductsService
+        .isActive(businessId, BusinessProductType.CARTERA_COBRO)
+        .catch(() => false),
+    ]);
+
+    const tracksBatches = Boolean(business?.tracksBatches);
+    const sharedCatalogEnabled = Boolean((business as any)?.organization?.sharedCatalogEnabled);
+    const exposeReservedStock = Boolean(business?.twoStepSaleEnabled || isPreventaActive);
+    const saleUnits = resolveSaleUnitsForBusiness({
+      industryCode: business?.industry?.code,
+      industryName: business?.industry?.name,
+      businessType: business?.type,
+      posVertical: business?.posVertical,
+    });
+
+    // 458a: Consulta única y liviana de marcas de cambio sobre TODAS las tablas del snapshot
+    // (sin filtrar isActive ni balance > 0 para cubrir desactivaciones y liquidaciones).
+    const markRows = await this.prisma.$queryRaw<
+      Array<{
+        productsMax: Date | null;
+        categoriesMax: Date | null;
+        presentationsMax: Date | null;
+        componentsMax: Date | null;
+        fieldsMax: Date | null;
+        fieldOptionsMax: Date | null;
+        subsMax: Date | null;
+        batchesMax: Date | null;
+        customersMax: Date | null;
+        creditsMax: Date | null;
+        expenseCatsMax: Date | null;
+      }>
+    >`
+      SELECT
+        (SELECT MAX("updatedAt") FROM "pos_products" WHERE "businessId" = ${businessId}) AS "productsMax",
+        (SELECT MAX("createdAt") FROM "pos_categories" WHERE "businessId" = ${businessId}) AS "categoriesMax",
+        (SELECT MAX("updatedAt") FROM "pos_product_presentations" WHERE "businessId" = ${businessId}) AS "presentationsMax",
+        (SELECT MAX("updatedAt") FROM "pos_product_components" WHERE "businessId" = ${businessId}) AS "componentsMax",
+        (SELECT MAX("updatedAt") FROM "product_field_definitions" WHERE "businessId" = ${businessId}) AS "fieldsMax",
+        (SELECT MAX("updatedAt") FROM "pos_product_field_options" WHERE "businessId" = ${businessId}) AS "fieldOptionsMax",
+        (SELECT MAX("updatedAt") FROM "business_product_subscriptions"
+          WHERE "businessId" = ${businessId} AND "productType" IN ('CARTERA_COBRO', 'PREVENTA')) AS "subsMax",
+        CASE WHEN ${tracksBatches} THEN (SELECT MAX("updatedAt") FROM "pos_product_batches" WHERE "businessId" = ${businessId}) ELSE NULL END AS "batchesMax",
+        CASE WHEN ${hasCartera} THEN (SELECT MAX("updatedAt") FROM "customers" WHERE "businessId" = ${businessId}) ELSE NULL END AS "customersMax",
+        CASE WHEN ${hasCartera} THEN (SELECT MAX("updatedAt") FROM "pos_credit_accounts" WHERE "businessId" = ${businessId}) ELSE NULL END AS "creditsMax",
+        CASE WHEN ${hasCartera} THEN (SELECT MAX("updatedAt") FROM "pos_expense_categories" WHERE "businessId" = ${businessId}) ELSE NULL END AS "expenseCatsMax";
+    `;
+
+    const marks = markRows?.[0];
+    const markCandidates: Array<Date | null | undefined> = [
+      business?.catalogUpdatedAt,
+      (business as any)?.organization?.updatedAt,
+      marks?.productsMax,
+      marks?.categoriesMax,
+      marks?.presentationsMax,
+      marks?.componentsMax,
+      marks?.fieldsMax,
+      marks?.fieldOptionsMax,
+      marks?.subsMax,
+      tracksBatches ? marks?.batchesMax : null,
+      tracksBatches ? todayManaguaStartUtc : null,
+      hasCartera ? marks?.customersMax : null,
+      hasCartera ? marks?.creditsMax : null,
+      hasCartera ? marks?.expenseCatsMax : null,
+    ];
+
+    let latestUpdateMs = 0;
+    for (const candidate of markCandidates) {
+      if (!candidate) continue;
+      const ms = candidate instanceof Date ? candidate.getTime() : new Date(candidate).getTime();
+      if (Number.isFinite(ms) && ms > latestUpdateMs) {
+        latestUpdateMs = ms;
+      }
+    }
+
+    // Margen de 30 s por transacciones que confirman tarde:
+    // - Si el último cambio ocurrió hace < 30 s, nunca cortocircuitar y acotar snapshotVersion
+    //   a (now - 30 s) para garantizar que la siguiente lectura capture cualquier transacción tardía.
+    // - En régimen estable (último cambio hace >= 30 s), snapshotVersion sale exactamente de latestUpdateMs.
+    const safeCutoffMs = nowMs - LATE_COMMIT_MARGIN_MS;
+    const effectiveSnapshotMs =
+      latestUpdateMs > safeCutoffMs ? Math.max(0, safeCutoffMs) : latestUpdateMs;
+    const finalSnapshotVersion = new Date(effectiveSnapshotMs).toISOString();
+
+    const parsedSinceMs = since ? new Date(since).getTime() : NaN;
+    const hasValidSince = Number.isFinite(parsedSinceMs);
+    const isSafeFromLateCommits = latestUpdateMs === 0 || latestUpdateMs <= safeCutoffMs;
+    const sinceCoversMarks =
+      hasValidSince &&
+      (parsedSinceMs === latestUpdateMs ||
+        parsedSinceMs - LATE_COMMIT_MARGIN_MS >= latestUpdateMs);
+
+    const commonHeader = {
+      snapshotVersion: finalSnapshotVersion,
+      businessId,
+      hasCartera,
+      saleUnits,
+      wholesale_enabled: business?.wholesaleEnabled ?? false,
+      wholesaleEnabled: business?.wholesaleEnabled ?? false,
+      tracks_batches: tracksBatches,
+      tracksBatches,
+      shared_catalog_enabled: sharedCatalogEnabled,
+      sharedCatalogEnabled,
+      use_list_price: business?.useListPrice ?? false,
+      useListPrice: business?.useListPrice ?? false,
+      default_markup_pct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
+      defaultMarkupPct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
+      auto_update_price_on_purchase: business?.autoUpdatePriceOnPurchase ?? false,
+      autoUpdatePriceOnPurchase: business?.autoUpdatePriceOnPurchase ?? false,
+      two_step_sale_enabled: business?.twoStepSaleEnabled ?? false,
+      twoStepSaleEnabled: business?.twoStepSaleEnabled ?? false,
+      two_step_ticket_ttl_hours: business?.twoStepTicketTtlHours ?? 4,
+      twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
+      distributor_features_enabled: Boolean((business as any)?.distributorFeaturesEnabled),
+      distributorFeaturesEnabled: Boolean((business as any)?.distributorFeaturesEnabled),
+      warranties_enabled: Boolean((business as any)?.warrantiesEnabled),
+      warrantiesEnabled: Boolean((business as any)?.warrantiesEnabled),
+      warranty_replacement_policy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warrantyReplacementPolicy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
+      warranty_max_replacements_per_unit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
+      warrantyMaxReplacementsPerUnit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
+      warranty_limit_action: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+      warrantyLimitAction: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+    };
+
+    if (hasValidSince && isSafeFromLateCommits && sinceCoversMarks) {
+      return {
+        notModified: true,
+        ...commonHeader,
+      };
+    }
+
+    // Solo cuando hay cambios (o sin since / dentro del margen de 30 s) se cargan las consultas completas
+    const [categories, products, activeFieldsWithOptions, soldAggs] = await Promise.all([
       this.prisma.category.findMany({
         where: { businessId, isActive: true },
         orderBy: { name: "asc" },
@@ -1446,27 +1627,6 @@ export class OfflineService {
         },
         orderBy: { name: "asc" },
       }),
-      this.prisma.business.findUnique({
-        where: { id: businessId },
-        select: {
-          type: true,
-          posVertical: true,
-          industry: { select: { code: true, name: true } },
-          wholesaleEnabled: true,
-          tracksBatches: true,
-          useListPrice: true,
-          defaultMarkupPct: true,
-          autoUpdatePriceOnPurchase: true,
-          twoStepSaleEnabled: true,
-          twoStepTicketTtlHours: true,
-          distributorFeaturesEnabled: true,
-          warrantiesEnabled: true,
-          warrantyReplacementPolicy: true,
-          warrantyMaxReplacementsPerUnit: true,
-          warrantyLimitAction: true,
-          organization: { select: { sharedCatalogEnabled: true } },
-        },
-      }),
       this.prisma.productFieldDefinition.findMany({
         where: {
           businessId,
@@ -1479,10 +1639,6 @@ export class OfflineService {
           },
         },
         orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
-      }),
-      this.prisma.productPresentation.aggregate({
-        where: { businessId },
-        _max: { updatedAt: true },
       }),
       this.prisma.$queryRaw<Array<{ productId: string; soldQty30d: number }>>`
         SELECT
@@ -1511,16 +1667,11 @@ export class OfflineService {
       (f) => f.dataType === ProductFieldDataType.LIST,
     );
 
-    let batchMap = new Map<
+    const batchMap = new Map<
       string,
       { activeBatchCount: number; nextExpiryDate: string | null; validBatchesStock: number }
     >();
-    let latestBatchUpdate: Date | null = null;
-    if (business?.tracksBatches) {
-      const todayManaguaYmd = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'America/Managua',
-      }).format(new Date());
-
+    if (tracksBatches) {
       const batchAggs: any[] = await this.prisma.$queryRaw`
         SELECT
           b."productId",
@@ -1535,8 +1686,7 @@ export class OfflineService {
               END
             ),
             0
-          )::numeric AS "validBatchesStock",
-          MAX(b."updatedAt") AS "latestUpdatedAt"
+          )::numeric AS "validBatchesStock"
         FROM pos_product_batches b
         WHERE b."businessId" = ${businessId} AND b."quantity" > 0
         GROUP BY b."productId";
@@ -1548,33 +1698,7 @@ export class OfflineService {
           nextExpiryDate: row.nextExpiryDate ? new Date(row.nextExpiryDate).toISOString().split('T')[0] : null,
           validBatchesStock: validStock,
         });
-        if (row.latestUpdatedAt) {
-          const dt = new Date(row.latestUpdatedAt);
-          if (!isNaN(dt.getTime()) && (!latestBatchUpdate || dt > latestBatchUpdate)) {
-            latestBatchUpdate = dt;
-          }
-        }
       }
-    }
-
-    let latestUpdate = new Date(0);
-    if (latestBatchUpdate && latestBatchUpdate > latestUpdate) {
-      latestUpdate = latestBatchUpdate;
-    }
-    for (const p of products) {
-      if (p.updatedAt > latestUpdate) latestUpdate = p.updatedAt;
-    }
-    for (const c of categories) {
-      if (c.createdAt > latestUpdate) latestUpdate = c.createdAt;
-    }
-    for (const f of activeFieldsWithOptions) {
-      if (f.updatedAt > latestUpdate) latestUpdate = f.updatedAt;
-      for (const opt of f.fieldOptions) {
-        if (opt.updatedAt > latestUpdate) latestUpdate = opt.updatedAt;
-      }
-    }
-    if (presentationAgg?._max?.updatedAt && presentationAgg._max.updatedAt > latestUpdate) {
-      latestUpdate = presentationAgg._max.updatedAt;
     }
 
     const fieldOptions = listFieldsWithOptions.flatMap((f) =>
@@ -1618,26 +1742,8 @@ export class OfflineService {
             : [],
     }));
 
-    const snapshotVersion = latestUpdate.toISOString();
-    const saleUnits = resolveSaleUnitsForBusiness({
-      industryCode: business?.industry?.code,
-      industryName: business?.industry?.name,
-      businessType: business?.type,
-      posVertical: business?.posVertical,
-    });
-
-    const [isPreventaActive, hasCartera] = await Promise.all([
-      this.businessProductsService
-        .isActive(businessId, BusinessProductType.PREVENTA)
-        .catch(() => false),
-      this.businessProductsService
-        .isActive(businessId, BusinessProductType.CARTERA_COBRO)
-        .catch(() => false),
-    ]);
-    const exposeReservedStock = Boolean(business?.twoStepSaleEnabled || isPreventaActive);
-
     // 336a: Con CARTERA_COBRO activo, incluir clientes (con saldo/límite/bloqueo/updatedAt),
-    // cuentas de crédito abiertas y categorías de gasto, participando en latestUpdate para modo incremental.
+    // cuentas de crédito abiertas y categorías de gasto.
     let snapshotCustomers: Array<Record<string, any>> | undefined;
     let snapshotOpenCreditAccounts: Array<Record<string, any>> | undefined;
     let snapshotExpenseCategories: Array<Record<string, any>> | undefined;
@@ -1702,14 +1808,6 @@ export class OfflineService {
           acc.customerId,
           Math.round((cur + Number(acc.balance || 0)) * 100) / 100,
         );
-        if (acc.updatedAt > latestUpdate) latestUpdate = acc.updatedAt;
-      }
-
-      for (const c of rawCustomers) {
-        if (c.updatedAt > latestUpdate) latestUpdate = c.updatedAt;
-      }
-      for (const ec of rawExpenseCategories) {
-        if (ec.updatedAt > latestUpdate) latestUpdate = ec.updatedAt;
       }
 
       snapshotCustomers = rawCustomers.map((c) => ({
@@ -1750,77 +1848,9 @@ export class OfflineService {
       }));
     }
 
-    const sharedCatalogEnabled = Boolean((business as any)?.organization?.sharedCatalogEnabled);
-    const finalSnapshotVersion = latestUpdate.toISOString();
-
-    if (since && new Date(since).getTime() >= latestUpdate.getTime()) {
-      return {
-        notModified: true,
-        snapshotVersion: finalSnapshotVersion,
-        businessId,
-        hasCartera,
-        saleUnits,
-        wholesale_enabled: business?.wholesaleEnabled ?? false,
-        wholesaleEnabled: business?.wholesaleEnabled ?? false,
-        tracks_batches: business?.tracksBatches ?? false,
-        tracksBatches: business?.tracksBatches ?? false,
-        shared_catalog_enabled: sharedCatalogEnabled,
-        sharedCatalogEnabled,
-        use_list_price: business?.useListPrice ?? false,
-        useListPrice: business?.useListPrice ?? false,
-        default_markup_pct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
-        defaultMarkupPct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
-        auto_update_price_on_purchase: business?.autoUpdatePriceOnPurchase ?? false,
-        autoUpdatePriceOnPurchase: business?.autoUpdatePriceOnPurchase ?? false,
-        two_step_sale_enabled: business?.twoStepSaleEnabled ?? false,
-        twoStepSaleEnabled: business?.twoStepSaleEnabled ?? false,
-        two_step_ticket_ttl_hours: business?.twoStepTicketTtlHours ?? 4,
-        twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
-        distributor_features_enabled: Boolean((business as any)?.distributorFeaturesEnabled),
-        distributorFeaturesEnabled: Boolean((business as any)?.distributorFeaturesEnabled),
-        warranties_enabled: Boolean((business as any)?.warrantiesEnabled),
-        warrantiesEnabled: Boolean((business as any)?.warrantiesEnabled),
-        warranty_replacement_policy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
-        warrantyReplacementPolicy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
-        warranty_max_replacements_per_unit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
-        warrantyMaxReplacementsPerUnit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
-        warranty_limit_action: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
-        warrantyLimitAction: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
-      };
-    }
-
     return {
       notModified: false,
-      snapshotVersion: finalSnapshotVersion,
-      businessId,
-      hasCartera,
-      saleUnits,
-      wholesale_enabled: business?.wholesaleEnabled ?? false,
-      wholesaleEnabled: business?.wholesaleEnabled ?? false,
-      tracks_batches: business?.tracksBatches ?? false,
-      tracksBatches: business?.tracksBatches ?? false,
-      shared_catalog_enabled: sharedCatalogEnabled,
-      sharedCatalogEnabled,
-      use_list_price: business?.useListPrice ?? false,
-      useListPrice: business?.useListPrice ?? false,
-      default_markup_pct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
-      defaultMarkupPct: business?.defaultMarkupPct != null ? Number(business.defaultMarkupPct) : null,
-      auto_update_price_on_purchase: business?.autoUpdatePriceOnPurchase ?? false,
-      autoUpdatePriceOnPurchase: business?.autoUpdatePriceOnPurchase ?? false,
-      two_step_sale_enabled: business?.twoStepSaleEnabled ?? false,
-      twoStepSaleEnabled: business?.twoStepSaleEnabled ?? false,
-      two_step_ticket_ttl_hours: business?.twoStepTicketTtlHours ?? 4,
-      twoStepTicketTtlHours: business?.twoStepTicketTtlHours ?? 4,
-      distributor_features_enabled: Boolean((business as any)?.distributorFeaturesEnabled),
-      distributorFeaturesEnabled: Boolean((business as any)?.distributorFeaturesEnabled),
-      warranties_enabled: Boolean((business as any)?.warrantiesEnabled),
-      warrantiesEnabled: Boolean((business as any)?.warrantiesEnabled),
-      warranty_replacement_policy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
-      warrantyReplacementPolicy: (business as any)?.warrantyReplacementPolicy || 'CONTINUE_ORIGINAL',
-      warranty_max_replacements_per_unit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
-      warrantyMaxReplacementsPerUnit: (business as any)?.warrantyMaxReplacementsPerUnit ?? null,
-      warranty_limit_action: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
-      warrantyLimitAction: (business as any)?.warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
+      ...commonHeader,
       categories,
       ...(hasCartera
         ? {

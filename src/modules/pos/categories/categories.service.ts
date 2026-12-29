@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { touchBusinessCatalogVersion } from '../../../common/utils/catalog-version.util';
 import { SharedCatalogService } from '../shared-catalog/shared-catalog.service';
 import {
   formatWarrantyDurationLabel,
@@ -196,6 +197,7 @@ export class CategoriesService {
       },
     });
     await this.sharedCatalogService.replicateCategoryUpsert(businessId, created.id);
+    await touchBusinessCatalogVersion(this.prisma, businessId).catch(() => {});
     return this.prisma.category.findUnique({ where: { id: created.id } });
   }
 
@@ -274,6 +276,7 @@ export class CategoriesService {
     if (dto.isActive !== false) {
       await this.sharedCatalogService.replicateCategoryUpsert(businessId, updated.id);
     }
+    await touchBusinessCatalogVersion(this.prisma, businessId).catch(() => {});
     return updated;
   }
 
@@ -299,6 +302,7 @@ export class CategoriesService {
         }),
       ),
     );
+    await touchBusinessCatalogVersion(this.prisma, businessId).catch(() => {});
 
     return this.findAll(businessId);
   }
@@ -384,6 +388,7 @@ export class CategoriesService {
 
     this.logger.log('[remove] deleting category id=' + id + ' businessId=' + businessId);
     await this.prisma.category.delete({ where: { id } });
+    await touchBusinessCatalogVersion(this.prisma, businessId).catch(() => {});
 
     return { deleted: true, id };
   }

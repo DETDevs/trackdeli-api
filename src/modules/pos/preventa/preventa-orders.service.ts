@@ -740,7 +740,8 @@ export class PreventaOrdersService {
             if (addBase > 0) {
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = "reservedStock" + ${addBase}
+                SET "reservedStock" = "reservedStock" + ${addBase},
+                    "updatedAt" = NOW()
                 WHERE id = ${pid} AND "businessId" = ${businessId}
               `;
             }
@@ -1153,7 +1154,8 @@ export class PreventaOrdersService {
             if (delta !== 0) {
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta})
+                SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta}),
+                    "updatedAt" = NOW()
                 WHERE id = ${pid} AND "businessId" = ${businessId}
               `;
             }
@@ -1345,7 +1347,8 @@ export class PreventaOrdersService {
           if (dec > 0) {
             await tx.$executeRaw`
               UPDATE "pos_products"
-              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                  "updatedAt" = NOW()
               WHERE id = ${pid} AND "businessId" = ${businessId}
             `;
           }
@@ -1756,7 +1759,8 @@ export class PreventaOrdersService {
           if (delta !== 0) {
             await tx.$executeRaw`
               UPDATE "pos_products"
-              SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta})
+              SET "reservedStock" = GREATEST(0, "reservedStock" + ${delta}),
+                  "updatedAt" = NOW()
               WHERE id = ${pid} AND "businessId" = ${businessId}
             `;
           }
@@ -2598,7 +2602,8 @@ export class PreventaOrdersService {
             if (dec > 0) {
               await tx.$executeRaw`
                 UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                    "updatedAt" = NOW()
                 WHERE id = ${pid} AND "businessId" = ${businessId}
               `;
             }
@@ -2889,7 +2894,8 @@ export class PreventaOrdersService {
           if (dec > 0) {
             await tx.$executeRaw`
               UPDATE "pos_products"
-              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec})
+              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                  "updatedAt" = NOW()
               WHERE id = ${pid} AND "businessId" = ${businessId}
             `;
           }

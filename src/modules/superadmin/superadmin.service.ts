@@ -7,6 +7,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { invalidateProductFieldsCache } from '../pos/product-fields/product-fields.service';
 import { UploadService } from '../upload/upload.service';
 import { CreateBusinessSuperAdminDto } from './dto/create-business-superadmin.dto';
 import { OrdersMetricsQueryDto } from './dto/orders-metrics-query.dto';
@@ -3460,6 +3461,7 @@ export class SuperAdminService {
             remainingSlots--;
           }
         }
+        invalidateProductFieldsCache(id);
       } else {
         // Si se quita la industria, se podría opcionalmente resetear usesVariants/tracksBatches
         // pero por ahora lo dejamos intacto.
@@ -3530,6 +3532,23 @@ export class SuperAdminService {
         }),
         ...(dto.warrantyLimitAction !== undefined && {
           warrantyLimitAction: dto.warrantyLimitAction,
+        }),
+        ...((dto.type !== undefined ||
+          dto.industryId !== undefined ||
+          updatePosVertical !== undefined ||
+          targetIndustry !== null ||
+          dto.tracksBatches !== undefined ||
+          dto.useListPrice !== undefined ||
+          dto.defaultMarkupPct !== undefined ||
+          dto.autoUpdatePriceOnPurchase !== undefined ||
+          dto.twoStepSaleEnabled !== undefined ||
+          dto.twoStepTicketTtlHours !== undefined ||
+          dto.distributorFeaturesEnabled !== undefined ||
+          dto.warrantiesEnabled !== undefined ||
+          dto.warrantyReplacementPolicy !== undefined ||
+          dto.warrantyMaxReplacementsPerUnit !== undefined ||
+          dto.warrantyLimitAction !== undefined) && {
+          catalogUpdatedAt: new Date(),
         }),
         ...(dto.aiInvoiceScanEnabled !== undefined && {
           aiInvoiceScanEnabled: dto.aiInvoiceScanEnabled,

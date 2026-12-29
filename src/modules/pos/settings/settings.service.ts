@@ -172,6 +172,7 @@ export class SettingsService {
     }
 
     if (Object.keys(dataToUpdate).length > 0) {
+      dataToUpdate.catalogUpdatedAt = new Date();
       if (dataToUpdate.posVertical !== undefined) {
         await this.prisma.$transaction(async (tx) => {
           await tx.business.update({
@@ -302,7 +303,10 @@ export class SettingsService {
 
     const updated = await this.prisma.business.update({
       where: { id: businessId },
-      data: { wholesaleEnabled: available ? targetEnabled : false },
+      data: {
+        wholesaleEnabled: available ? targetEnabled : false,
+        catalogUpdatedAt: new Date(),
+      },
       select: { wholesaleEnabled: true },
     });
 

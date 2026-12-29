@@ -7,6 +7,7 @@ import {
 import { Prisma, UserRole } from '@prisma/client';
 import * as crypto from 'node:crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { touchOrganizationCatalogVersion } from '../../../common/utils/catalog-version.util';
 import { AuditService } from '../audit/audit.service';
 
 export interface SharedCatalogConflict {
@@ -171,6 +172,7 @@ export class SharedCatalogService {
           where: { id: organizationId },
           data: { sharedCatalogEnabled: true },
         });
+        await touchOrganizationCatalogVersion(this.prisma, organizationId).catch(() => {});
       }
       return {
         dryRun,
@@ -777,6 +779,7 @@ export class SharedCatalogService {
       where: { id: organizationId },
       data: { sharedCatalogEnabled: true },
     });
+    await touchOrganizationCatalogVersion(this.prisma, organizationId).catch(() => {});
 
     await this.auditService.record({
       businessId: branchIds[0] || organizationId,
@@ -2264,6 +2267,7 @@ export class SharedCatalogService {
         where: { id: organizationId },
         data: { sharedCatalogEnabled: true },
       });
+      await touchOrganizationCatalogVersion(tx, organizationId);
     }
 
     const [sourceCategories, sourceProducts] = await Promise.all([

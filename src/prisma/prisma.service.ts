@@ -2510,6 +2510,7 @@ WHERE a."customerId" = c."id"
       await this.ensureSupplierReturnsSchema();
       await this.ensurePreorderReceiptLinksConstraintSchema();
       await this.ensurePurchaseFinancialsSchema();
+      await this.ensurePerformanceAndSnapshotSchema();
       await this.ensureTaxConfigurationBackfilled();
       await this.ensurePosPoliciesBackfilled();
       await this.ensurePosPaymentsBackfilled();
@@ -11086,6 +11087,77 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 452a - Columnas financieras de compras (pos_purchases y pos_purchase_items) sincronizadas.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 458a - Optimización de consumo (Railway/Postgres):
+   * - Columna nullable businesses.catalogUpdatedAt para sellar borrados físicos y cambios de configuración/módulos.
+   * - Índices aditivos e idempotentes en tablas de mayor tráfico (/catalog-snapshot, /cash-register/current,
+   *   cron de despachos y guard móvil).
+   * DDL idempotente con withAdvisoryLock(340042).
+   */
+  private async ensurePerformanceAndSnapshotSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340042,
+      'ensurePerformanceAndSnapshotSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "catalogUpdatedAt" TIMESTAMP(3);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_sales_cashRegisterId_createdAt_idx"
+          ON "pos_sales"("cashRegisterId", "createdAt" DESC)
+          WHERE "cashRegisterId" IS NOT NULL;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_cash_movements_cashRegisterId_idx"
+          ON "pos_cash_movements"("cashRegisterId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "order_dispatches_sent_timeout_idx"
+          ON "order_dispatches"("timeoutAt")
+          WHERE "status" = 'SENT';
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_products_businessId_updatedAt_idx"
+          ON "pos_products"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_products_businessId_isActive_isVariantParent_idx"
+          ON "pos_products"("businessId", "isActive", "isVariantParent");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_product_batches_businessId_updatedAt_idx"
+          ON "pos_product_batches"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_credit_accounts_businessId_updatedAt_idx"
+          ON "pos_credit_accounts"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "customers_businessId_updatedAt_idx"
+          ON "customers"("businessId", "updatedAt" DESC);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_devices_deviceId_idx"
+          ON "pos_devices"("deviceId");
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 458a - businesses.catalogUpdatedAt e índices de rendimiento sincronizados.',
         );
       },
     );

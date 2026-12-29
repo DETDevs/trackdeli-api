@@ -206,7 +206,9 @@ export class DispatchService {
     }, timeoutMinutes * 60 * 1000);
   }
 
-  @Cron('*/30 * * * * *')
+  // 458a: El timeout normal corre por setTimeout en memoria; este cron es respaldo ante reinicios.
+  // Corre cada 2 minutos usando índice parcial order_dispatches_sent_timeout_idx y sin incluir orders.
+  @Cron('0 */2 * * * *')
   async reconcileExpiredDispatches(): Promise<void> {
     try {
       const expiredDispatches = await this.prisma.orderDispatch.findMany({
@@ -214,7 +216,11 @@ export class DispatchService {
           status: DispatchStatus.SENT,
           timeoutAt: { lte: new Date() },
         },
-        include: { order: true },
+        select: {
+          orderId: true,
+          riderId: true,
+          attempt: true,
+        },
       });
 
       if (expiredDispatches.length > 0) {

@@ -14,6 +14,27 @@ import { ProductFieldDataType } from '@prisma/client';
 
 export const MAX_ACTIVE_PRODUCT_FIELDS = 15;
 
+const PRODUCT_FIELDS_CACHE_TTL_MS = 60 * 1000; // 60 s
+const PRODUCT_FIELDS_CACHE_MAX_ENTRIES = 2_000;
+
+interface ProductFieldsCacheEntry {
+  expiresAt: number;
+  data: any[];
+}
+
+const productFieldsCache = new Map<string, ProductFieldsCacheEntry>();
+
+/**
+ * 458a — Invalida la caché corta de /pos/product-fields para un negocio
+ * (llamable tanto desde ProductFieldsService como desde ProductsService,
+ * ProductsImportService y SuperAdminService al crear campos/opciones al vuelo).
+ */
+export function invalidateProductFieldsCache(businessId: string | null | undefined): void {
+  if (!businessId) return;
+  productFieldsCache.delete(`${businessId}:0`);
+  productFieldsCache.delete(`${businessId}:1`);
+}
+
 export const SHOW_ON_CARD_ALLOWED_TYPES = new Set<ProductFieldDataType>([
   ProductFieldDataType.LIST,
   ProductFieldDataType.SELECT,
@@ -72,6 +93,13 @@ export class ProductFieldsService {
   }
 
   async findAll(businessId: string, onlyActive: boolean = false) {
+    const cacheKey = `${businessId}:${onlyActive ? '1' : '0'}`;
+    const nowMs = Date.now();
+    const cached = productFieldsCache.get(cacheKey);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.data;
+    }
+
     const fields = await this.prisma.productFieldDefinition.findMany({
       where: {
         businessId,
@@ -84,7 +112,29 @@ export class ProductFieldsService {
       },
       orderBy: [{ order: 'asc' }, { createdAt: 'asc' }],
     });
-    return fields.map((f) => formatProductFieldDefinition(f));
+    const formatted = fields.map((f) => formatProductFieldDefinition(f));
+
+    if (productFieldsCache.size >= PRODUCT_FIELDS_CACHE_MAX_ENTRIES) {
+      for (const [k, entry] of productFieldsCache.entries()) {
+        if (entry.expiresAt <= nowMs) {
+          productFieldsCache.delete(k);
+        }
+      }
+      if (productFieldsCache.size >= PRODUCT_FIELDS_CACHE_MAX_ENTRIES) {
+        const toDrop = Math.floor(PRODUCT_FIELDS_CACHE_MAX_ENTRIES * 0.25);
+        let dropped = 0;
+        for (const k of productFieldsCache.keys()) {
+          productFieldsCache.delete(k);
+          if (++dropped >= toDrop) break;
+        }
+      }
+    }
+
+    productFieldsCache.set(cacheKey, {
+      expiresAt: nowMs + PRODUCT_FIELDS_CACHE_TTL_MS,
+      data: formatted,
+    });
+    return formatted;
   }
 
   async findOne(businessId: string, id: string) {
@@ -189,6 +239,7 @@ export class ProductFieldsService {
       });
     });
 
+    invalidateProductFieldsCache(businessId);
     return formatProductFieldDefinition(created);
   }
 
@@ -275,6 +326,7 @@ export class ProductFieldsService {
       await this.migrateExistingTextValuesToOptions(businessId, id);
     }
 
+    invalidateProductFieldsCache(businessId);
     return formatProductFieldDefinition(updated);
   }
 
@@ -290,6 +342,7 @@ export class ProductFieldsService {
         },
       },
     });
+    invalidateProductFieldsCache(businessId);
     return formatProductFieldDefinition(updated);
   }
 
@@ -318,6 +371,7 @@ export class ProductFieldsService {
         },
       },
     });
+    invalidateProductFieldsCache(businessId);
     return formatProductFieldDefinition(updated);
   }
 
@@ -343,6 +397,7 @@ export class ProductFieldsService {
       ),
     );
 
+    invalidateProductFieldsCache(businessId);
     return this.findAll(businessId);
   }
 
@@ -395,7 +450,7 @@ export class ProductFieldsService {
         );
       }
       // Reactivar opción existente que estaba inactiva
-      return this.prisma.productFieldOption.update({
+      const reactivated = await this.prisma.productFieldOption.update({
         where: { id: existing.id },
         data: {
           label,
@@ -403,6 +458,8 @@ export class ProductFieldsService {
           sortOrder: dto.sortOrder !== undefined ? dto.sortOrder : existing.sortOrder,
         },
       });
+      invalidateProductFieldsCache(businessId);
+      return reactivated;
     }
 
     let sortOrder = dto.sortOrder;
@@ -415,7 +472,7 @@ export class ProductFieldsService {
       sortOrder = (last?.sortOrder ?? -1) + 1;
     }
 
-    return this.prisma.productFieldOption.create({
+    const createdOption = await this.prisma.productFieldOption.create({
       data: {
         businessId,
         fieldDefinitionId: fieldId,
@@ -425,6 +482,8 @@ export class ProductFieldsService {
         isActive: true,
       },
     });
+    invalidateProductFieldsCache(businessId);
+    return createdOption;
   }
 
   async updateOption(businessId: string, fieldId: string, optionId: string, dto: UpdateFieldOptionDto) {
@@ -467,7 +526,7 @@ export class ProductFieldsService {
       }
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const updatedOption = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.productFieldOption.update({
         where: { id: optionId },
         data: {
@@ -506,6 +565,8 @@ export class ProductFieldsService {
 
       return updated;
     });
+    invalidateProductFieldsCache(businessId);
+    return updatedOption;
   }
 
   async deactivateOption(businessId: string, fieldId: string, optionId: string) {
@@ -548,7 +609,7 @@ export class ProductFieldsService {
       });
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const deletedOption = await this.prisma.$transaction(async (tx) => {
       const deleted = await tx.productFieldOption.delete({
         where: { id: optionId },
       });
@@ -561,6 +622,8 @@ export class ProductFieldsService {
 
       return deleted;
     });
+    invalidateProductFieldsCache(businessId);
+    return deletedOption;
   }
 
   async mergeOptions(
@@ -591,7 +654,7 @@ export class ProductFieldsService {
       throw new NotFoundException(`Opción de destino con ID '${targetOptionId}' no encontrada`);
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const mergeRes = await this.prisma.$transaction(async (tx) => {
       // 1. Actualizar atributos e ID en todos los productos que usen la opción origen
       const affectedProducts = await tx.$executeRawUnsafe(
         `UPDATE "pos_products"
@@ -642,6 +705,8 @@ export class ProductFieldsService {
         affectedProducts: Number(affectedProducts),
       };
     });
+    invalidateProductFieldsCache(businessId);
+    return mergeRes;
   }
 
   async reorderOptions(businessId: string, fieldId: string, optionIds: string[]) {
@@ -668,6 +733,7 @@ export class ProductFieldsService {
       ),
     );
 
+    invalidateProductFieldsCache(businessId);
     return this.findOptions(businessId, fieldId);
   }
 
@@ -747,6 +813,7 @@ export class ProductFieldsService {
       }
     }
 
+    invalidateProductFieldsCache(businessId);
     return {
       businessId,
       industry: business.industry.name,
@@ -848,7 +915,8 @@ export class ProductFieldsService {
                ),
                ARRAY[$3],
                to_jsonb($4::text)
-             )
+             ),
+             "updatedAt" = NOW()
              WHERE "id" = $5;`,
             field.key,
             bestLabel,
@@ -868,6 +936,8 @@ export class ProductFieldsService {
         productsMigrated: prodsWithVal.length,
       });
     }
+
+    invalidateProductFieldsCache(businessId);
 
     return {
       businessId,
