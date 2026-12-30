@@ -486,6 +486,17 @@ export class CobrosExpensesService {
           throw new BadRequestException('Este gasto ya se encuentra anulado.');
         }
 
+        // 474a: Un gasto nacido de un egreso no se anula desde Gastos
+        if ((existing as any).disbursementId) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'COBROS_EXPENSE_FROM_DISBURSEMENT',
+            message:
+              'Este gasto nació de un egreso. Anulalo desde el módulo de Egresos y retenciones.',
+          });
+        }
+
         const voided = await tx.cobrosExpense.update({
           where: { id: existing.id },
           data: {

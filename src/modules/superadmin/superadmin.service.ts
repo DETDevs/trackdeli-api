@@ -587,6 +587,7 @@ export class SuperAdminService {
         warrantyLimitAction: (b as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
         aiInvoiceScanEnabled: Boolean((b as any).aiInvoiceScanEnabled),
         cobrosMultiUnitEnabled: Boolean((b as any).cobrosMultiUnitEnabled),
+        cobrosDisbursementsEnabled: Boolean((b as any).cobrosDisbursementsEnabled),
         userPermissionsEnabled: Boolean((b as any).userPermissionsEnabled),
         warehousesEnabled: Boolean((b as any).warehousesEnabled),
         aiInvoiceScanDailyLimit: Number((b as any).aiInvoiceScanDailyLimit ?? 30),
@@ -1791,6 +1792,7 @@ export class SuperAdminService {
       warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
       cobrosMultiUnitEnabled: Boolean((business as any).cobrosMultiUnitEnabled),
+      cobrosDisbursementsEnabled: Boolean((business as any).cobrosDisbursementsEnabled),
       userPermissionsEnabled: Boolean((business as any).userPermissionsEnabled),
       warehousesEnabled: Boolean((business as any).warehousesEnabled),
       aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
@@ -3519,6 +3521,11 @@ export class SuperAdminService {
       dto.cobrosMultiUnitEnabled !== undefined &&
       dto.cobrosMultiUnitEnabled !== previousCobrosMultiUnit;
 
+    const previousCobrosDisbursements = Boolean((business as any).cobrosDisbursementsEnabled);
+    const cobrosDisbursementsChanged =
+      dto.cobrosDisbursementsEnabled !== undefined &&
+      dto.cobrosDisbursementsEnabled !== previousCobrosDisbursements;
+
     const previousWarehousesEnabled = Boolean((business as any).warehousesEnabled);
     const warehousesEnabledChanged =
       dto.warehousesEnabled !== undefined &&
@@ -3595,6 +3602,9 @@ export class SuperAdminService {
         ...(dto.cobrosMultiUnitEnabled !== undefined && {
           cobrosMultiUnitEnabled: dto.cobrosMultiUnitEnabled,
         }),
+        ...(dto.cobrosDisbursementsEnabled !== undefined && {
+          cobrosDisbursementsEnabled: dto.cobrosDisbursementsEnabled,
+        }),
         ...(dto.userPermissionsEnabled !== undefined && {
           userPermissionsEnabled: dto.userPermissionsEnabled,
         }),
@@ -3627,7 +3637,7 @@ export class SuperAdminService {
     };
 
     const updated =
-      cobrosMultiUnitChanged || warehousesEnabledChanged
+      cobrosMultiUnitChanged || cobrosDisbursementsChanged || warehousesEnabledChanged
         ? await this.prisma.$transaction(async (tx) => {
             if (cobrosMultiUnitChanged && dto.cobrosMultiUnitEnabled === false) {
               await this.cobrosUnitsService.assertCanDeactivateMultiUnitInTx(tx, id);
@@ -3691,6 +3701,24 @@ export class SuperAdminService {
                   reason: dto.cobrosMultiUnitEnabled
                     ? 'Activación de múltiples unidades de cobro (NEXOL Cobros)'
                     : 'Desactivación de múltiples unidades de cobro (NEXOL Cobros)',
+                },
+                tx,
+              );
+            }
+            if (cobrosDisbursementsChanged) {
+              await this.auditService.record(
+                {
+                  businessId: id,
+                  userId: performedBy || 'system-superadmin',
+                  userRole: UserRole.SUPERADMIN,
+                  action: 'BUSINESS_COBROS_DISBURSEMENTS_CHANGED',
+                  entityType: 'Business',
+                  entityId: id,
+                  before: { cobrosDisbursementsEnabled: previousCobrosDisbursements },
+                  after: { cobrosDisbursementsEnabled: dto.cobrosDisbursementsEnabled },
+                  reason: dto.cobrosDisbursementsEnabled
+                    ? 'Activación de Egresos y retenciones (NEXOL Cobros)'
+                    : 'Desactivación de Egresos y retenciones (NEXOL Cobros)',
                 },
                 tx,
               );

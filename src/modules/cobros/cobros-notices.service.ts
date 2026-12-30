@@ -240,6 +240,111 @@ export class CobrosNoticesService {
       });
     }
 
+    // 474a: Avisos de Egresos y retenciones (solo ENCARGADO/SUPERADMIN y solo si está activado)
+    if (isManager) {
+      const bizDisb = await this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { cobrosDisbursementsEnabled: true },
+      });
+      if (bizDisb?.cobrosDisbursementsEnabled) {
+        const firstOfCurrentMonthYmd = `${currentPeriod}-01`;
+        const firstOfCurrentMonthUtc = parseLocalDateToUtc(
+          firstOfCurrentMonthYmd,
+          '00:00:00.000',
+        );
+
+        const [cfgRow, draftCount, readyToPayCount, prevMonthPendingWh] =
+          await Promise.all([
+            this.prisma.cobrosDisbursementConfig.findUnique({
+              where: { businessId },
+              select: { requireAuthorization: true },
+            }),
+            this.prisma.cobrosDisbursement.count({
+              where: {
+                businessId,
+                ...(unitId ? { unitId } : {}),
+                status: 'DRAFT',
+              },
+            }),
+            this.prisma.cobrosDisbursement.count({
+              where: {
+                businessId,
+                ...(unitId ? { unitId } : {}),
+                status: { in: ['AUTHORIZED', 'FUNDS_RECEIVED'] },
+              },
+            }),
+            this.prisma.cobrosDisbursementWithholding.count({
+              where: {
+                businessId,
+                status: 'PENDING',
+                disbursement: {
+                  ...(unitId ? { unitId } : {}),
+                  status: 'PAID',
+                  date: { lt: firstOfCurrentMonthUtc },
+                },
+              },
+            }),
+          ]);
+
+        const requireAuth = cfgRow ? Boolean(cfgRow.requireAuthorization) : true;
+
+        if (
+          requireAuth &&
+          draftCount > 0 &&
+          !dismissedSet.has('DISBURSEMENTS_PENDING_AUTH')
+        ) {
+          notices.push({
+            type: 'DISBURSEMENTS_PENDING_AUTH',
+            severity: 'warning',
+            title: 'Egresos por autorizar',
+            message:
+              draftCount === 1
+                ? 'Tenés 1 borrador de egreso pendiente de autorización.'
+                : `Tenés ${draftCount} borradores de egreso pendientes de autorización.`,
+            count: draftCount,
+            link: '/cobros/disbursements?status=DRAFT',
+          });
+        }
+
+        const pendingPayCount = requireAuth
+          ? readyToPayCount
+          : draftCount + readyToPayCount;
+        if (
+          pendingPayCount > 0 &&
+          !dismissedSet.has('DISBURSEMENTS_PENDING_PAY')
+        ) {
+          notices.push({
+            type: 'DISBURSEMENTS_PENDING_PAY',
+            severity: 'info',
+            title: 'Egresos autorizados sin pagar',
+            message:
+              pendingPayCount === 1
+                ? 'Tenés 1 egreso listo y pendiente de pago.'
+                : `Tenés ${pendingPayCount} egresos listos y pendientes de pago.`,
+            count: pendingPayCount,
+            link: '/cobros/disbursements?status=AUTHORIZED',
+          });
+        }
+
+        if (
+          prevMonthPendingWh > 0 &&
+          !dismissedSet.has('WITHHOLDINGS_UNREMITTED_PREV_MONTH')
+        ) {
+          notices.push({
+            type: 'WITHHOLDINGS_UNREMITTED_PREV_MONTH',
+            severity: 'danger',
+            title: 'Retenciones del mes anterior sin entregar',
+            message:
+              prevMonthPendingWh === 1
+                ? 'Tenés 1 retención de meses anteriores pendiente de entregar.'
+                : `Tenés ${prevMonthPendingWh} retenciones de meses anteriores pendientes de entregar.`,
+            count: prevMonthPendingWh,
+            link: '/cobros/disbursements/withholdings?status=PENDING',
+          });
+        }
+      }
+    }
+
     return {
       date: todayYmd,
       data: notices,

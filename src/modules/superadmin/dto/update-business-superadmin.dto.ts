@@ -241,6 +241,10 @@ export class SuperAdminUpdateBusinessDto extends UpdateBusinessDto {
 
   @IsOptional()
   @IsBoolean()
+  cobrosDisbursementsEnabled?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
   userPermissionsEnabled?: boolean;
 
   @IsOptional()

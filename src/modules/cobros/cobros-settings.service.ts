@@ -75,10 +75,11 @@ export class CobrosSettingsService {
       }),
       this.prisma.business.findUnique({
         where: { id: businessId },
-        select: { cobrosMultiUnitEnabled: true },
+        select: { cobrosMultiUnitEnabled: true, cobrosDisbursementsEnabled: true },
       }),
     ]);
     const cobrosMultiUnitEnabled = Boolean(biz?.cobrosMultiUnitEnabled);
+    const cobrosDisbursementsEnabled = Boolean((biz as any)?.cobrosDisbursementsEnabled);
     const units = cobrosMultiUnitEnabled
       ? await this.prisma.cobrosUnit.findMany({
           where: { businessId, isActive: true },
@@ -88,6 +89,7 @@ export class CobrosSettingsService {
     return {
       ...this.formatSettings(row),
       cobrosMultiUnitEnabled,
+      cobrosDisbursementsEnabled,
       cobrosUnits: units.map(formatCobrosUnitSummary),
     };
   }
