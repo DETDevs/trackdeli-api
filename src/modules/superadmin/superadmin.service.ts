@@ -587,7 +587,9 @@ export class SuperAdminService {
         warrantyLimitAction: (b as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
         aiInvoiceScanEnabled: Boolean((b as any).aiInvoiceScanEnabled),
         cobrosMultiUnitEnabled: Boolean((b as any).cobrosMultiUnitEnabled),
+        cobrosDisbursementsEnabled: Boolean((b as any).cobrosDisbursementsEnabled),
         userPermissionsEnabled: Boolean((b as any).userPermissionsEnabled),
+        warehousesEnabled: Boolean((b as any).warehousesEnabled),
         aiInvoiceScanDailyLimit: Number((b as any).aiInvoiceScanDailyLimit ?? 30),
         deliveryChannelEnabled: b.deliveryChannelEnabled,
         pedidosYaChannelEnabled: b.pedidosYaChannelEnabled,
@@ -1790,7 +1792,9 @@ export class SuperAdminService {
       warrantyLimitAction: (business as any).warrantyLimitAction || 'REQUIRE_AUTHORIZATION',
       aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
       cobrosMultiUnitEnabled: Boolean((business as any).cobrosMultiUnitEnabled),
+      cobrosDisbursementsEnabled: Boolean((business as any).cobrosDisbursementsEnabled),
       userPermissionsEnabled: Boolean((business as any).userPermissionsEnabled),
+      warehousesEnabled: Boolean((business as any).warehousesEnabled),
       aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
       deliveryChannelEnabled: business.deliveryChannelEnabled,
       pedidosYaChannelEnabled: business.pedidosYaChannelEnabled,
@@ -3517,6 +3521,16 @@ export class SuperAdminService {
       dto.cobrosMultiUnitEnabled !== undefined &&
       dto.cobrosMultiUnitEnabled !== previousCobrosMultiUnit;
 
+    const previousCobrosDisbursements = Boolean((business as any).cobrosDisbursementsEnabled);
+    const cobrosDisbursementsChanged =
+      dto.cobrosDisbursementsEnabled !== undefined &&
+      dto.cobrosDisbursementsEnabled !== previousCobrosDisbursements;
+
+    const previousWarehousesEnabled = Boolean((business as any).warehousesEnabled);
+    const warehousesEnabledChanged =
+      dto.warehousesEnabled !== undefined &&
+      dto.warehousesEnabled !== previousWarehousesEnabled;
+
     const updateBusinessData = {
         ...(dto.name !== undefined && { name: dto.name }),
         ...(dto.type !== undefined && { type: dto.type }),
@@ -3588,8 +3602,14 @@ export class SuperAdminService {
         ...(dto.cobrosMultiUnitEnabled !== undefined && {
           cobrosMultiUnitEnabled: dto.cobrosMultiUnitEnabled,
         }),
+        ...(dto.cobrosDisbursementsEnabled !== undefined && {
+          cobrosDisbursementsEnabled: dto.cobrosDisbursementsEnabled,
+        }),
         ...(dto.userPermissionsEnabled !== undefined && {
           userPermissionsEnabled: dto.userPermissionsEnabled,
+        }),
+        ...(dto.warehousesEnabled !== undefined && {
+          warehousesEnabled: dto.warehousesEnabled,
         }),
         ...(dto.deliveryChannelEnabled !== undefined && { deliveryChannelEnabled: dto.deliveryChannelEnabled }),
         ...(dto.pedidosYaChannelEnabled !== undefined && { pedidosYaChannelEnabled: dto.pedidosYaChannelEnabled }),
@@ -3616,40 +3636,117 @@ export class SuperAdminService {
         ...(rawContactNotes !== undefined && { contactNotes: rawContactNotes }),
     };
 
-    const updated = cobrosMultiUnitChanged
-      ? await this.prisma.$transaction(async (tx) => {
-          if (dto.cobrosMultiUnitEnabled === false) {
-            await this.cobrosUnitsService.assertCanDeactivateMultiUnitInTx(tx, id);
-          }
-          const updatedRow = await tx.business.update({
+    const updated =
+      cobrosMultiUnitChanged || cobrosDisbursementsChanged || warehousesEnabledChanged
+        ? await this.prisma.$transaction(async (tx) => {
+            if (cobrosMultiUnitChanged && dto.cobrosMultiUnitEnabled === false) {
+              await this.cobrosUnitsService.assertCanDeactivateMultiUnitInTx(tx, id);
+            }
+            if (warehousesEnabledChanged && dto.warehousesEnabled === false) {
+              const nonMainWithStock = await tx.posWarehouseStock.findFirst({
+                where: {
+                  businessId: id,
+                  quantity: { gt: 0 },
+                  warehouse: { isMain: false },
+                },
+                include: {
+                  warehouse: { select: { name: true } },
+                  product: { select: { name: true } },
+                },
+              });
+              if (nonMainWithStock) {
+                throw new ConflictException({
+                  statusCode: 409,
+                  error: 'Conflict',
+                  code: 'WAREHOUSES_HAVE_STOCK',
+                  message: `No podés desactivar bodegas porque "${nonMainWithStock.warehouse.name}" todavía tiene existencia (ej. "${nonMainWithStock.product.name}"). Traspasá todo a la bodega principal primero.`,
+                });
+              }
+            }
+            const updatedRow = await tx.business.update({
+              where: { id },
+              data: updateBusinessData,
+            });
+            if (cobrosMultiUnitChanged && dto.cobrosMultiUnitEnabled === true) {
+              await this.cobrosUnitsService.activateMultiUnitInTx(tx, id);
+            }
+            if (warehousesEnabledChanged && dto.warehousesEnabled === true) {
+              const existingMain = await tx.posWarehouse.findFirst({
+                where: { businessId: id, isMain: true },
+                select: { id: true },
+              });
+              if (!existingMain) {
+                await tx.posWarehouse.create({
+                  data: {
+                    businessId: id,
+                    name: 'Principal',
+                    code: 'PRIN',
+                    isMain: true,
+                    isActive: true,
+                  },
+                });
+              }
+            }
+            if (cobrosMultiUnitChanged) {
+              await this.auditService.record(
+                {
+                  businessId: id,
+                  userId: performedBy || 'system-superadmin',
+                  userRole: UserRole.SUPERADMIN,
+                  action: 'BUSINESS_COBROS_MULTI_UNIT_CHANGED',
+                  entityType: 'Business',
+                  entityId: id,
+                  before: { cobrosMultiUnitEnabled: previousCobrosMultiUnit },
+                  after: { cobrosMultiUnitEnabled: dto.cobrosMultiUnitEnabled },
+                  reason: dto.cobrosMultiUnitEnabled
+                    ? 'Activación de múltiples unidades de cobro (NEXOL Cobros)'
+                    : 'Desactivación de múltiples unidades de cobro (NEXOL Cobros)',
+                },
+                tx,
+              );
+            }
+            if (cobrosDisbursementsChanged) {
+              await this.auditService.record(
+                {
+                  businessId: id,
+                  userId: performedBy || 'system-superadmin',
+                  userRole: UserRole.SUPERADMIN,
+                  action: 'BUSINESS_COBROS_DISBURSEMENTS_CHANGED',
+                  entityType: 'Business',
+                  entityId: id,
+                  before: { cobrosDisbursementsEnabled: previousCobrosDisbursements },
+                  after: { cobrosDisbursementsEnabled: dto.cobrosDisbursementsEnabled },
+                  reason: dto.cobrosDisbursementsEnabled
+                    ? 'Activación de Egresos y retenciones (NEXOL Cobros)'
+                    : 'Desactivación de Egresos y retenciones (NEXOL Cobros)',
+                },
+                tx,
+              );
+            }
+            if (warehousesEnabledChanged) {
+              await this.auditService.record(
+                {
+                  businessId: id,
+                  userId: performedBy || 'system-superadmin',
+                  userRole: UserRole.SUPERADMIN,
+                  action: 'BUSINESS_WAREHOUSES_CHANGED',
+                  entityType: 'Business',
+                  entityId: id,
+                  before: { warehousesEnabled: previousWarehousesEnabled },
+                  after: { warehousesEnabled: dto.warehousesEnabled },
+                  reason: dto.warehousesEnabled
+                    ? 'Activación de bodegas dentro de la sucursal'
+                    : 'Desactivación de bodegas dentro de la sucursal',
+                },
+                tx,
+              );
+            }
+            return updatedRow;
+          })
+        : await this.prisma.business.update({
             where: { id },
             data: updateBusinessData,
           });
-          if (dto.cobrosMultiUnitEnabled === true) {
-            await this.cobrosUnitsService.activateMultiUnitInTx(tx, id);
-          }
-          await this.auditService.record(
-            {
-              businessId: id,
-              userId: performedBy || 'system-superadmin',
-              userRole: UserRole.SUPERADMIN,
-              action: 'BUSINESS_COBROS_MULTI_UNIT_CHANGED',
-              entityType: 'Business',
-              entityId: id,
-              before: { cobrosMultiUnitEnabled: previousCobrosMultiUnit },
-              after: { cobrosMultiUnitEnabled: dto.cobrosMultiUnitEnabled },
-              reason: dto.cobrosMultiUnitEnabled
-                ? 'Activación de múltiples unidades de cobro (NEXOL Cobros)'
-                : 'Desactivación de múltiples unidades de cobro (NEXOL Cobros)',
-            },
-            tx,
-          );
-          return updatedRow;
-        })
-      : await this.prisma.business.update({
-          where: { id },
-          data: updateBusinessData,
-        });
 
     if (dto.userPermissionsEnabled !== undefined) {
       this.permissionsCache.invalidateBusiness(id);

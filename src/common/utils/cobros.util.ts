@@ -143,8 +143,35 @@ export const COBROS_NOTICE_TYPES = [
   'MISSING_MONTH_CHARGES',
   'EXCHANGE_RATE_STALE_7D',
   'VOIDED_PAYMENTS_TODAY',
+  'DISBURSEMENTS_PENDING_AUTH',
+  'DISBURSEMENTS_PENDING_PAY',
+  'WITHHOLDINGS_UNREMITTED_PREV_MONTH',
 ] as const;
 export type CobrosNoticeType = (typeof COBROS_NOTICE_TYPES)[number];
+
+export const COBROS_DISBURSEMENT_DOC_TYPES = [
+  'AUTHORIZATION',
+  'VOUCHER',
+  'WITHHOLDING_CERTIFICATE',
+] as const;
+export type CobrosDisbursementDocType = (typeof COBROS_DISBURSEMENT_DOC_TYPES)[number];
+
+export const COBROS_DISBURSEMENT_STATUSES = [
+  'DRAFT',
+  'AUTHORIZED',
+  'FUNDS_RECEIVED',
+  'PAID',
+  'VOIDED',
+] as const;
+export type CobrosDisbursementStatus = (typeof COBROS_DISBURSEMENT_STATUSES)[number];
+
+export const COBROS_DISBURSEMENT_DEFAULT_PREFIXES: Record<CobrosDisbursementDocType, string> = {
+  AUTHORIZATION: 'AUT',
+  VOUCHER: 'EGR',
+  WITHHOLDING_CERTIFICATE: 'RET',
+};
+
+export const COBROS_RECURRING_DISBURSEMENTS_CRON_LOCK_ID = 340048;
 
 export const COBROS_EXPENSE_METHODS = ['CASH', 'TRANSFER', 'OTHER'] as const;
 export type CobrosExpenseMethod = (typeof COBROS_EXPENSE_METHODS)[number];

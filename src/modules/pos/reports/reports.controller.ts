@@ -188,6 +188,7 @@ export class ReportsController {
     @Res() res: Response,
     @Query("categoryId") categoryId?: string,
     @Query("search") search?: string,
+    @Query("warehouseId") warehouseId?: string,
     @Query("format") format?: string,
     @Query("businessId") qBid?: string,
   ) {
@@ -206,6 +207,7 @@ export class ReportsController {
       const { filename, buffer } = await this.service.exportInventoryValueXlsx(businessId, {
         categoryId,
         search,
+        warehouseId,
       });
       res.setHeader(
         "Content-Type",
@@ -219,6 +221,7 @@ export class ReportsController {
     const report = await this.service.getInventoryValueReport(businessId, {
       categoryId,
       search,
+      warehouseId,
     });
     res.json(report);
   }

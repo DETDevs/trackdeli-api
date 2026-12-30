@@ -10,6 +10,7 @@ import { IdempotencyModule } from '../idempotency/idempotency.module';
 import { BusinessProductsModule } from '../../business-products/business-products.module';
 import { BatchesModule } from '../batches/batches.module';
 import { SharedCatalogModule } from '../shared-catalog/shared-catalog.module';
+import { WarehousesModule } from '../warehouses/warehouses.module';
 import { InvoiceScanService } from './ai/invoice-scan.service';
 import { GeminiInvoiceReader } from './ai/gemini-invoice.reader';
 import { ClaudeInvoiceReader } from './ai/claude-invoice.reader';
@@ -23,6 +24,7 @@ import { ClaudeInvoiceReader } from './ai/claude-invoice.reader';
     BusinessProductsModule,
     BatchesModule,
     SharedCatalogModule,
+    WarehousesModule,
   ],
   controllers: [PurchasesController, SupplierReturnsController],
   providers: [

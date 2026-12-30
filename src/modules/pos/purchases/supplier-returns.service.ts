@@ -18,6 +18,7 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { BatchesService } from '../batches/batches.service';
+import { WarehousesService } from '../warehouses/warehouses.service';
 import { validateProductQuantity, round3 } from '../products/product-unit.util';
 import { assertNotVariantParent } from '../products/variant.utils';
 import {
@@ -53,6 +54,7 @@ export class SupplierReturnsService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     private readonly batchesService: BatchesService,
+    private readonly warehousesService: WarehousesService,
   ) {}
 
   private async allocateReturnNumber(
@@ -548,6 +550,24 @@ export class SupplierReturnsService {
         await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${pid} FOR UPDATE`;
       }
 
+      // 468b: Si la compra original entró a una bodega secundaria, bloquear y validar en esa bodega
+      const returnWhId = (purchase as any)?.warehouseId || null;
+      const returnWhRecord = returnWhId
+        ? await tx.posWarehouse.findFirst({
+            where: { id: returnWhId, businessId },
+            select: { id: true, name: true, isMain: true },
+          })
+        : null;
+      const isSecondaryReturnWh = Boolean(returnWhRecord && !returnWhRecord.isMain);
+      const lockedReturnWhStocks = isSecondaryReturnWh
+        ? await this.warehousesService.ensureAndLockWarehouseStocksInTx(
+            tx,
+            businessId,
+            [returnWhRecord!.id],
+            Array.from(productIdsToLock),
+          )
+        : null;
+
       const products = await tx.product.findMany({
         where: { id: { in: Array.from(productIdsToLock) }, businessId },
       });
@@ -865,14 +885,27 @@ export class SupplierReturnsService {
 
       for (const [pid, reqQty] of reqQtyByProduct.entries()) {
         const prod = productMap.get(pid)!;
-        const avail = round3(Number(prod.stock));
-        if (reqQty > avail + 0.0005) {
-          throw new UnprocessableEntityException({
-            statusCode: 422,
-            error: 'Unprocessable Entity',
-            code: 'RETURN_INSUFFICIENT_STOCK',
-            message: `Stock insuficiente para devolver "${prod.name}" (disponible: ${avail}, solicitado: ${reqQty}).`,
-          });
+        if (isSecondaryReturnWh && lockedReturnWhStocks && returnWhRecord) {
+          const whRow = lockedReturnWhStocks.get(`${returnWhRecord.id}:${pid}`);
+          const avail = whRow ? whRow.quantity : 0;
+          if (reqQty > avail + 0.0005) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'RETURN_INSUFFICIENT_STOCK',
+              message: `Existencia insuficiente en "${returnWhRecord.name}" para devolver "${prod.name}" (disponible en "${returnWhRecord.name}": ${avail}, solicitado: ${reqQty}).`,
+            });
+          }
+        } else {
+          const avail = round3(Number(prod.stock));
+          if (reqQty > avail + 0.0005) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'RETURN_INSUFFICIENT_STOCK',
+              message: `Stock insuficiente para devolver "${prod.name}" (disponible: ${avail}, solicitado: ${reqQty}).`,
+            });
+          }
         }
       }
 
@@ -1081,7 +1114,12 @@ export class SupplierReturnsService {
 
       // Descontar stock/lotes, crear ítems de devolución y movimientos de kárdex
       const runningStockByProduct = new Map<string, number>(
-        Array.from(productMap.values()).map((p) => [p.id, round3(Number(p.stock))]),
+        Array.from(productMap.values()).map((p) => [
+          p.id,
+          isSecondaryReturnWh && lockedReturnWhStocks && returnWhRecord
+            ? (lockedReturnWhStocks.get(`${returnWhRecord.id}:${p.id}`)?.quantity ?? 0)
+            : round3(Number(p.stock)),
+        ]),
       );
 
       for (const line of preparedLines) {
@@ -1110,7 +1148,13 @@ export class SupplierReturnsService {
           const stockAfter = round3(stockBefore - line.baseQuantity);
           runningStockByProduct.set(line.product.id, stockAfter);
 
-          if (line.isTracked && line.batchId) {
+          if (isSecondaryReturnWh && lockedReturnWhStocks && returnWhRecord) {
+            const whRow = lockedReturnWhStocks.get(`${returnWhRecord.id}:${line.product.id}`)!;
+            await tx.posWarehouseStock.update({
+              where: { id: whRow.id },
+              data: { quantity: { decrement: line.baseQuantity } },
+            });
+          } else if (line.isTracked && line.batchId) {
             await tx.productBatch.update({
               where: { id: line.batchId },
               data: { quantity: { decrement: line.baseQuantity } },
@@ -1128,14 +1172,15 @@ export class SupplierReturnsService {
               businessId,
               productId: line.product.id,
               userId,
+              warehouseId: isSecondaryReturnWh ? returnWhRecord!.id : null,
               type: StockMovementType.DEVOLUCION_PROVEEDOR,
               quantity: -line.baseQuantity,
               stockBefore,
               stockAfter,
               cost: line.baseUnitCostDec,
               concept: line.presentationName
-                ? `Devolución a proveedor ${returnNumber} (${line.quantity} × ${line.presentationName})`
-                : `Devolución a proveedor ${returnNumber}`,
+                ? `Devolución a proveedor ${returnNumber} (${line.quantity} × ${line.presentationName})${isSecondaryReturnWh ? ` [${returnWhRecord!.name}]` : ''}`
+                : `Devolución a proveedor ${returnNumber}${isSecondaryReturnWh ? ` [${returnWhRecord!.name}]` : ''}`,
               reference: createdReturn.id,
               batchId: line.batchId,
             },
@@ -1305,6 +1350,13 @@ export class SupplierReturnsService {
         where: { id, businessId },
         include: {
           supplier: { select: { id: true, name: true } },
+          purchase: {
+            select: {
+              id: true,
+              warehouseId: true,
+              warehouse: { select: { id: true, name: true, isMain: true, isActive: true } },
+            },
+          },
           items: { include: { product: true } },
           replacements: { where: { status: 'ACTIVE' }, select: { id: true } },
           creditApplications: { where: { status: 'ACTIVE' }, select: { id: true } },
@@ -1459,11 +1511,44 @@ export class SupplierReturnsService {
         select: { id: true, tracksBatches: true },
       });
 
+      const voidReturnWh =
+        sr.purchase?.warehouse && !sr.purchase.warehouse.isMain
+          ? sr.purchase.warehouse
+          : null;
+
+      // 468c: No devolver existencia a una bodega desactivada al anular la devolución
+      if (voidReturnWh && !voidReturnWh.isActive) {
+        const hasTrackedReturnQty = sr.items.some(
+          (item) => item.product?.trackStock && round3(Number(item.baseQuantity)) > 0,
+        );
+        if (hasTrackedReturnQty) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'WAREHOUSE_INACTIVE',
+            message: `Activá primero la bodega ${voidReturnWh.name}.`,
+          });
+        }
+      }
+      const lockedVoidReturnWhStocks = voidReturnWh
+        ? await this.warehousesService.ensureAndLockWarehouseStocksInTx(
+            tx,
+            businessId,
+            [voidReturnWh.id],
+            productIds,
+          )
+        : null;
+
       const freshProducts = await tx.product.findMany({
         where: { id: { in: productIds } },
       });
       const runningStockByProduct = new Map<string, number>(
-        freshProducts.map((p) => [p.id, round3(Number(p.stock))]),
+        freshProducts.map((p) => [
+          p.id,
+          voidReturnWh && lockedVoidReturnWhStocks
+            ? (lockedVoidReturnWhStocks.get(`${voidReturnWh.id}:${p.id}`)?.quantity ?? 0)
+            : round3(Number(p.stock)),
+        ]),
       );
       const freshProductMap = new Map(freshProducts.map((p) => [p.id, p]));
 
@@ -1477,7 +1562,13 @@ export class SupplierReturnsService {
         runningStockByProduct.set(prod.id, stockAfter);
 
         const isTracked = this.batchesService.isTracked(business, prod);
-        if (isTracked && item.batchId) {
+        if (voidReturnWh && lockedVoidReturnWhStocks) {
+          const whRow = lockedVoidReturnWhStocks.get(`${voidReturnWh.id}:${prod.id}`)!;
+          await tx.posWarehouseStock.update({
+            where: { id: whRow.id },
+            data: { quantity: { increment: baseQty } },
+          });
+        } else if (isTracked && item.batchId) {
           const existingBatch = await tx.productBatch.findUnique({
             where: { id: item.batchId },
           });
@@ -1505,12 +1596,13 @@ export class SupplierReturnsService {
             businessId,
             productId: prod.id,
             userId,
+            warehouseId: voidReturnWh ? voidReturnWh.id : null,
             type: StockMovementType.DEVOLUCION_PROVEEDOR,
             quantity: baseQty,
             stockBefore,
             stockAfter,
             cost: new Prisma.Decimal(item.baseUnitCost.toString()),
-            concept: `Anulación devolución a proveedor ${sr.returnNumber}: ${cleanReason}`,
+            concept: `Anulación devolución a proveedor ${sr.returnNumber}${voidReturnWh ? ` [${voidReturnWh.name}]` : ''}: ${cleanReason}`,
             reference: sr.id,
             batchId: item.batchId,
           },

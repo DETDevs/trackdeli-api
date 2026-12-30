@@ -414,7 +414,16 @@ model Business {
   aiInvoiceScanDailyLimit        Int                @default(30)
   // 388d - NEXOL Cobros multi-unidad (opt-in por negocio)
   cobrosMultiUnitEnabled         Boolean            @default(false)
+  cobrosDisbursementsEnabled     Boolean            @default(false)
   cobrosUnits                    CobrosUnit[]
+  cobrosDisbursementConfig       CobrosDisbursementConfig?
+  cobrosDisbursementSequences    CobrosDisbursementSequence[]
+  cobrosWithholdingTypes         CobrosWithholdingType[]
+  cobrosBeneficiaries            CobrosBeneficiary[]
+  cobrosDisbursements            CobrosDisbursement[]
+  cobrosDisbursementWithholdings CobrosDisbursementWithholding[]
+  cobrosWithholdingRemittances   CobrosWithholdingRemittance[]
+  cobrosRecurringDisbursements   CobrosRecurringDisbursement[]
   supplierProductCodes           SupplierProductCode[]
   supplierProductPackagings      SupplierProductPackaging[]
   aiInvoiceScans                 AiInvoiceScan[]
@@ -530,6 +539,12 @@ model Business {
   // 443a - Devoluciones a proveedor
   supplierReturns              SupplierReturn[]
   supplierCreditApplications   SupplierCreditApplication[]
+  // 468b - Bodegas dentro de una sucursal
+  warehousesEnabled            Boolean                     @default(false)
+  warehouses                   PosWarehouse[]
+  warehouseStocks              PosWarehouseStock[]
+  warehouseTransferCounter     PosWarehouseTransferCounter?
+  warehouseTransfers           PosWarehouseTransfer[]
 
   @@index([accountType])
   @@index([lastActivityAt])
@@ -706,6 +721,9 @@ model User {
   voidedSupplierReplacements        SupplierReturnReplacement[] @relation("SupplierReplacementVoidedBy")
   appliedSupplierCredits            SupplierCreditApplication[] @relation("SupplierCreditAppliedBy")
   voidedSupplierCredits             SupplierCreditApplication[] @relation("SupplierCreditVoidedBy")
+  // 468b - Traspasos entre bodegas
+  createdWarehouseTransfers         PosWarehouseTransfer[]      @relation("WarehouseTransferCreatedBy")
+  voidedWarehouseTransfers          PosWarehouseTransfer[]      @relation("WarehouseTransferVoidedBy")
 
   @@map("users")
 }
@@ -1308,6 +1326,9 @@ model Product {
   supplierProductPackagings   SupplierProductPackaging[]
   supplierReturnItems         SupplierReturnItem[]
   supplierReplacementItems    SupplierReturnReplacementItem[]
+  // 468b - Existencias y traspasos por bodega
+  warehouseStocks             PosWarehouseStock[]
+  warehouseTransferItems      PosWarehouseTransferItem[]
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -1558,6 +1579,7 @@ model ProductPresentation {
   supplierProductCodes      SupplierProductCode[]
   supplierProductPackagings SupplierProductPackaging[]
   supplierReturnItems       SupplierReturnItem[]
+  warehouseTransferItems    PosWarehouseTransferItem[]
 
   @@unique([businessId, barcode])
   @@index([businessId, productId, isActive, sortOrder])
@@ -2080,6 +2102,8 @@ model Purchase {
   id            String         @id @default(uuid())
   businessId    String
   business      Business       @relation(fields: [businessId], references: [id])
+  warehouseId   String?
+  warehouse     PosWarehouse?  @relation(fields: [warehouseId], references: [id], onDelete: NoAction)
   supplierId    String?
   supplier      Supplier?      @relation(fields: [supplierId], references: [id])
   invoiceNumber String?        @db.VarChar(100)
@@ -2116,6 +2140,7 @@ model Purchase {
 
   @@index([businessId, purchaseDate])
   @@index([businessId, supplierId])
+  @@index([businessId, warehouseId])
   @@map("pos_purchases")
 }
 
@@ -2288,6 +2313,8 @@ model InventoryAdjustment {
   id          String                  @id @default(uuid())
   businessId  String
   business    Business                @relation(fields: [businessId], references: [id])
+  warehouseId String?
+  warehouse   PosWarehouse?           @relation(fields: [warehouseId], references: [id], onDelete: NoAction)
   productId   String
   product     Product                 @relation(fields: [productId], references: [id])
   type        InventoryAdjustmentType
@@ -2303,6 +2330,7 @@ model InventoryAdjustment {
 
   @@index([businessId, productId])
   @@index([businessId, createdAt])
+  @@index([businessId, warehouseId, createdAt])
   @@map("pos_inventory_adjustments")
 }
 
@@ -2323,9 +2351,12 @@ model StockMovement {
   reference   String?           @db.VarChar(100)
   batchId     String?
   batch       ProductBatch?     @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  warehouseId String?
+  warehouse   PosWarehouse?     @relation(fields: [warehouseId], references: [id], onDelete: NoAction)
 
   createdAt   DateTime          @default(now())
 
+  @@index([businessId, warehouseId, createdAt])
   @@map("pos_stock_movements")
 }
 
@@ -4303,6 +4334,10 @@ model CobrosUnit {
   expenses          CobrosExpense[]
   solvencyCertificates CobrosSolvencyCertificate[]
   rollovers         CobrosSchoolYearRollover[]
+  disbursementSequences    CobrosDisbursementSequence[]
+  disbursements            CobrosDisbursement[]
+  withholdingRemittances   CobrosWithholdingRemittance[]
+  recurringDisbursements   CobrosRecurringDisbursement[]
   createdAt         DateTime                    @default(now())
   updatedAt         DateTime                    @updatedAt
 
@@ -4512,6 +4547,8 @@ model CobrosCashRegister {
   movements       CobrosCashMovement[]
   payments        CobrosPayment[]
   expenses        CobrosExpense[]
+  disbursements   CobrosDisbursement[]
+  withholdingRemittances CobrosWithholdingRemittance[]
   createdAt       DateTime              @default(now())
   updatedAt       DateTime              @updatedAt
 
@@ -4533,9 +4570,10 @@ model CobrosCashMovement {
   reason        String             @db.Text
   createdById   String             @db.VarChar(100)
   createdByName String?            @db.VarChar(120)
-  paymentId     String?            @db.VarChar(100)
-  expenseId     String?            @db.VarChar(100)
-  createdAt     DateTime           @default(now())
+  paymentId               String?            @db.VarChar(100)
+  expenseId               String?            @db.VarChar(100)
+  withholdingRemittanceId String?            @db.VarChar(100)
+  createdAt               DateTime           @default(now())
 
   @@index([registerId, createdAt])
   @@index([businessId, createdAt])
@@ -4681,6 +4719,9 @@ model CobrosExpenseCategory {
   name       String          @db.VarChar(100)
   isActive   Boolean         @default(true)
   expenses   CobrosExpense[]
+  beneficiaries          CobrosBeneficiary[]
+  disbursements          CobrosDisbursement[]
+  recurringDisbursements CobrosRecurringDisbursement[]
   createdAt  DateTime        @default(now())
   updatedAt  DateTime        @updatedAt
 
@@ -4708,6 +4749,7 @@ model CobrosExpense {
   fromCashRegister Boolean               @default(false)
   registerId       String?
   register         CobrosCashRegister?   @relation(fields: [registerId], references: [id], onDelete: SetNull)
+  disbursementId   String?               @unique @db.VarChar(100)
   createdById      String                @db.VarChar(100)
   createdByName    String?               @db.VarChar(120)
   status           String                @default("ACTIVE") @db.VarChar(20) // ACTIVE | VOIDED
@@ -4999,4 +5041,349 @@ model SupplierCreditApplication {
   @@index([payableAccountId])
   @@index([businessId, supplierId])
   @@map("pos_supplier_credit_applications")
+}
+
+// 468b - Bodegas dentro de una sucursal (opt-in por negocio)
+model PosWarehouse {
+  id         String   @id @default(uuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name       String   @db.VarChar(100)
+  code       String?  @db.VarChar(30)
+  isMain     Boolean  @default(false)
+  isActive   Boolean  @default(true)
+  notes      String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  stocks               PosWarehouseStock[]
+  outgoingTransfers    PosWarehouseTransfer[] @relation("WarehouseTransferFrom")
+  incomingTransfers    PosWarehouseTransfer[] @relation("WarehouseTransferTo")
+  stockMovements       StockMovement[]
+  purchases            Purchase[]
+  inventoryAdjustments InventoryAdjustment[]
+
+  @@index([businessId, isActive])
+  @@map("pos_warehouses")
+}
+
+model PosWarehouseStock {
+  id          String       @id @default(uuid())
+  businessId  String
+  business    Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  warehouseId String
+  warehouse   PosWarehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  quantity    Decimal      @default(0) @db.Decimal(12, 3)
+  updatedAt   DateTime     @updatedAt
+
+  @@unique([warehouseId, productId])
+  @@index([businessId, productId])
+  @@index([businessId, warehouseId])
+  @@map("pos_warehouse_stocks")
+}
+
+model PosWarehouseTransferCounter {
+  businessId String   @id
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  lastNumber Int      @default(0)
+
+  @@map("pos_warehouse_transfer_counters")
+}
+
+model PosWarehouseTransfer {
+  id              String       @id @default(uuid())
+  businessId      String
+  business        Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  transferNumber  String       @db.VarChar(30)
+  fromWarehouseId String
+  fromWarehouse   PosWarehouse @relation("WarehouseTransferFrom", fields: [fromWarehouseId], references: [id])
+  toWarehouseId   String
+  toWarehouse     PosWarehouse @relation("WarehouseTransferTo", fields: [toWarehouseId], references: [id])
+  status          String       @default("COMPLETED") @db.VarChar(20) // COMPLETED | VOIDED
+  notes           String?
+  clientRequestId String?      @db.VarChar(100)
+  createdById     String
+  createdBy       User         @relation("WarehouseTransferCreatedBy", fields: [createdById], references: [id])
+  voidedAt        DateTime?
+  voidedById      String?
+  voidedBy        User?        @relation("WarehouseTransferVoidedBy", fields: [voidedById], references: [id], onDelete: SetNull)
+  voidReason      String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  items PosWarehouseTransferItem[]
+
+  @@unique([businessId, transferNumber])
+  @@unique([businessId, clientRequestId])
+  @@index([businessId, createdAt])
+  @@index([businessId, fromWarehouseId])
+  @@index([businessId, toWarehouseId])
+  @@map("pos_warehouse_transfers")
+}
+
+model PosWarehouseTransferItem {
+  id                  String               @id @default(uuid())
+  transferId          String
+  transfer            PosWarehouseTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  productId           String
+  product             Product              @relation(fields: [productId], references: [id])
+  productNameSnapshot String               @db.VarChar(200)
+  unitSnapshot        String               @default("UND") @db.VarChar(20)
+  presentationId      String?
+  presentation        ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  presentationName    String?              @db.VarChar(80)
+  conversionFactor    Decimal              @default(1) @db.Decimal(12, 3)
+  quantity            Decimal              @db.Decimal(12, 3)
+  baseQuantity        Decimal              @db.Decimal(12, 3)
+  fromStockBefore     Decimal              @db.Decimal(12, 3)
+  fromStockAfter      Decimal              @db.Decimal(12, 3)
+  toStockBefore       Decimal              @db.Decimal(12, 3)
+  toStockAfter        Decimal              @db.Decimal(12, 3)
+  createdAt           DateTime             @default(now())
+
+  @@index([transferId])
+  @@index([productId])
+  @@map("pos_warehouse_transfer_items")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 474a — NEXOL COBROS: EGRESOS Y RETENCIONES (OPT-IN POR NEGOCIO)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+model CobrosDisbursementConfig {
+  id                   String   @id @default(uuid())
+  businessId           String   @unique
+  business             Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  requireAuthorization Boolean  @default(true)
+  requireFundsReceived Boolean  @default(false)
+  allowSelfAuthorize   Boolean  @default(false)
+  signatures           Json     @default("[]")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@map("cobros_disbursement_configs")
+}
+
+model CobrosDisbursementSequence {
+  id           String      @id @default(uuid())
+  businessId   String
+  business     Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId       String?
+  unit         CobrosUnit? @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  unitScopeKey String      @db.VarChar(80)
+  docType      String      @db.VarChar(30) // AUTHORIZATION | VOUCHER | WITHHOLDING_CERTIFICATE
+  prefix       String      @db.VarChar(20)
+  nextNumber   Int         @default(1)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  @@unique([businessId, unitScopeKey, docType])
+  @@index([businessId, unitId])
+  @@map("cobros_disbursement_sequences")
+}
+
+model CobrosWithholdingType {
+  id            String                          @id @default(uuid())
+  businessId    String
+  business      Business                        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name          String                          @db.VarChar(120)
+  ratePct       Decimal                         @db.Decimal(7, 4)
+  entityName    String                          @db.VarChar(120)
+  minAmount     Decimal?                        @db.Decimal(12, 2)
+  isActive      Boolean                         @default(true)
+  withholdings  CobrosDisbursementWithholding[]
+  createdAt     DateTime                        @default(now())
+  updatedAt     DateTime                        @updatedAt
+
+  @@index([businessId, isActive])
+  @@map("cobros_withholding_types")
+}
+
+model CobrosBeneficiary {
+  id                        String                        @id @default(uuid())
+  businessId                String
+  business                  Business                      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name                      String                        @db.VarChar(160)
+  taxId                     String?                       @db.VarChar(40)
+  phone                     String?                       @db.VarChar(40)
+  defaultCategoryId         String?
+  defaultCategory           CobrosExpenseCategory?        @relation(fields: [defaultCategoryId], references: [id], onDelete: SetNull)
+  defaultWithholdingTypeIds String[]                      @default([])
+  notes                     String?                       @db.Text
+  isActive                  Boolean                       @default(true)
+  disbursements             CobrosDisbursement[]
+  recurringDisbursements    CobrosRecurringDisbursement[]
+  createdAt                 DateTime                      @default(now())
+  updatedAt                 DateTime                      @updatedAt
+
+  @@index([businessId, isActive])
+  @@map("cobros_beneficiaries")
+}
+
+model CobrosRecurringDisbursement {
+  id                  String                @id @default(uuid())
+  businessId          String
+  business            Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId              String?
+  unit                CobrosUnit?           @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  beneficiaryId       String?
+  beneficiary         CobrosBeneficiary?    @relation(fields: [beneficiaryId], references: [id], onDelete: SetNull)
+  beneficiaryName     String                @db.VarChar(160)
+  categoryId          String
+  category            CobrosExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  concept             String                @db.VarChar(300)
+  currency            String                @default("NIO") @db.VarChar(10) // NIO | USD
+  grossAmount         Decimal               @db.Decimal(12, 2)
+  withholdingBase     Decimal?              @db.Decimal(12, 2)
+  withholdingTypeIds  String[]              @default([])
+  method              String                @default("CASH") @db.VarChar(20) // CASH | TRANSFER | OTHER
+  fromCashRegister    Boolean               @default(false)
+  frequency           String                @db.VarChar(20) // MONTHLY | BIWEEKLY
+  dayOfMonth          Int                   @default(1)
+  secondDayOfMonth    Int?
+  isActive            Boolean               @default(true)
+  lastGeneratedPeriod String?               @db.VarChar(20)
+  createdById         String                @db.VarChar(100)
+  createdByName       String?               @db.VarChar(120)
+  disbursements       CobrosDisbursement[]
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+
+  @@index([businessId, isActive])
+  @@map("cobros_recurring_disbursements")
+}
+
+model CobrosDisbursement {
+  id                   String                          @id @default(uuid())
+  businessId           String
+  business             Business                        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId               String?
+  unit                 CobrosUnit?                     @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  status               String                          @default("DRAFT") @db.VarChar(25) // DRAFT | AUTHORIZED | FUNDS_RECEIVED | PAID | VOIDED
+  authorizationNumber  String?                         @db.VarChar(40)
+  voucherNumber        String?                         @db.VarChar(40)
+  beneficiaryId        String?
+  beneficiary          CobrosBeneficiary?              @relation(fields: [beneficiaryId], references: [id], onDelete: SetNull)
+  beneficiaryName      String                          @db.VarChar(160)
+  beneficiaryTaxId     String?                         @db.VarChar(40)
+  categoryId           String
+  category             CobrosExpenseCategory           @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  concept              String                          @db.VarChar(300)
+  date                 DateTime
+  currency             String                          @default("NIO") @db.VarChar(10) // NIO | USD
+  exchangeRate         Decimal                         @default(1) @db.Decimal(12, 4)
+  grossAmount          Decimal                         @db.Decimal(12, 2)
+  grossAmountNio       Decimal                         @db.Decimal(12, 2)
+  withholdingBase      Decimal                         @db.Decimal(12, 2)
+  totalWithholdings    Decimal                         @default(0) @db.Decimal(12, 2)
+  totalWithholdingsNio Decimal                         @default(0) @db.Decimal(12, 2)
+  netAmount            Decimal                         @db.Decimal(12, 2)
+  netAmountNio         Decimal                         @db.Decimal(12, 2)
+  method               String                          @default("CASH") @db.VarChar(20) // CASH | TRANSFER | OTHER
+  reference            String?                         @db.VarChar(120)
+  fromCashRegister     Boolean                         @default(false)
+  registerId           String?
+  register             CobrosCashRegister?             @relation(fields: [registerId], references: [id], onDelete: SetNull)
+  expenseId            String?                         @db.VarChar(100)
+  notes                String?                         @db.Text
+  clientRequestId      String?                         @db.VarChar(100)
+  isHistorical         Boolean                         @default(false)
+  importHash           String?                         @db.VarChar(64)
+  recurringId          String?
+  recurring            CobrosRecurringDisbursement?    @relation(fields: [recurringId], references: [id], onDelete: SetNull)
+  recurringPeriodKey   String?                         @db.VarChar(20)
+  requestedById        String                          @db.VarChar(100)
+  requestedByName      String?                         @db.VarChar(120)
+  requestedAt          DateTime                        @default(now())
+  authorizedById       String?                         @db.VarChar(100)
+  authorizedByName     String?                         @db.VarChar(120)
+  authorizedAt         DateTime?
+  fundsReceivedById    String?                         @db.VarChar(100)
+  fundsReceivedByName  String?                         @db.VarChar(120)
+  fundsReceivedAt      DateTime?
+  fundsReceivedNote    String?                         @db.Text
+  paidById             String?                         @db.VarChar(100)
+  paidByName           String?                         @db.VarChar(120)
+  paidAt               DateTime?
+  voidedById           String?                         @db.VarChar(100)
+  voidedByName         String?                         @db.VarChar(120)
+  voidedAt             DateTime?
+  voidReason           String?                         @db.Text
+  withholdings         CobrosDisbursementWithholding[]
+  createdAt            DateTime                        @default(now())
+  updatedAt            DateTime                        @updatedAt
+
+  @@unique([businessId, clientRequestId])
+  @@unique([businessId, importHash])
+  @@unique([recurringId, recurringPeriodKey])
+  @@index([businessId, status, date])
+  @@index([businessId, unitId, date])
+  @@index([businessId, categoryId, date])
+  @@index([businessId, beneficiaryId])
+  @@map("cobros_disbursements")
+}
+
+model CobrosWithholdingRemittance {
+  id               String                          @id @default(uuid())
+  businessId       String
+  business         Business                        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  unitId           String?
+  unit             CobrosUnit?                     @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  entityName       String                          @db.VarChar(120)
+  date             DateTime
+  currency         String                          @default("NIO") @db.VarChar(10) // NIO | USD
+  exchangeRate     Decimal                         @default(1) @db.Decimal(12, 4)
+  totalAmount      Decimal                         @db.Decimal(12, 2)
+  totalAmountNio   Decimal                         @db.Decimal(12, 2)
+  method           String                          @db.VarChar(20) // CASH | TRANSFER | OTHER
+  reference        String?                         @db.VarChar(120)
+  fromCashRegister Boolean                         @default(false)
+  registerId       String?
+  register         CobrosCashRegister?             @relation(fields: [registerId], references: [id], onDelete: SetNull)
+  notes            String?                         @db.Text
+  status           String                          @default("ACTIVE") @db.VarChar(20) // ACTIVE | VOIDED
+  createdById      String                          @db.VarChar(100)
+  createdByName    String?                         @db.VarChar(120)
+  voidedById       String?                         @db.VarChar(100)
+  voidedByName     String?                         @db.VarChar(120)
+  voidedAt         DateTime?
+  voidReason       String?                         @db.Text
+  withholdings     CobrosDisbursementWithholding[]
+  createdAt        DateTime                        @default(now())
+  updatedAt        DateTime                        @updatedAt
+
+  @@index([businessId, entityName, date])
+  @@index([businessId, status, date])
+  @@map("cobros_withholding_remittances")
+}
+
+model CobrosDisbursementWithholding {
+  id                 String                       @id @default(uuid())
+  businessId         String
+  business           Business                     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  disbursementId     String
+  disbursement       CobrosDisbursement           @relation(fields: [disbursementId], references: [id], onDelete: Cascade)
+  withholdingTypeId  String
+  withholdingType    CobrosWithholdingType        @relation(fields: [withholdingTypeId], references: [id], onDelete: Restrict)
+  nameSnapshot       String                       @db.VarChar(120)
+  entityNameSnapshot String                       @db.VarChar(120)
+  ratePctSnapshot    Decimal                      @db.Decimal(7, 4)
+  minAmountSnapshot  Decimal?                     @db.Decimal(12, 2)
+  baseAmount         Decimal                      @db.Decimal(12, 2)
+  amount             Decimal                      @db.Decimal(12, 2)
+  amountNio          Decimal                      @db.Decimal(12, 2)
+  certificateNumber  String?                      @db.VarChar(40)
+  status             String                       @default("DRAFT") @db.VarChar(20) // DRAFT | PENDING | REMITTED | VOIDED
+  remittanceId       String?
+  remittance         CobrosWithholdingRemittance? @relation(fields: [remittanceId], references: [id], onDelete: SetNull)
+  createdAt          DateTime                     @default(now())
+  updatedAt          DateTime                     @updatedAt
+
+  @@index([businessId, status, entityNameSnapshot])
+  @@index([disbursementId])
+  @@index([withholdingTypeId])
+  @@index([remittanceId])
+  @@map("cobros_disbursement_withholdings")
 }

@@ -22,6 +22,12 @@ import { CobrosNoticesService } from './cobros-notices.service';
 import { CobrosReportsService } from './cobros-reports.service';
 import { CobrosRolloverService } from './cobros-rollover.service';
 import { CobrosStudentsImportService } from './cobros-students-import.service';
+import { CobrosDisbursementCatalogsService } from './cobros-disbursement-catalogs.service';
+import { CobrosDisbursementsService } from './cobros-disbursements.service';
+import { CobrosDisbursementRecurringService } from './cobros-disbursement-recurring.service';
+import { CobrosDisbursementReportsService } from './cobros-disbursement-reports.service';
+import { CobrosDisbursementImportService } from './cobros-disbursement-import.service';
+import { CobrosDisbursementsController } from './cobros-disbursements.controller';
 
 @Module({
   imports: [
@@ -31,7 +37,7 @@ import { CobrosStudentsImportService } from './cobros-students-import.service';
     AuditModule,
     ExchangeRateModule,
   ],
-  controllers: [CobrosController],
+  controllers: [CobrosController, CobrosDisbursementsController],
   providers: [
     CobrosGuard,
     CobrosSettingsService,
@@ -50,6 +56,11 @@ import { CobrosStudentsImportService } from './cobros-students-import.service';
     CobrosReportsService,
     CobrosRolloverService,
     CobrosStudentsImportService,
+    CobrosDisbursementCatalogsService,
+    CobrosDisbursementsService,
+    CobrosDisbursementRecurringService,
+    CobrosDisbursementReportsService,
+    CobrosDisbursementImportService,
   ],
   exports: [
     CobrosGuard,
@@ -69,6 +80,11 @@ import { CobrosStudentsImportService } from './cobros-students-import.service';
     CobrosReportsService,
     CobrosRolloverService,
     CobrosStudentsImportService,
+    CobrosDisbursementCatalogsService,
+    CobrosDisbursementsService,
+    CobrosDisbursementRecurringService,
+    CobrosDisbursementReportsService,
+    CobrosDisbursementImportService,
   ],
 })
 export class CobrosModule {}

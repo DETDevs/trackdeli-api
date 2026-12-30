@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   UnprocessableEntityException,
   Logger,
 } from "@nestjs/common";
@@ -1843,9 +1844,80 @@ export class ProductsService {
           message: `El producto es componente del servicio "${usedInRecipe.parentProduct?.name}" y debe controlar inventario (trackStock = true)`,
         });
       }
+
+      // 468b: No quitar control de inventario si el producto tiene existencia en otra bodega
+      const otherWhStock = await this.prisma.posWarehouseStock.findFirst({
+        where: {
+          businessId,
+          productId: id,
+          quantity: { gt: 0 },
+          warehouse: { isMain: false },
+        },
+        include: { warehouse: { select: { name: true } } },
+      });
+      if (otherWhStock) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'PRODUCT_HAS_WAREHOUSE_STOCK',
+          message: `No podés quitar el control de inventario porque el producto tiene existencia en "${otherWhStock.warehouse.name}". Traspasá primero a la bodega principal.`,
+        });
+      }
+    }
+
+    if (dto.isActive === false && product.isActive === true) {
+      // 468c: No desactivar producto (o padre de variantes) con existencia en otra bodega
+      const productIdsToCheck = product.isVariantParent
+        ? [
+            product.id,
+            ...(
+              await this.prisma.product.findMany({
+                where: { businessId, parentProductId: product.id },
+                select: { id: true },
+              })
+            ).map((v) => v.id),
+          ]
+        : [product.id];
+      const otherWhStock = await this.prisma.posWarehouseStock.findFirst({
+        where: {
+          businessId,
+          productId: { in: productIdsToCheck },
+          quantity: { gt: 0 },
+          warehouse: { isMain: false },
+        },
+        include: { warehouse: { select: { name: true } } },
+      });
+      if (otherWhStock) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'PRODUCT_HAS_WAREHOUSE_STOCK',
+          message: `No podés desactivar el producto porque tiene existencia en "${otherWhStock.warehouse.name}". Traspasá primero a la bodega principal.`,
+        });
+      }
     }
 
     if (dto.tracksBatches !== undefined) {
+      if (dto.tracksBatches === true && !product.tracksBatches) {
+        // 468b: No activar lotes si el producto tiene existencia en otra bodega
+        const otherWhStock = await this.prisma.posWarehouseStock.findFirst({
+          where: {
+            businessId,
+            productId: product.id,
+            quantity: { gt: 0 },
+            warehouse: { isMain: false },
+          },
+          include: { warehouse: { select: { name: true } } },
+        });
+        if (otherWhStock) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'PRODUCT_HAS_WAREHOUSE_STOCK',
+            message: `No podés activar control de lotes mientras el producto tenga existencia en "${otherWhStock.warehouse.name}". Traspasá primero a la bodega principal.`,
+          });
+        }
+      }
       if (dto.tracksBatches === false && product.tracksBatches) {
         const activeBatchesCount = await this.prisma.productBatch.count({
           where: { businessId, productId: product.id, quantity: { gt: 0 } },
@@ -2650,6 +2722,33 @@ export class ProductsService {
     });
     if (!product) throw new NotFoundException("Producto no encontrado");
 
+    // 468b: No permitir eliminar producto (ni padre cuyas variantes tengan stock) si hay existencia en otra bodega
+    const targetProdIds = [id];
+    if (product.isVariantParent) {
+      const variants = await this.prisma.product.findMany({
+        where: { businessId, parentProductId: id },
+        select: { id: true },
+      });
+      for (const v of variants) targetProdIds.push(v.id);
+    }
+    const otherWhStock = await this.prisma.posWarehouseStock.findFirst({
+      where: {
+        businessId,
+        productId: { in: targetProdIds },
+        quantity: { gt: 0 },
+        warehouse: { isMain: false },
+      },
+      include: { warehouse: { select: { name: true } } },
+    });
+    if (otherWhStock) {
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        code: 'PRODUCT_HAS_WAREHOUSE_STOCK',
+        message: `No podés eliminar este producto porque tiene existencia en "${otherWhStock.warehouse.name}". Traspasá primero todo a la bodega principal.`,
+      });
+    }
+
     const removed = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.product.update({
         where: { id },
@@ -2898,17 +2997,71 @@ export class ProductsService {
       type?: string;
       from?: string;
       to?: string;
+      warehouseId?: string;
       page?: number;
       limit?: number;
     },
   ) {
-    const product = await this.prisma.product.findFirst({ where: { id: productId, businessId } });
+    const [product, business] = await Promise.all([
+      this.prisma.product.findFirst({ where: { id: productId, businessId } }),
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { warehousesEnabled: true },
+      }),
+    ]);
     if (!product) throw new NotFoundException("Producto no encontrado");
+
+    const warehousesEnabled = Boolean(business?.warehousesEnabled);
+    const rawWarehouseFilter = filters?.warehouseId?.trim() || undefined;
+
+    if (rawWarehouseFilter && !warehousesEnabled) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'WAREHOUSES_NOT_ENABLED',
+        message: 'El módulo de bodegas no está activado para este negocio.',
+      });
+    }
 
     const where: any = { productId, businessId };
     if (filters?.type) where.type = filters.type;
     if (filters?.from || filters?.to) {
       where.createdAt = buildBusinessDateRangeFromToNow(filters.from, filters.to);
+    }
+
+    let mainWh: { id: string; name: string } | null = null;
+    let selectedWarehouse: { id: string; name: string; isMain: boolean } | null = null;
+
+    if (warehousesEnabled) {
+      const warehouses = await this.prisma.posWarehouse.findMany({
+        where: { businessId },
+        select: { id: true, name: true, isMain: true },
+      });
+      mainWh = warehouses.find((w) => w.isMain) ?? null;
+
+      if (rawWarehouseFilter) {
+        if (
+          rawWarehouseFilter.toUpperCase() === 'MAIN' ||
+          (mainWh && rawWarehouseFilter === mainWh.id)
+        ) {
+          where.warehouseId = null;
+          selectedWarehouse = mainWh
+            ? { id: mainWh.id, name: mainWh.name, isMain: true }
+            : { id: 'MAIN', name: 'Principal', isMain: true };
+        } else {
+          const target = warehouses.find((w) => w.id === rawWarehouseFilter);
+          if (!target) {
+            throw new NotFoundException({
+              statusCode: 404,
+              error: 'Not Found',
+              code: 'WAREHOUSE_NOT_FOUND',
+              message: 'Bodega no encontrada en este negocio.',
+            });
+          }
+          where.warehouseId = target.id;
+          selectedWarehouse = { id: target.id, name: target.name, isMain: false };
+        }
+      }
     }
 
     const page = Math.max(1, Number(filters?.page) || 1);
@@ -2919,7 +3072,12 @@ export class ProductsService {
       this.prisma.stockMovement.count({ where }),
       this.prisma.stockMovement.findMany({
         where,
-        include: { user: { select: { id: true, name: true, email: true } } },
+        include: {
+          user: { select: { id: true, name: true, email: true } },
+          ...(warehousesEnabled
+            ? { warehouse: { select: { id: true, name: true, isMain: true } } }
+            : {}),
+        },
         orderBy: { createdAt: "desc" },
         skip,
         take: limit,
@@ -2934,9 +3092,16 @@ export class ProductsService {
         unit: product.unit || 'UND',
         trackStock: product.trackStock,
       },
-      data: data.map((m) => ({
+      ...(warehousesEnabled ? { selectedWarehouse } : {}),
+      data: data.map((m: any) => ({
         ...m,
         typeLabel: getStockMovementTypeLabel(m.type),
+        ...(warehousesEnabled
+          ? {
+              warehouseName: m.warehouse?.name ?? mainWh?.name ?? 'Principal',
+              warehouseIsMain: m.warehouse ? Boolean(m.warehouse.isMain) : true,
+            }
+          : {}),
       })),
       pagination: {
         page,

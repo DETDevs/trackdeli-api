@@ -241,7 +241,15 @@ export class SuperAdminUpdateBusinessDto extends UpdateBusinessDto {
 
   @IsOptional()
   @IsBoolean()
+  cobrosDisbursementsEnabled?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
   userPermissionsEnabled?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  warehousesEnabled?: boolean;
 
   @IsOptional()
   @IsInt({ message: 'El límite diario de lecturas de facturas debe ser un número entero.' })

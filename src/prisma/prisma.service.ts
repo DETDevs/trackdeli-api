@@ -2527,6 +2527,8 @@ WHERE a."customerId" = c."id"
         ['462a · ensurePreventaOverDispatchSchema', () => this.ensurePreventaOverDispatchSchema()],
         ['463a · ensureCreditPaymentCashRegisterSchema', () => this.ensureCreditPaymentCashRegisterSchema()],
         ['469a · ensurePreventaMobileDevicesSchema', () => this.ensurePreventaMobileDevicesSchema()],
+        ['468b · ensureWarehousesSchema', () => this.ensureWarehousesSchema()],
+        ['474a · ensureCobrosDisbursementsSchema', () => this.ensureCobrosDisbursementsSchema()],
         ['ensureTaxConfigurationBackfilled', () => this.ensureTaxConfigurationBackfilled()],
         ['ensurePosPoliciesBackfilled', () => this.ensurePosPoliciesBackfilled()],
         ['ensurePosPaymentsBackfilled', () => this.ensurePosPaymentsBackfilled()],
@@ -11296,6 +11298,634 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 469a - Columnas deviceScope e índice de teléfonos POS/Preventa sincronizados.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 468b - Bodegas dentro de una sucursal (opt-in por negocio):
+   * - businesses."warehousesEnabled" BOOLEAN NOT NULL DEFAULT false
+   * - pos_warehouses, pos_warehouse_stocks, pos_warehouse_transfer_counters,
+   *   pos_warehouse_transfers, pos_warehouse_transfer_items
+   * - warehouseId opcional en pos_stock_movements, pos_purchases, pos_inventory_adjustments
+   * DDL idempotente con withAdvisoryLock(340046). Una sentencia por llamada.
+   */
+  private async ensureWarehousesSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340046,
+      'ensureWarehousesSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "warehousesEnabled" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouses" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "name" VARCHAR(100) NOT NULL,
+            "code" VARCHAR(30),
+            "isMain" BOOLEAN NOT NULL DEFAULT false,
+            "isActive" BOOLEAN NOT NULL DEFAULT true,
+            "notes" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouses_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouses_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouses_businessId_isActive_idx"
+            ON "pos_warehouses"("businessId", "isActive");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouses_businessId_name_lower_uidx"
+            ON "pos_warehouses"("businessId", LOWER(BTRIM("name")));
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouses_businessId_main_uidx"
+            ON "pos_warehouses"("businessId")
+            WHERE "isMain" = true;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_stocks" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "warehouseId" TEXT NOT NULL,
+            "productId" TEXT NOT NULL,
+            "quantity" DECIMAL(12, 3) NOT NULL DEFAULT 0,
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouse_stocks_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouse_stocks_quantity_nonneg" CHECK ("quantity" >= 0),
+            CONSTRAINT "pos_warehouse_stocks_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_stocks_warehouseId_fkey" FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_stocks_productId_fkey" FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouse_stocks_warehouseId_productId_key"
+            ON "pos_warehouse_stocks"("warehouseId", "productId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_stocks_businessId_productId_idx"
+            ON "pos_warehouse_stocks"("businessId", "productId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_stocks_businessId_warehouseId_idx"
+            ON "pos_warehouse_stocks"("businessId", "warehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_transfer_counters" (
+            "businessId" TEXT NOT NULL,
+            "lastNumber" INTEGER NOT NULL DEFAULT 0,
+            CONSTRAINT "pos_warehouse_transfer_counters_pkey" PRIMARY KEY ("businessId"),
+            CONSTRAINT "pos_warehouse_transfer_counters_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_transfers" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "transferNumber" VARCHAR(30) NOT NULL,
+            "fromWarehouseId" TEXT NOT NULL,
+            "toWarehouseId" TEXT NOT NULL,
+            "status" VARCHAR(20) NOT NULL DEFAULT 'COMPLETED',
+            "notes" TEXT,
+            "clientRequestId" VARCHAR(100),
+            "createdById" TEXT NOT NULL,
+            "voidedAt" TIMESTAMPTZ,
+            "voidedById" TEXT,
+            "voidReason" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouse_transfers_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouse_transfers_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_fromWarehouseId_fkey" FOREIGN KEY ("fromWarehouseId") REFERENCES "pos_warehouses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_toWarehouseId_fkey" FOREIGN KEY ("toWarehouseId") REFERENCES "pos_warehouses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_createdById_fkey" FOREIGN KEY ("createdById") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_voidedById_fkey" FOREIGN KEY ("voidedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_transferNumber_key"
+            ON "pos_warehouse_transfers"("businessId", "transferNumber");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_clientRequestId_key"
+            ON "pos_warehouse_transfers"("businessId", "clientRequestId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_createdAt_idx"
+            ON "pos_warehouse_transfers"("businessId", "createdAt");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_fromWarehouseId_idx"
+            ON "pos_warehouse_transfers"("businessId", "fromWarehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_toWarehouseId_idx"
+            ON "pos_warehouse_transfers"("businessId", "toWarehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_transfer_items" (
+            "id" TEXT NOT NULL,
+            "transferId" TEXT NOT NULL,
+            "productId" TEXT NOT NULL,
+            "productNameSnapshot" VARCHAR(200) NOT NULL,
+            "unitSnapshot" VARCHAR(20) NOT NULL DEFAULT 'UND',
+            "presentationId" TEXT,
+            "presentationName" VARCHAR(80),
+            "conversionFactor" DECIMAL(12, 3) NOT NULL DEFAULT 1,
+            "quantity" DECIMAL(12, 3) NOT NULL,
+            "baseQuantity" DECIMAL(12, 3) NOT NULL,
+            "fromStockBefore" DECIMAL(12, 3) NOT NULL,
+            "fromStockAfter" DECIMAL(12, 3) NOT NULL,
+            "toStockBefore" DECIMAL(12, 3) NOT NULL,
+            "toStockAfter" DECIMAL(12, 3) NOT NULL,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouse_transfer_items_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouse_transfer_items_transferId_fkey" FOREIGN KEY ("transferId") REFERENCES "pos_warehouse_transfers"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfer_items_productId_fkey" FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfer_items_presentationId_fkey" FOREIGN KEY ("presentationId") REFERENCES "pos_product_presentations"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfer_items_transferId_idx"
+            ON "pos_warehouse_transfer_items"("transferId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfer_items_productId_idx"
+            ON "pos_warehouse_transfer_items"("productId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_stock_movements"
+            ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_movements_businessId_warehouseId_createdAt_idx"
+            ON "pos_stock_movements"("businessId", "warehouseId", "createdAt");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_purchases"
+            ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_purchases_businessId_warehouseId_idx"
+            ON "pos_purchases"("businessId", "warehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_inventory_adjustments"
+            ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_inventory_adjustments_businessId_warehouseId_createdAt_idx"
+            ON "pos_inventory_adjustments"("businessId", "warehouseId", "createdAt");
+        `);
+
+        // 468c: Asegurar llaves foráneas a pos_warehouses con ON DELETE NO ACTION (sin duplicados).
+        // Si existía una llave vieja con ON DELETE SET NULL (confdeltype = 'n'), se reemplaza por NO ACTION ('a').
+        const warehouseFkSpecs = [
+          {
+            table: 'pos_stock_movements',
+            constraint: 'pos_stock_movements_warehouseId_fkey',
+          },
+          {
+            table: 'pos_purchases',
+            constraint: 'pos_purchases_warehouseId_fkey',
+          },
+          {
+            table: 'pos_inventory_adjustments',
+            constraint: 'pos_inventory_adjustments_warehouseId_fkey',
+          },
+        ];
+
+        for (const spec of warehouseFkSpecs) {
+          const existingFks = await tx.$queryRawUnsafe<
+            Array<{ conname: string; confdeltype: string }>
+          >(
+            `SELECT c.conname, c.confdeltype::text AS confdeltype
+             FROM pg_constraint c
+             JOIN pg_class rel ON rel.oid = c.conrelid
+             JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+             JOIN pg_attribute att ON att.attrelid = rel.oid AND att.attnum = ANY(c.conkey)
+             WHERE nsp.nspname = 'public'
+               AND rel.relname = $1
+               AND c.contype = 'f'
+               AND att.attname = 'warehouseId'`,
+            spec.table,
+          );
+
+          let hasValidNoActionFk = false;
+          for (const fk of existingFks) {
+            if (fk.conname === spec.constraint && fk.confdeltype === 'a') {
+              hasValidNoActionFk = true;
+            } else {
+              await tx.$executeRawUnsafe(
+                `ALTER TABLE "${spec.table}" DROP CONSTRAINT IF EXISTS "${fk.conname}";`,
+              );
+            }
+          }
+
+          if (!hasValidNoActionFk) {
+            await tx.$executeRawUnsafe(
+              `ALTER TABLE "${spec.table}" ADD CONSTRAINT "${spec.constraint}" FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE NO ACTION ON UPDATE CASCADE;`,
+            );
+          }
+        }
+
+        this.logger.log(
+          '[PrismaService] ✓ 468b - Tablas de bodegas, saldos, traspasos y columnas warehouseId sincronizadas.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 474a - NEXOL Cobros: Módulo "Egresos y retenciones" (opt-in por negocio):
+   * - businesses."cobrosDisbursementsEnabled" BOOLEAN NOT NULL DEFAULT false
+   * - Tablas: cobros_disbursement_configs, cobros_disbursement_sequences,
+   *   cobros_withholding_types, cobros_beneficiaries, cobros_recurring_disbursements,
+   *   cobros_disbursements, cobros_withholding_remittances, cobros_disbursement_withholdings
+   * - Columnas aditivas: cobros_expenses."disbursementId", cobros_cash_movements."withholdingRemittanceId"
+   * DDL idempotente con withAdvisoryLock(340047). Una sentencia por llamada.
+   */
+  private async ensureCobrosDisbursementsSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340047,
+      'ensureCobrosDisbursementsSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "cobrosDisbursementsEnabled" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_disbursement_configs" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "requireAuthorization" BOOLEAN NOT NULL DEFAULT true,
+            "requireFundsReceived" BOOLEAN NOT NULL DEFAULT false,
+            "allowSelfAuthorize" BOOLEAN NOT NULL DEFAULT false,
+            "signatures" JSONB NOT NULL DEFAULT '[]'::jsonb,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_disbursement_configs_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_disbursement_configs_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_disbursement_configs_businessId_key"
+            ON "cobros_disbursement_configs"("businessId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_disbursement_sequences" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "unitId" TEXT,
+            "unitScopeKey" VARCHAR(80) NOT NULL,
+            "docType" VARCHAR(30) NOT NULL,
+            "prefix" VARCHAR(20) NOT NULL,
+            "nextNumber" INTEGER NOT NULL DEFAULT 1,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_disbursement_sequences_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_disbursement_sequences_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursement_sequences_unitId_fkey" FOREIGN KEY ("unitId") REFERENCES "cobros_units"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_disbursement_sequences_businessId_unitScopeKey_docType_key"
+            ON "cobros_disbursement_sequences"("businessId", "unitScopeKey", "docType");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursement_sequences_businessId_unitId_idx"
+            ON "cobros_disbursement_sequences"("businessId", "unitId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_withholding_types" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "name" VARCHAR(120) NOT NULL,
+            "ratePct" DECIMAL(7, 4) NOT NULL,
+            "entityName" VARCHAR(120) NOT NULL,
+            "minAmount" DECIMAL(12, 2),
+            "isActive" BOOLEAN NOT NULL DEFAULT true,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_withholding_types_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_withholding_types_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_withholding_types_businessId_isActive_idx"
+            ON "cobros_withholding_types"("businessId", "isActive");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_withholding_types_businessId_name_lower_uidx"
+            ON "cobros_withholding_types"("businessId", LOWER(BTRIM("name")));
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_beneficiaries" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "name" VARCHAR(160) NOT NULL,
+            "taxId" VARCHAR(40),
+            "phone" VARCHAR(40),
+            "defaultCategoryId" TEXT,
+            "defaultWithholdingTypeIds" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+            "notes" TEXT,
+            "isActive" BOOLEAN NOT NULL DEFAULT true,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_beneficiaries_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_beneficiaries_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "cobros_beneficiaries_defaultCategoryId_fkey" FOREIGN KEY ("defaultCategoryId") REFERENCES "cobros_expense_categories"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_beneficiaries_businessId_isActive_idx"
+            ON "cobros_beneficiaries"("businessId", "isActive");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_beneficiaries_businessId_name_lower_uidx"
+            ON "cobros_beneficiaries"("businessId", LOWER(BTRIM("name")));
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_recurring_disbursements" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "unitId" TEXT,
+            "beneficiaryId" TEXT,
+            "beneficiaryName" VARCHAR(160) NOT NULL,
+            "categoryId" TEXT NOT NULL,
+            "concept" VARCHAR(300) NOT NULL,
+            "currency" VARCHAR(10) NOT NULL DEFAULT 'NIO',
+            "grossAmount" DECIMAL(12, 2) NOT NULL,
+            "withholdingBase" DECIMAL(12, 2),
+            "withholdingTypeIds" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+            "method" VARCHAR(20) NOT NULL DEFAULT 'CASH',
+            "fromCashRegister" BOOLEAN NOT NULL DEFAULT false,
+            "frequency" VARCHAR(20) NOT NULL,
+            "dayOfMonth" INTEGER NOT NULL DEFAULT 1,
+            "secondDayOfMonth" INTEGER,
+            "isActive" BOOLEAN NOT NULL DEFAULT true,
+            "lastGeneratedPeriod" VARCHAR(20),
+            "createdById" VARCHAR(100) NOT NULL,
+            "createdByName" VARCHAR(120),
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_recurring_disbursements_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_recurring_disbursements_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "cobros_recurring_disbursements_unitId_fkey" FOREIGN KEY ("unitId") REFERENCES "cobros_units"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "cobros_recurring_disbursements_beneficiaryId_fkey" FOREIGN KEY ("beneficiaryId") REFERENCES "cobros_beneficiaries"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+            CONSTRAINT "cobros_recurring_disbursements_categoryId_fkey" FOREIGN KEY ("categoryId") REFERENCES "cobros_expense_categories"("id") ON DELETE RESTRICT ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_recurring_disbursements_businessId_isActive_idx"
+            ON "cobros_recurring_disbursements"("businessId", "isActive");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_disbursements" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "unitId" TEXT,
+            "status" VARCHAR(25) NOT NULL DEFAULT 'DRAFT',
+            "authorizationNumber" VARCHAR(40),
+            "voucherNumber" VARCHAR(40),
+            "beneficiaryId" TEXT,
+            "beneficiaryName" VARCHAR(160) NOT NULL,
+            "beneficiaryTaxId" VARCHAR(40),
+            "categoryId" TEXT NOT NULL,
+            "concept" VARCHAR(300) NOT NULL,
+            "date" TIMESTAMPTZ NOT NULL,
+            "currency" VARCHAR(10) NOT NULL DEFAULT 'NIO',
+            "exchangeRate" DECIMAL(12, 4) NOT NULL DEFAULT 1,
+            "grossAmount" DECIMAL(12, 2) NOT NULL,
+            "grossAmountNio" DECIMAL(12, 2) NOT NULL,
+            "withholdingBase" DECIMAL(12, 2) NOT NULL,
+            "totalWithholdings" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+            "totalWithholdingsNio" DECIMAL(12, 2) NOT NULL DEFAULT 0,
+            "netAmount" DECIMAL(12, 2) NOT NULL,
+            "netAmountNio" DECIMAL(12, 2) NOT NULL,
+            "method" VARCHAR(20) NOT NULL DEFAULT 'CASH',
+            "reference" VARCHAR(120),
+            "fromCashRegister" BOOLEAN NOT NULL DEFAULT false,
+            "registerId" TEXT,
+            "expenseId" VARCHAR(100),
+            "notes" TEXT,
+            "clientRequestId" VARCHAR(100),
+            "isHistorical" BOOLEAN NOT NULL DEFAULT false,
+            "importHash" VARCHAR(64),
+            "recurringId" TEXT,
+            "recurringPeriodKey" VARCHAR(20),
+            "requestedById" VARCHAR(100) NOT NULL,
+            "requestedByName" VARCHAR(120),
+            "requestedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "authorizedById" VARCHAR(100),
+            "authorizedByName" VARCHAR(120),
+            "authorizedAt" TIMESTAMPTZ,
+            "fundsReceivedById" VARCHAR(100),
+            "fundsReceivedByName" VARCHAR(120),
+            "fundsReceivedAt" TIMESTAMPTZ,
+            "fundsReceivedNote" TEXT,
+            "paidById" VARCHAR(100),
+            "paidByName" VARCHAR(120),
+            "paidAt" TIMESTAMPTZ,
+            "voidedById" VARCHAR(100),
+            "voidedByName" VARCHAR(120),
+            "voidedAt" TIMESTAMPTZ,
+            "voidReason" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_disbursements_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_disbursements_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursements_unitId_fkey" FOREIGN KEY ("unitId") REFERENCES "cobros_units"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursements_beneficiaryId_fkey" FOREIGN KEY ("beneficiaryId") REFERENCES "cobros_beneficiaries"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursements_categoryId_fkey" FOREIGN KEY ("categoryId") REFERENCES "cobros_expense_categories"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursements_registerId_fkey" FOREIGN KEY ("registerId") REFERENCES "cobros_cash_registers"("id") ON DELETE SET NULL ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursements_recurringId_fkey" FOREIGN KEY ("recurringId") REFERENCES "cobros_recurring_disbursements"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_disbursements_businessId_clientRequestId_key"
+            ON "cobros_disbursements"("businessId", "clientRequestId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_disbursements_businessId_importHash_key"
+            ON "cobros_disbursements"("businessId", "importHash");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_disbursements_recurringId_recurringPeriodKey_key"
+            ON "cobros_disbursements"("recurringId", "recurringPeriodKey");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursements_businessId_status_date_idx"
+            ON "cobros_disbursements"("businessId", "status", "date");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursements_businessId_unitId_date_idx"
+            ON "cobros_disbursements"("businessId", "unitId", "date");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursements_businessId_categoryId_date_idx"
+            ON "cobros_disbursements"("businessId", "categoryId", "date");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursements_businessId_beneficiaryId_idx"
+            ON "cobros_disbursements"("businessId", "beneficiaryId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_withholding_remittances" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "unitId" TEXT,
+            "entityName" VARCHAR(120) NOT NULL,
+            "date" TIMESTAMPTZ NOT NULL,
+            "currency" VARCHAR(10) NOT NULL DEFAULT 'NIO',
+            "exchangeRate" DECIMAL(12, 4) NOT NULL DEFAULT 1,
+            "totalAmount" DECIMAL(12, 2) NOT NULL,
+            "totalAmountNio" DECIMAL(12, 2) NOT NULL,
+            "method" VARCHAR(20) NOT NULL,
+            "reference" VARCHAR(120),
+            "fromCashRegister" BOOLEAN NOT NULL DEFAULT false,
+            "registerId" TEXT,
+            "notes" TEXT,
+            "status" VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+            "createdById" VARCHAR(100) NOT NULL,
+            "createdByName" VARCHAR(120),
+            "voidedById" VARCHAR(100),
+            "voidedByName" VARCHAR(120),
+            "voidedAt" TIMESTAMPTZ,
+            "voidReason" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_withholding_remittances_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_withholding_remittances_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "cobros_withholding_remittances_unitId_fkey" FOREIGN KEY ("unitId") REFERENCES "cobros_units"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "cobros_withholding_remittances_registerId_fkey" FOREIGN KEY ("registerId") REFERENCES "cobros_cash_registers"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_withholding_remittances_businessId_entityName_date_idx"
+            ON "cobros_withholding_remittances"("businessId", "entityName", "date");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_withholding_remittances_businessId_status_date_idx"
+            ON "cobros_withholding_remittances"("businessId", "status", "date");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "cobros_disbursement_withholdings" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "disbursementId" TEXT NOT NULL,
+            "withholdingTypeId" TEXT NOT NULL,
+            "nameSnapshot" VARCHAR(120) NOT NULL,
+            "entityNameSnapshot" VARCHAR(120) NOT NULL,
+            "ratePctSnapshot" DECIMAL(7, 4) NOT NULL,
+            "minAmountSnapshot" DECIMAL(12, 2),
+            "baseAmount" DECIMAL(12, 2) NOT NULL,
+            "amount" DECIMAL(12, 2) NOT NULL,
+            "amountNio" DECIMAL(12, 2) NOT NULL,
+            "certificateNumber" VARCHAR(40),
+            "status" VARCHAR(20) NOT NULL DEFAULT 'DRAFT',
+            "remittanceId" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "cobros_disbursement_withholdings_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "cobros_disbursement_withholdings_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursement_withholdings_disbursementId_fkey" FOREIGN KEY ("disbursementId") REFERENCES "cobros_disbursements"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursement_withholdings_withholdingTypeId_fkey" FOREIGN KEY ("withholdingTypeId") REFERENCES "cobros_withholding_types"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "cobros_disbursement_withholdings_remittanceId_fkey" FOREIGN KEY ("remittanceId") REFERENCES "cobros_withholding_remittances"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursement_withholdings_businessId_status_entity_idx"
+            ON "cobros_disbursement_withholdings"("businessId", "status", "entityNameSnapshot");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursement_withholdings_disbursementId_idx"
+            ON "cobros_disbursement_withholdings"("disbursementId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursement_withholdings_withholdingTypeId_idx"
+            ON "cobros_disbursement_withholdings"("withholdingTypeId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "cobros_disbursement_withholdings_remittanceId_idx"
+            ON "cobros_disbursement_withholdings"("remittanceId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "cobros_expenses"
+            ADD COLUMN IF NOT EXISTS "disbursementId" VARCHAR(100);
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "cobros_expenses_disbursementId_key"
+            ON "cobros_expenses"("disbursementId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "cobros_cash_movements"
+            ADD COLUMN IF NOT EXISTS "withholdingRemittanceId" VARCHAR(100);
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 474a - Tablas de Egresos y retenciones (NEXOL Cobros) sincronizadas.',
         );
       },
     );

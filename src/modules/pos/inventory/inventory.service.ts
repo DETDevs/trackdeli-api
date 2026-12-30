@@ -18,6 +18,7 @@ import { validateProductQuantity, round3 } from '../products/product-unit.util';
 import { assertNotVariantParent } from '../products/variant.utils';
 
 import { BatchesService } from '../batches/batches.service';
+import { WarehousesService } from '../warehouses/warehouses.service';
 import { buildBusinessDateRange } from '../../../common/utils/date.util';
 import { PushService } from '../push/push.service';
 
@@ -32,6 +33,7 @@ export class InventoryService {
     private readonly auditService: AuditService,
     private readonly batchesService: BatchesService,
     private readonly pushService: PushService,
+    private readonly warehousesService: WarehousesService,
   ) {}
 
   async createAdjustment(
@@ -81,7 +83,16 @@ export class InventoryService {
         );
       }
 
-      // Lock product row to prevent race conditions with sales
+      // 468b: Resolver bodega opcional (vacío o principal -> null)
+      const targetWh = await this.warehousesService.resolveWarehouseForOperation(
+        tx,
+        businessId,
+        dto.warehouseId,
+      );
+      const isSecondaryWh = Boolean(targetWh && !targetWh.isMain);
+      const effectiveWarehouseId = isSecondaryWh ? targetWh!.id : null;
+
+      // Lock product row to prevent race conditions with sales (orden estricto: pos_products -> pos_warehouse_stocks)
       await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${dto.productId} FOR UPDATE`;
       const product = await tx.product.findFirst({
         where: { id: dto.productId, businessId },
@@ -112,7 +123,35 @@ export class InventoryService {
         });
       }
 
-      const currentStock = Number(product.stock);
+      const business = await tx.business.findUnique({
+        where: { id: businessId },
+        select: { id: true, tracksBatches: true },
+      });
+      const isTracked = this.batchesService.isTracked(business, product);
+
+      let lockedWhRow: { id: string; warehouseId: string; productId: string; quantity: number } | null = null;
+      if (isSecondaryWh && effectiveWarehouseId) {
+        this.warehousesService.assertProductEligibleForSecondaryWarehouse(product);
+        if (isTracked) {
+          throw new BadRequestException({
+            statusCode: 400,
+            error: 'Bad Request',
+            code: 'BATCH_PRODUCT_WAREHOUSE_NOT_SUPPORTED',
+            message: `El producto "${product.name}" usa control de lotes y vencimientos. En esta versión solo puede ajustarse en la bodega principal.`,
+          });
+        }
+        const lockedMap = await this.warehousesService.ensureAndLockWarehouseStocksInTx(
+          tx,
+          businessId,
+          [effectiveWarehouseId],
+          [product.id],
+        );
+        lockedWhRow = lockedMap.get(`${effectiveWarehouseId}:${product.id}`) || null;
+      }
+
+      const currentStock = isSecondaryWh
+        ? (lockedWhRow?.quantity ?? 0)
+        : Number(product.stock);
       const prodUnitCode = (product.unit || 'UND').trim().toUpperCase();
       const unitRow = await tx.posUnit.findUnique({
         where: { businessId_code: { businessId, code: prodUnitCode } },
@@ -165,18 +204,20 @@ export class InventoryService {
       const stockBefore = currentStock;
       const stockAfter = round3(stockBefore + qtyDelta);
       const minStockNum = Number((product as any).minStock || 0);
-      if (product.trackStock && minStockNum > 0 && stockBefore > minStockNum && stockAfter <= minStockNum) {
+      if (!isSecondaryWh && product.trackStock && minStockNum > 0 && stockBefore > minStockNum && stockAfter <= minStockNum) {
         crossedMinStock = true;
       }
 
-      if (stockAfter < 0 && !policies.allowNegativeStock) {
+      // 468b: Las bodegas secundarias NUNCA quedan en negativo, aunque allowNegativeStock = true
+      if (stockAfter < 0 && (isSecondaryWh || !policies.allowNegativeStock)) {
+        const whScopeMsg = isSecondaryWh ? ` en "${targetWh!.name}"` : '';
         throw new UnprocessableEntityException({
           statusCode: 422,
           error: 'Unprocessable Entity',
           code: 'INSUFFICIENT_STOCK',
           message: {
             code: 'INSUFFICIENT_STOCK',
-            message: `Stock insuficiente para realizar el ajuste en "${product.name}". Disponible: ${stockBefore}, solicitado cambio: ${qtyDelta}, stock resultante: ${stockAfter}.`,
+            message: `Existencia insuficiente${whScopeMsg} para realizar el ajuste en "${product.name}". Disponible: ${stockBefore}, cambio solicitado: ${qtyDelta}, resultante: ${stockAfter}.`,
             productId: product.id,
             productName: product.name,
             available: stockBefore,
@@ -193,14 +234,13 @@ export class InventoryService {
         });
       }
 
-      const business = await tx.business.findUnique({
-        where: { id: businessId },
-        select: { id: true, tracksBatches: true },
-      });
-      const isTracked = this.batchesService.isTracked(business, product);
-
       let adjustedBatchId: string | null = null;
-      if (isTracked) {
+      if (isSecondaryWh && lockedWhRow) {
+        await tx.posWarehouseStock.update({
+          where: { id: lockedWhRow.id },
+          data: { quantity: stockAfter },
+        });
+      } else if (isTracked) {
         const adjustRes = await this.batchesService.adjust(tx, {
           businessId,
           productId: product.id,
@@ -226,6 +266,7 @@ export class InventoryService {
       const adjustment = await tx.inventoryAdjustment.create({
         data: {
           businessId,
+          warehouseId: effectiveWarehouseId,
           productId: product.id,
           type: dto.type,
           qtyDelta,
@@ -245,6 +286,7 @@ export class InventoryService {
       await tx.stockMovement.create({
         data: {
           businessId,
+          warehouseId: effectiveWarehouseId,
           productId: product.id,
           userId,
           type: StockMovementType.AJUSTE,
@@ -252,7 +294,9 @@ export class InventoryService {
           stockBefore,
           stockAfter,
           cost: costAtTimeDec,
-          concept: `Ajuste ${dto.type}: ${dto.reason.trim()}`,
+          concept: isSecondaryWh
+            ? `Ajuste ${dto.type} [${targetWh!.name}]: ${dto.reason.trim()}`
+            : `Ajuste ${dto.type}: ${dto.reason.trim()}`,
           reference: adjustment.id,
           batchId: adjustedBatchId,
         },
@@ -353,11 +397,40 @@ export class InventoryService {
     const crossedMinStockIds = new Set<string>();
 
     const result = await this.prisma.$transaction(async (tx) => {
+      const targetWh = await this.warehousesService.resolveWarehouseForOperation(
+        tx,
+        businessId,
+        dto.warehouseId,
+      );
+      const isSecondaryWh = Boolean(targetWh && !targetWh.isMain);
+      const effectiveWarehouseId = isSecondaryWh ? targetWh!.id : null;
+
+      // 468b: Orden estricto: pos_products ORDER BY id ASC -> pos_warehouse_stocks ORDER BY id ASC
+      const orderedCountProdIds = Array.from(
+        new Set(sortedLines.map((l) => l.productId)),
+      ).sort();
+      if (orderedCountProdIds.length > 0) {
+        await tx.$executeRaw`
+          SELECT "id" FROM "pos_products"
+          WHERE "businessId" = ${businessId}
+            AND "id" = ANY(${orderedCountProdIds}::text[])
+          ORDER BY "id" ASC
+          FOR UPDATE;
+        `;
+      }
+      const lockedCountWhStocks = isSecondaryWh && effectiveWarehouseId
+        ? await this.warehousesService.ensureAndLockWarehouseStocksInTx(
+            tx,
+            businessId,
+            [effectiveWarehouseId],
+            orderedCountProdIds,
+          )
+        : null;
+
       const processedAdjustments: any[] = [];
       let totalCostImpactDec = new Prisma.Decimal(0);
 
       for (const line of sortedLines) {
-        await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${line.productId} FOR UPDATE`;
         const product = await tx.product.findFirst({
           where: { id: line.productId, businessId },
         });
@@ -397,16 +470,31 @@ export class InventoryService {
         });
         const isTracked = this.batchesService.isTracked(business, product);
 
-        const stockBefore = Number(product.stock);
-        const batchesSum = isTracked
+        if (isSecondaryWh) {
+          this.warehousesService.assertProductEligibleForSecondaryWarehouse(product);
+          if (isTracked) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'BATCH_PRODUCT_WAREHOUSE_NOT_SUPPORTED',
+              message: `El producto "${product.name}" usa control de lotes y vencimientos. En esta versión solo puede contarse en la bodega principal.`,
+            });
+          }
+        }
+
+        const whRow = isSecondaryWh && lockedCountWhStocks && effectiveWarehouseId
+          ? lockedCountWhStocks.get(`${effectiveWarehouseId}:${product.id}`)!
+          : null;
+        const stockBefore = isSecondaryWh ? (whRow?.quantity ?? 0) : Number(product.stock);
+        const batchesSum = !isSecondaryWh && isTracked
           ? await this.batchesService.getBatchesSum(tx, businessId, product.id)
           : stockBefore;
-        const qtyDelta = isTracked
+        const qtyDelta = !isSecondaryWh && isTracked
           ? round3(validCounted - batchesSum)
           : round3(validCounted - stockBefore);
         const stockAfter = validCounted;
 
-        if (stockAfter < 0 && !policies.allowNegativeStock) {
+        if (stockAfter < 0 && (isSecondaryWh || !policies.allowNegativeStock)) {
           throw new UnprocessableEntityException({
             statusCode: 422,
             error: 'Unprocessable Entity',
@@ -429,7 +517,12 @@ export class InventoryService {
         }
 
         let batchIdForMovement: string | null = null;
-        if (isTracked) {
+        if (isSecondaryWh && whRow) {
+          await tx.posWarehouseStock.update({
+            where: { id: whRow.id },
+            data: { quantity: stockAfter },
+          });
+        } else if (isTracked) {
           if (qtyDelta !== 0) {
             const adjRes = await this.batchesService.adjust(tx, {
               businessId,
@@ -460,11 +553,14 @@ export class InventoryService {
         const adjustment = await tx.inventoryAdjustment.create({
           data: {
             businessId,
+            warehouseId: effectiveWarehouseId,
             productId: product.id,
             type: InventoryAdjustmentType.COUNT,
             qtyDelta,
             reason: dto.reason.trim(),
-            notes: `Conteo por lotes (${dto.lines.length} productos)`,
+            notes: isSecondaryWh
+              ? `Conteo por lotes en ${targetWh!.name} (${dto.lines.length} productos)`
+              : `Conteo por lotes (${dto.lines.length} productos)`,
             userId,
             costAtTime: costAtTimeDec,
           },
@@ -473,6 +569,7 @@ export class InventoryService {
         await tx.stockMovement.create({
           data: {
             businessId,
+            warehouseId: effectiveWarehouseId,
             productId: product.id,
             userId,
             type: StockMovementType.AJUSTE,
@@ -489,7 +586,7 @@ export class InventoryService {
         const costImpact = Number(costImpactDec.toDecimalPlaces(2));
 
         const minStockNum = Number((product as any).minStock || 0);
-        if (product.trackStock && minStockNum > 0 && stockBefore > minStockNum && stockAfter <= minStockNum) {
+        if (!isSecondaryWh && product.trackStock && minStockNum > 0 && stockBefore > minStockNum && stockAfter <= minStockNum) {
           crossedMinStockIds.add(product.id);
         }
 

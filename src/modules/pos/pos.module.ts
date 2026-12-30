@@ -44,6 +44,7 @@ import { PushModule } from './push/push.module';
 import { PreventaModule } from './preventa/preventa.module';
 import { TransfersModule } from './transfers/transfers.module';
 import { WarrantiesModule } from './warranties/warranties.module';
+import { WarehousesModule } from './warehouses/warehouses.module';
 
 @Module({
   imports: [
@@ -88,10 +89,11 @@ import { WarrantiesModule } from './warranties/warranties.module';
     PreventaModule,
     TransfersModule,
     WarrantiesModule,
+    WarehousesModule,
   ],
   controllers: [PosUsersController],
   providers: [PosUsersService],
-  exports: [ProductFieldsModule, UnitsModule, PosPermissionsModule, AuditModule, PoliciesModule, ApprovalsModule, IdempotencyModule, ExchangeRateModule, PosDevicesModule, WorkshopModule, KitchenModule, PayablesModule, ExpensesModule, PrintAuditModule, BatchesModule, ReceiptLinksModule, PresaleTicketsModule, BanksModule, ChannelsModule, PosQuotesModule, PromotionsModule, PushModule, PreventaModule, TransfersModule, WarrantiesModule],
+  exports: [ProductFieldsModule, UnitsModule, PosPermissionsModule, AuditModule, PoliciesModule, ApprovalsModule, IdempotencyModule, ExchangeRateModule, PosDevicesModule, WorkshopModule, KitchenModule, PayablesModule, ExpensesModule, PrintAuditModule, BatchesModule, ReceiptLinksModule, PresaleTicketsModule, BanksModule, ChannelsModule, PosQuotesModule, PromotionsModule, PushModule, PreventaModule, TransfersModule, WarrantiesModule, WarehousesModule],
 })
 export class PosModule {}
 

@@ -2,6 +2,7 @@ import {
   IsArray,
   IsNumber,
   IsNotEmpty,
+  IsOptional,
   IsString,
   ValidateNested,
   ArrayMaxSize,
@@ -33,4 +34,9 @@ export class BatchCountDto {
   @SanitizeText()
   @IsString()
   reason: string;
+
+  /** 468b: Bodega objetivo opcional (vacío = bodega principal) */
+  @IsOptional()
+  @IsString()
+  warehouseId?: string;
 }

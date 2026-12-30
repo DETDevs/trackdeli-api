@@ -8,6 +8,7 @@ import { AuditModule } from '../audit/audit.module';
 import { PosPermissionsModule } from '../permissions/permissions.module';
 import { IdempotencyModule } from '../idempotency/idempotency.module';
 import { BatchesModule } from '../batches/batches.module';
+import { WarehousesModule } from '../warehouses/warehouses.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { BatchesModule } from '../batches/batches.module';
     PosPermissionsModule,
     IdempotencyModule,
     BatchesModule,
+    WarehousesModule,
   ],
   controllers: [InventoryController],
   providers: [InventoryService],

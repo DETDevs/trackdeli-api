@@ -19,6 +19,10 @@ import {
   ResolvedUserPermissionsContext,
   UserPermissionModuleKey,
 } from '../../../common/utils/user-permissions.util';
+import {
+  formatWarehouseTransferSuggestion,
+  loadOtherWarehousesStockMap,
+} from '../warehouses/warehouse-stock-alert.util';
 
 export type SystemNotificationCategory =
   | 'MEMBERSHIP'
@@ -167,6 +171,7 @@ export class PosNotificationsCenterService {
         createdAt: true,
         billingAnchorDay: true,
         tracksBatches: true,
+        warehousesEnabled: true,
         commercialAgreement: {
           include: {
             installments: {
@@ -272,6 +277,7 @@ export class PosNotificationsCenterService {
                 Boolean(business.tracksBatches),
                 todayYmd,
                 hideCosts,
+                Boolean(business.warehousesEnabled),
               ),
             [],
           )
@@ -740,6 +746,7 @@ export class PosNotificationsCenterService {
     tracksBatches: boolean,
     todayYmd: string,
     hideCosts = false,
+    warehousesEnabled = false,
   ): Promise<SystemNotificationItem[]> {
     const items: SystemNotificationItem[] = [];
     const expiredQtyByProduct = new Map<string, number>();
@@ -888,8 +895,8 @@ export class PosNotificationsCenterService {
       },
     });
 
-    const outProducts: Array<{ name: string; stockLabel: string }> = [];
-    const lowProducts: Array<{ name: string; stockLabel: string }> = [];
+    const outProducts: Array<{ id: string; name: string; stockLabel: string }> = [];
+    const lowProducts: Array<{ id: string; name: string; stockLabel: string }> = [];
     const nearLowProducts: Array<{ name: string; stockLabel: string }> = [];
     const noCostProducts: string[] = [];
 
@@ -908,11 +915,13 @@ export class PosNotificationsCenterService {
 
       if (sellableStock <= 0) {
         outProducts.push({
+          id: p.id,
           name: p.name,
           stockLabel: expiredQty > 0 && rawStock > 0 ? '100% vencido' : `0 ${unit}`,
         });
       } else if (minStock > 0 && sellableStock <= minStock) {
         lowProducts.push({
+          id: p.id,
           name: p.name,
           stockLabel: `${sellableStock}/${minStock} ${unit}`,
         });
@@ -928,16 +937,40 @@ export class PosNotificationsCenterService {
       }
     }
 
+    const otherStockMap =
+      warehousesEnabled && (outProducts.length > 0 || lowProducts.length > 0)
+        ? await loadOtherWarehousesStockMap(this.prisma, businessId, [
+            ...outProducts.map((p) => p.id),
+            ...lowProducts.map((p) => p.id),
+          ])
+        : new Map();
+
     if (outProducts.length > 0) {
+      const outWithTransfer = warehousesEnabled
+        ? outProducts.filter((p) => (otherStockMap.get(p.id)?.length || 0) > 0)
+        : [];
+      const outBody =
+        warehousesEnabled && outWithTransfer.length > 0
+          ? outWithTransfer.length === outProducts.length
+            ? 'Sin existencias en la bodega principal, pero hay inventario en otras bodegas para traspasar.'
+            : 'Sin existencias disponibles para la venta en punto de venta. Algunos tienen existencia en otras bodegas para traspasar.'
+          : 'Sin existencias disponibles para la venta en punto de venta.';
       items.push({
         id: 'STOCK_OUT',
         fingerprint: `STOCK_OUT:${outProducts.length}:${outProducts.slice(0, 3).map((p) => p.name).join(',')}`,
         category: 'INVENTORY',
         severity: 'CRITICAL',
         title: `${outProducts.length} ${outProducts.length === 1 ? 'producto agotado' : 'productos agotados'}`,
-        body: `Sin existencias disponibles para la venta en punto de venta.`,
+        body: outBody,
         count: outProducts.length,
-        highlights: outProducts.slice(0, 3).map((p) => `${p.name} (${p.stockLabel})`),
+        highlights: outProducts.slice(0, 3).map((p) => {
+          const suggestion = warehousesEnabled
+            ? formatWarehouseTransferSuggestion(otherStockMap.get(p.id) || [])
+            : null;
+          return suggestion
+            ? `${p.name} (${p.stockLabel}) · ${suggestion}`
+            : `${p.name} (${p.stockLabel})`;
+        }),
         redirect: {
           route: '/products',
           state: { filter: 'OUT' },
@@ -947,15 +980,31 @@ export class PosNotificationsCenterService {
     }
 
     if (lowProducts.length > 0) {
+      const lowWithTransfer = warehousesEnabled
+        ? lowProducts.filter((p) => (otherStockMap.get(p.id)?.length || 0) > 0)
+        : [];
+      const lowBody =
+        warehousesEnabled && lowWithTransfer.length > 0
+          ? lowWithTransfer.length === lowProducts.length
+            ? 'Alcanzaron o bajaron del mínimo en la bodega principal. Tenés existencia en otras bodegas para traspasar.'
+            : 'Alcanzaron o bajaron del stock mínimo configurado. Algunos tienen existencia en otras bodegas para traspasar.'
+          : 'Alcanzaron o bajaron del stock mínimo configurado. Planificá reabastecimiento.';
       items.push({
         id: 'STOCK_LOW',
         fingerprint: `STOCK_LOW:${lowProducts.length}`,
         category: 'INVENTORY',
         severity: 'WARNING',
         title: `${lowProducts.length} ${lowProducts.length === 1 ? 'producto con stock bajo' : 'productos con stock bajo'}`,
-        body: `Alcanzaron o bajaron del stock mínimo configurado. Planificá reabastecimiento.`,
+        body: lowBody,
         count: lowProducts.length,
-        highlights: lowProducts.slice(0, 3).map((p) => `${p.name} (${p.stockLabel})`),
+        highlights: lowProducts.slice(0, 3).map((p) => {
+          const suggestion = warehousesEnabled
+            ? formatWarehouseTransferSuggestion(otherStockMap.get(p.id) || [])
+            : null;
+          return suggestion
+            ? `${p.name} (${p.stockLabel}) · ${suggestion}`
+            : `${p.name} (${p.stockLabel})`;
+        }),
         redirect: {
           route: '/products',
           state: { filter: 'LOW' },
