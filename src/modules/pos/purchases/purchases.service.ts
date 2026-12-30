@@ -249,6 +249,7 @@ export function computePurchasePriceSuggestions(params: {
 import { assertNotVariantParent } from '../products/variant.utils';
 
 import { BatchesService } from '../batches/batches.service';
+import { WarehousesService } from '../warehouses/warehouses.service';
 import { recalculateDependentParentsForComponents } from '../../../common/utils/service-combo.util';
 
 @Injectable()
@@ -262,6 +263,7 @@ export class PurchasesService {
     private readonly businessProductsService: BusinessProductsService,
     private readonly batchesService: BatchesService,
     private readonly sharedCatalogService: SharedCatalogService,
+    private readonly warehousesService: WarehousesService,
   ) {}
 
   async create(
@@ -444,9 +446,19 @@ export class PurchasesService {
         }
       }
 
+      // 468b: Resolver bodega destino opcional (vacío o bodega principal -> null)
+      const resolvedWarehouse = await this.warehousesService.resolveWarehouseForOperation(
+        tx,
+        businessId,
+        dto.warehouseId,
+      );
+      const isSecondaryWarehouse = Boolean(resolvedWarehouse && !resolvedWarehouse.isMain);
+      const purchaseWarehouseId = isSecondaryWarehouse ? resolvedWarehouse!.id : null;
+
       const purchase = await tx.purchase.create({
         data: {
           businessId,
+          warehouseId: purchaseWarehouseId,
           supplierId: dto.supplierId || null,
           invoiceNumber: trimmedInvoice,
           purchaseDate: parsedPurchaseDate ?? new Date(),
@@ -471,6 +483,35 @@ export class PurchasesService {
         where: { id: businessId },
         select: { id: true, tracksBatches: true, autoUpdatePriceOnPurchase: true, defaultMarkupPct: true },
       });
+
+      // 468b: Bloquear todos los productos en orden ascendente antes de saldos de bodega
+      const orderedPurchaseProdIds = Array.from(
+        new Set(dto.items.map((it) => it.productId).filter(Boolean)),
+      ).sort();
+      if (orderedPurchaseProdIds.length > 0) {
+        await tx.$executeRaw`
+          SELECT "id" FROM "pos_products"
+          WHERE "businessId" = ${businessId}
+            AND "id" = ANY(${orderedPurchaseProdIds}::text[])
+          ORDER BY "id" ASC
+          FOR UPDATE;
+        `;
+      }
+      const lockedWhStocks = isSecondaryWarehouse
+        ? await this.warehousesService.ensureAndLockWarehouseStocksInTx(
+            tx,
+            businessId,
+            [purchaseWarehouseId!],
+            orderedPurchaseProdIds,
+          )
+        : null;
+      const runningWhStockByProd = new Map<string, number>();
+      if (lockedWhStocks && purchaseWarehouseId) {
+        for (const pid of orderedPurchaseProdIds) {
+          const row = lockedWhStocks.get(`${purchaseWarehouseId}:${pid}`);
+          runningWhStockByProd.set(pid, row ? row.quantity : 0);
+        }
+      }
 
       const assignedBatchesByProduct = new Map<string, Set<string>>();
       const savedPresentations: Array<{
@@ -497,8 +538,6 @@ export class PurchasesService {
 
       for (let itemIdx = 0; itemIdx < dto.items.length; itemIdx++) {
         const item = dto.items[itemIdx];
-        // Lock product row to prevent race conditions
-        await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${item.productId} FOR UPDATE`;
         const product = await tx.product.findFirst({
           where: { id: item.productId, businessId },
         });
@@ -517,6 +556,18 @@ export class PurchasesService {
         assertNotVariantParent(product);
 
         const isTracked = this.batchesService.isTracked(business, product);
+
+        if (isSecondaryWarehouse) {
+          this.warehousesService.assertProductEligibleForSecondaryWarehouse(product);
+          if (isTracked) {
+            throw new BadRequestException({
+              statusCode: 400,
+              error: 'Bad Request',
+              code: 'BATCH_PRODUCT_WAREHOUSE_NOT_SUPPORTED',
+              message: `El producto "${product.name}" usa control de lotes y vencimientos. En esta versión solo puede comprarse en la bodega principal.`,
+            });
+          }
+        }
 
         let productAssigned = assignedBatchesByProduct.get(product.id);
         if (!productAssigned) {
@@ -827,14 +878,62 @@ export class PurchasesService {
           baseUnitCostDec,
         });
 
-        const stockBefore = Number(product.stock);
+        const stockBefore = isSecondaryWarehouse
+          ? (runningWhStockByProd.get(product.id) ?? 0)
+          : Number(product.stock);
         const stockAfter = round3(stockBefore + baseQty);
+        if (isSecondaryWarehouse) {
+          runningWhStockByProd.set(product.id, stockAfter);
+        }
         const oldCostDec = product.cost != null ? new Prisma.Decimal(product.cost.toString()) : null;
         const newCostNum = Number(baseUnitCostDec);
 
         let createdBatchId: string | null = null;
         if (product.trackStock) {
-          if (isTracked) {
+          if (isSecondaryWarehouse && purchaseWarehouseId && lockedWhStocks) {
+            const effectiveMarkup = product.markupPct != null ? product.markupPct : business?.defaultMarkupPct;
+            const shouldUpdatePrice = Boolean(item.updatePrice) || (Boolean(business?.autoUpdatePriceOnPurchase) && effectiveMarkup != null);
+
+            let newCalculatedPrice: number | null = null;
+            if (shouldUpdatePrice) {
+              if (item.newPrice != null && Number(item.newPrice) >= 0) {
+                newCalculatedPrice = Number(item.newPrice);
+              } else if (effectiveMarkup != null) {
+                newCalculatedPrice = calculatePriceFromMarkup(newCostNum, effectiveMarkup);
+              }
+            }
+
+            const whStockRow = lockedWhStocks.get(`${purchaseWarehouseId}:${product.id}`)!;
+            await tx.posWarehouseStock.update({
+              where: { id: whStockRow.id },
+              data: { quantity: { increment: baseQty } },
+            });
+
+            await tx.product.update({
+              where: { id: product.id },
+              data: {
+                cost: newCostNum,
+                ...(newCalculatedPrice != null && { price: newCalculatedPrice }),
+              },
+            });
+
+            if (newCalculatedPrice != null && newCalculatedPrice !== product.price) {
+              await this.auditService.record(
+                {
+                  businessId,
+                  userId,
+                  userRole: 'ENCARGADO',
+                  action: 'PRODUCT_PRICE_UPDATED',
+                  entityType: 'Product',
+                  entityId: product.id,
+                  before: { price: product.price, cost: oldCostDec != null ? Number(oldCostDec) : null },
+                  after: { price: newCalculatedPrice, cost: newCostNum, markupPct: effectiveMarkup },
+                  reason: `Actualización de precio por compra factura ${trimmedInvoice || 'S/N'}`,
+                },
+                tx,
+              );
+            }
+          } else if (isTracked) {
             let batch;
             let currentLot = finalLotNumber!;
             let autoSuffix = 1;
@@ -947,14 +1046,15 @@ export class PurchasesService {
               businessId,
               productId: product.id,
               userId,
+              warehouseId: purchaseWarehouseId,
               type: StockMovementType.COMPRA,
               quantity: baseQty,
               stockBefore,
               stockAfter,
               cost: baseUnitCostDec,
               concept: presentationName
-                ? `Compra factura ${trimmedInvoice || 'S/N'} (${validQty} × ${presentationName})`
-                : `Compra factura ${trimmedInvoice || 'S/N'}`,
+                ? `Compra factura ${trimmedInvoice || 'S/N'} (${validQty} × ${presentationName})${isSecondaryWarehouse ? ` [${resolvedWarehouse!.name}]` : ''}`
+                : `Compra factura ${trimmedInvoice || 'S/N'}${isSecondaryWarehouse ? ` [${resolvedWarehouse!.name}]` : ''}`,
               reference: purchase.id,
               batchId: createdBatchId,
             },
@@ -2986,6 +3086,24 @@ export class PurchasesService {
           await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${pid} FOR UPDATE`;
         }
 
+        // 468b: Si la compra entró a una bodega secundaria, bloquear sus saldos después de pos_products
+        const purchaseWhId = purchase.warehouseId || null;
+        const purchaseWhRecord = purchaseWhId
+          ? await tx.posWarehouse.findFirst({
+              where: { id: purchaseWhId, businessId },
+              select: { id: true, name: true, isMain: true },
+            })
+          : null;
+        const isSecondaryPurchaseWh = Boolean(purchaseWhRecord && !purchaseWhRecord.isMain);
+        const lockedCorrectionWhStocks = isSecondaryPurchaseWh
+          ? await this.warehousesService.ensureAndLockWarehouseStocksInTx(
+              tx,
+              businessId,
+              [purchaseWhRecord!.id],
+              allProductIds,
+            )
+          : null;
+
         const [productsList, business, actorUser] = await Promise.all([
           tx.product.findMany({
             where: { id: { in: allProductIds }, businessId },
@@ -3649,26 +3767,59 @@ export class PurchasesService {
         for (const [pid, netDelta] of nonBatchDeltaByProduct.entries()) {
           if (netDelta < 0) {
             const prod = productMap.get(pid)!;
-            const currentStock = round3(Number(prod.stock));
-            const resultingStock = round3(currentStock + netDelta);
-            if (resultingStock < 0 && !policies.allowNegativeStock) {
-              negativeStockViolations.push({
-                productId: prod.id,
-                productName: prod.name,
-                stockActual: currentStock,
-                cantidadQueSeQuitaria: round3(Math.abs(netDelta)),
+            if (isSecondaryPurchaseWh && lockedCorrectionWhStocks && purchaseWhRecord) {
+              const whRow = lockedCorrectionWhStocks.get(`${purchaseWhRecord.id}:${pid}`);
+              const currentStock = whRow ? whRow.quantity : 0;
+              const resultingStock = round3(currentStock + netDelta);
+              if (resultingStock < 0) {
+                negativeStockViolations.push({
+                  productId: prod.id,
+                  productName: prod.name,
+                  stockActual: currentStock,
+                  cantidadQueSeQuitaria: round3(Math.abs(netDelta)),
+                  warehouseName: purchaseWhRecord.name,
+                } as any);
+              }
+            } else {
+              const currentStock = round3(Number(prod.stock));
+              const resultingStock = round3(currentStock + netDelta);
+              if (resultingStock < 0 && !policies.allowNegativeStock) {
+                negativeStockViolations.push({
+                  productId: prod.id,
+                  productName: prod.name,
+                  stockActual: currentStock,
+                  cantidadQueSeQuitaria: round3(Math.abs(netDelta)),
+                });
+              }
+            }
+          }
+        }
+
+        if (isSecondaryPurchaseWh) {
+          for (const line of incomingLines) {
+            this.warehousesService.assertProductEligibleForSecondaryWarehouse(line.product);
+            if (line.isTracked) {
+              throw new BadRequestException({
+                statusCode: 400,
+                error: 'Bad Request',
+                code: 'BATCH_PRODUCT_WAREHOUSE_NOT_SUPPORTED',
+                message: `El producto "${line.product.name}" usa control de lotes y no puede agregarse a una compra de "${purchaseWhRecord!.name}".`,
               });
             }
           }
         }
 
         if (negativeStockViolations.length > 0) {
+          const whHint = isSecondaryPurchaseWh && purchaseWhRecord
+            ? ` En "${purchaseWhRecord.name}": ${negativeStockViolations
+                .map((v: any) => `"${v.productName}" tiene ${v.stockActual} y se quitarían ${v.cantidadQueSeQuitaria}`)
+                .join('; ')}.`
+            : '';
           throw new UnprocessableEntityException({
             statusCode: 422,
             error: 'Unprocessable Entity',
             code: 'PURCHASE_CORRECTION_NEGATIVE_STOCK',
-            message:
-              'La corrección dejaría stock negativo en uno o más productos. Revisá las cantidades ya vendidas.',
+            message: `La corrección dejaría existencia negativa en uno o más productos.${whHint}`,
             items: negativeStockViolations,
           });
         }
@@ -4016,33 +4167,59 @@ export class PurchasesService {
             where: { id: pid },
             select: { stock: true, cost: true },
           });
-          const stockBefore = round3(Number(freshProd.stock));
-          const stockAfter = round3(stockBefore + netDelta);
-
-          await tx.product.update({
-            where: { id: pid },
-            data: { stock: { increment: netDelta } },
-          });
-
           const movCost =
             latestBaseCostByProduct.get(pid) ??
             (freshProd.cost != null ? new Prisma.Decimal(freshProd.cost.toString()) : null);
 
-          await tx.stockMovement.create({
-            data: {
-              businessId,
-              productId: pid,
-              userId,
-              type: StockMovementType.CORRECCION_COMPRA,
-              quantity: netDelta,
-              stockBefore,
-              stockAfter,
-              cost: movCost,
-              concept: revConceptPrefix,
-              reference: purchase.id,
-              batchId: null,
-            },
-          });
+          if (isSecondaryPurchaseWh && lockedCorrectionWhStocks && purchaseWhRecord) {
+            const whRow = lockedCorrectionWhStocks.get(`${purchaseWhRecord.id}:${pid}`)!;
+            const stockBefore = whRow.quantity;
+            const stockAfter = round3(stockBefore + netDelta);
+            await tx.posWarehouseStock.update({
+              where: { id: whRow.id },
+              data: { quantity: { increment: netDelta } },
+            });
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: pid,
+                userId,
+                warehouseId: purchaseWhRecord.id,
+                type: StockMovementType.CORRECCION_COMPRA,
+                quantity: netDelta,
+                stockBefore,
+                stockAfter,
+                cost: movCost,
+                concept: `${revConceptPrefix} [${purchaseWhRecord.name}]`,
+                reference: purchase.id,
+                batchId: null,
+              },
+            });
+          } else {
+            const stockBefore = round3(Number(freshProd.stock));
+            const stockAfter = round3(stockBefore + netDelta);
+
+            await tx.product.update({
+              where: { id: pid },
+              data: { stock: { increment: netDelta } },
+            });
+
+            await tx.stockMovement.create({
+              data: {
+                businessId,
+                productId: pid,
+                userId,
+                type: StockMovementType.CORRECCION_COMPRA,
+                quantity: netDelta,
+                stockBefore,
+                stockAfter,
+                cost: movCost,
+                concept: revConceptPrefix,
+                reference: purchase.id,
+                batchId: null,
+              },
+            });
+          }
         }
 
         // 12. Recalcular último costo de cada producto afectado (preservando el oldCost ORIGINAL previo a la compra)
@@ -4398,9 +4575,39 @@ export class PurchasesService {
       }
 
       // Check negative stock constraints for tracked items (acumulando cantidad base por producto)
+      // 468b: Bloquear pos_products en orden ascendente y luego saldos de bodega si la compra entró a otra bodega
+      const voidOrderedProdIds = Array.from(
+        new Set(purchase.items.map((it) => it.productId)),
+      ).sort();
+      if (voidOrderedProdIds.length > 0) {
+        await tx.$executeRaw`
+          SELECT "id" FROM "pos_products"
+          WHERE "businessId" = ${businessId}
+            AND "id" = ANY(${voidOrderedProdIds}::text[])
+          ORDER BY "id" ASC
+          FOR UPDATE;
+        `;
+      }
+
+      const voidWhId = purchase.warehouseId || null;
+      const voidWhRecord = voidWhId
+        ? await tx.posWarehouse.findFirst({
+            where: { id: voidWhId, businessId },
+            select: { id: true, name: true, isMain: true },
+          })
+        : null;
+      const isSecondaryVoidWh = Boolean(voidWhRecord && !voidWhRecord.isMain);
+      const lockedVoidWhStocks = isSecondaryVoidWh
+        ? await this.warehousesService.ensureAndLockWarehouseStocksInTx(
+            tx,
+            businessId,
+            [voidWhRecord!.id],
+            voidOrderedProdIds,
+          )
+        : null;
+
       const voidRevertByProduct = new Map<string, { product: any; totalRevertBaseQty: number }>();
       for (const item of purchase.items) {
-        await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${item.productId} FOR UPDATE`;
         const product = await tx.product.findUniqueOrThrow({ where: { id: item.productId } });
         if (product.trackStock) {
           const factor = (item as any).conversionFactor != null ? Number((item as any).conversionFactor) : 1;
@@ -4415,23 +4622,47 @@ export class PurchasesService {
       }
 
       for (const { product, totalRevertBaseQty } of voidRevertByProduct.values()) {
-        const currentStock = Number(product.stock);
-        const resultingStock = round3(currentStock - totalRevertBaseQty);
-        if (resultingStock < 0 && !policies.allowNegativeStock) {
-          throw new UnprocessableEntityException({
-            statusCode: 422,
-            error: 'Unprocessable Entity',
-            code: 'PURCHASE_VOID_INSUFFICIENT_STOCK',
-            message: {
+        if (isSecondaryVoidWh && lockedVoidWhStocks && voidWhRecord) {
+          const whRow = lockedVoidWhStocks.get(`${voidWhRecord.id}:${product.id}`);
+          const currentStock = whRow ? whRow.quantity : 0;
+          const resultingStock = round3(currentStock - totalRevertBaseQty);
+          if (resultingStock < 0) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
               code: 'PURCHASE_VOID_INSUFFICIENT_STOCK',
-              message: `No se puede anular la compra: el stock de "${product.name}" quedaría en ${resultingStock} (disponible actual: ${currentStock}, a revertir: ${totalRevertBaseQty}).`,
-              productId: product.id,
-              productName: product.name,
-              currentStock,
-              revertQuantity: totalRevertBaseQty,
-              resultingStock,
-            },
-          });
+              message: {
+                code: 'PURCHASE_VOID_INSUFFICIENT_STOCK',
+                message: `No se puede anular la compra: en "${voidWhRecord.name}" solo hay ${currentStock} de "${product.name}" y se necesitan ${totalRevertBaseQty} para revertir.`,
+                productId: product.id,
+                productName: product.name,
+                warehouseId: voidWhRecord.id,
+                warehouseName: voidWhRecord.name,
+                currentStock,
+                revertQuantity: totalRevertBaseQty,
+                resultingStock,
+              },
+            });
+          }
+        } else {
+          const currentStock = Number(product.stock);
+          const resultingStock = round3(currentStock - totalRevertBaseQty);
+          if (resultingStock < 0 && !policies.allowNegativeStock) {
+            throw new UnprocessableEntityException({
+              statusCode: 422,
+              error: 'Unprocessable Entity',
+              code: 'PURCHASE_VOID_INSUFFICIENT_STOCK',
+              message: {
+                code: 'PURCHASE_VOID_INSUFFICIENT_STOCK',
+                message: `No se puede anular la compra: el stock de "${product.name}" quedaría en ${resultingStock} (disponible actual: ${currentStock}, a revertir: ${totalRevertBaseQty}).`,
+                productId: product.id,
+                productName: product.name,
+                currentStock,
+                revertQuantity: totalRevertBaseQty,
+                resultingStock,
+              },
+            });
+          }
         }
       }
 
@@ -4440,19 +4671,38 @@ export class PurchasesService {
         select: { id: true, tracksBatches: true },
       });
 
+      const runningVoidWhStock = new Map<string, number>();
+      if (isSecondaryVoidWh && lockedVoidWhStocks && voidWhRecord) {
+        for (const pid of voidOrderedProdIds) {
+          const r = lockedVoidWhStocks.get(`${voidWhRecord.id}:${pid}`);
+          runningVoidWhStock.set(pid, r ? r.quantity : 0);
+        }
+      }
+
       // Revert stock and handle cost history (cantidad base)
       for (const item of purchase.items) {
         const product = await tx.product.findUniqueOrThrow({ where: { id: item.productId } });
         const factor = (item as any).conversionFactor != null ? Number((item as any).conversionFactor) : 1;
         const qty = round3(Number(item.quantity) * factor);
-        const stockBefore = Number(product.stock);
+        const stockBefore = isSecondaryVoidWh
+          ? (runningVoidWhStock.get(product.id) ?? 0)
+          : Number(product.stock);
         const stockAfter = round3(stockBefore - qty);
+        if (isSecondaryVoidWh) {
+          runningVoidWhStock.set(product.id, stockAfter);
+        }
         const isTracked = this.batchesService.isTracked(business, product);
 
         let batchIdForMovement: string | null = null;
 
         if (product.trackStock) {
-          if (isTracked) {
+          if (isSecondaryVoidWh && lockedVoidWhStocks && voidWhRecord) {
+            const whRow = lockedVoidWhStocks.get(`${voidWhRecord.id}:${product.id}`)!;
+            await tx.posWarehouseStock.update({
+              where: { id: whRow.id },
+              data: { quantity: { decrement: qty } },
+            });
+          } else if (isTracked) {
             const batch = (await tx.productBatch.findFirst({
               where: { businessId: purchase.businessId, productId: product.id, purchaseItemId: item.id },
             })) || (item.lotNumber ? await tx.productBatch.findFirst({
@@ -4490,14 +4740,15 @@ export class PurchasesService {
               businessId,
               productId: product.id,
               userId,
+              warehouseId: isSecondaryVoidWh ? voidWhRecord!.id : null,
               type: StockMovementType.AJUSTE,
               quantity: -qty,
               stockBefore,
               stockAfter,
               cost: product.cost != null ? new Prisma.Decimal(product.cost.toString()) : null,
               concept: (item as any).presentationName
-                ? `Anulación compra ${purchase.invoiceNumber || purchase.id} (${item.quantity} × ${(item as any).presentationName}): ${dto.reason.trim()}`
-                : `Anulación compra ${purchase.invoiceNumber || purchase.id}: ${dto.reason.trim()}`,
+                ? `Anulación compra ${purchase.invoiceNumber || purchase.id} (${item.quantity} × ${(item as any).presentationName})${isSecondaryVoidWh ? ` [${voidWhRecord!.name}]` : ''}: ${dto.reason.trim()}`
+                : `Anulación compra ${purchase.invoiceNumber || purchase.id}${isSecondaryVoidWh ? ` [${voidWhRecord!.name}]` : ''}: ${dto.reason.trim()}`,
               reference: purchase.id,
               batchId: batchIdForMovement,
             },

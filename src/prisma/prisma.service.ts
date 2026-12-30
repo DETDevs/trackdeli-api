@@ -2527,6 +2527,7 @@ WHERE a."customerId" = c."id"
         ['462a · ensurePreventaOverDispatchSchema', () => this.ensurePreventaOverDispatchSchema()],
         ['463a · ensureCreditPaymentCashRegisterSchema', () => this.ensureCreditPaymentCashRegisterSchema()],
         ['469a · ensurePreventaMobileDevicesSchema', () => this.ensurePreventaMobileDevicesSchema()],
+        ['468b · ensureWarehousesSchema', () => this.ensureWarehousesSchema()],
         ['ensureTaxConfigurationBackfilled', () => this.ensureTaxConfigurationBackfilled()],
         ['ensurePosPoliciesBackfilled', () => this.ensurePosPoliciesBackfilled()],
         ['ensurePosPaymentsBackfilled', () => this.ensurePosPaymentsBackfilled()],
@@ -11296,6 +11297,256 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 469a - Columnas deviceScope e índice de teléfonos POS/Preventa sincronizados.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 468b - Bodegas dentro de una sucursal (opt-in por negocio):
+   * - businesses."warehousesEnabled" BOOLEAN NOT NULL DEFAULT false
+   * - pos_warehouses, pos_warehouse_stocks, pos_warehouse_transfer_counters,
+   *   pos_warehouse_transfers, pos_warehouse_transfer_items
+   * - warehouseId opcional en pos_stock_movements, pos_purchases, pos_inventory_adjustments
+   * DDL idempotente con withAdvisoryLock(340046). Una sentencia por llamada.
+   */
+  private async ensureWarehousesSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340046,
+      'ensureWarehousesSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "businesses"
+            ADD COLUMN IF NOT EXISTS "warehousesEnabled" BOOLEAN NOT NULL DEFAULT false;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouses" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "name" VARCHAR(100) NOT NULL,
+            "code" VARCHAR(30),
+            "isMain" BOOLEAN NOT NULL DEFAULT false,
+            "isActive" BOOLEAN NOT NULL DEFAULT true,
+            "notes" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouses_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouses_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouses_businessId_isActive_idx"
+            ON "pos_warehouses"("businessId", "isActive");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouses_businessId_name_lower_uidx"
+            ON "pos_warehouses"("businessId", LOWER(BTRIM("name")));
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouses_businessId_main_uidx"
+            ON "pos_warehouses"("businessId")
+            WHERE "isMain" = true;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_stocks" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "warehouseId" TEXT NOT NULL,
+            "productId" TEXT NOT NULL,
+            "quantity" DECIMAL(12, 3) NOT NULL DEFAULT 0,
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouse_stocks_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouse_stocks_quantity_nonneg" CHECK ("quantity" >= 0),
+            CONSTRAINT "pos_warehouse_stocks_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_stocks_warehouseId_fkey" FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_stocks_productId_fkey" FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouse_stocks_warehouseId_productId_key"
+            ON "pos_warehouse_stocks"("warehouseId", "productId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_stocks_businessId_productId_idx"
+            ON "pos_warehouse_stocks"("businessId", "productId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_stocks_businessId_warehouseId_idx"
+            ON "pos_warehouse_stocks"("businessId", "warehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_transfer_counters" (
+            "businessId" TEXT NOT NULL,
+            "lastNumber" INTEGER NOT NULL DEFAULT 0,
+            CONSTRAINT "pos_warehouse_transfer_counters_pkey" PRIMARY KEY ("businessId"),
+            CONSTRAINT "pos_warehouse_transfer_counters_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_transfers" (
+            "id" TEXT NOT NULL,
+            "businessId" TEXT NOT NULL,
+            "transferNumber" VARCHAR(30) NOT NULL,
+            "fromWarehouseId" TEXT NOT NULL,
+            "toWarehouseId" TEXT NOT NULL,
+            "status" VARCHAR(20) NOT NULL DEFAULT 'COMPLETED',
+            "notes" TEXT,
+            "clientRequestId" VARCHAR(100),
+            "createdById" TEXT NOT NULL,
+            "voidedAt" TIMESTAMPTZ,
+            "voidedById" TEXT,
+            "voidReason" TEXT,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouse_transfers_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouse_transfers_businessId_fkey" FOREIGN KEY ("businessId") REFERENCES "businesses"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_fromWarehouseId_fkey" FOREIGN KEY ("fromWarehouseId") REFERENCES "pos_warehouses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_toWarehouseId_fkey" FOREIGN KEY ("toWarehouseId") REFERENCES "pos_warehouses"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_createdById_fkey" FOREIGN KEY ("createdById") REFERENCES "users"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfers_voidedById_fkey" FOREIGN KEY ("voidedById") REFERENCES "users"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_transferNumber_key"
+            ON "pos_warehouse_transfers"("businessId", "transferNumber");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE UNIQUE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_clientRequestId_key"
+            ON "pos_warehouse_transfers"("businessId", "clientRequestId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_createdAt_idx"
+            ON "pos_warehouse_transfers"("businessId", "createdAt");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_fromWarehouseId_idx"
+            ON "pos_warehouse_transfers"("businessId", "fromWarehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfers_businessId_toWarehouseId_idx"
+            ON "pos_warehouse_transfers"("businessId", "toWarehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS "pos_warehouse_transfer_items" (
+            "id" TEXT NOT NULL,
+            "transferId" TEXT NOT NULL,
+            "productId" TEXT NOT NULL,
+            "productNameSnapshot" VARCHAR(200) NOT NULL,
+            "unitSnapshot" VARCHAR(20) NOT NULL DEFAULT 'UND',
+            "presentationId" TEXT,
+            "presentationName" VARCHAR(80),
+            "conversionFactor" DECIMAL(12, 3) NOT NULL DEFAULT 1,
+            "quantity" DECIMAL(12, 3) NOT NULL,
+            "baseQuantity" DECIMAL(12, 3) NOT NULL,
+            "fromStockBefore" DECIMAL(12, 3) NOT NULL,
+            "fromStockAfter" DECIMAL(12, 3) NOT NULL,
+            "toStockBefore" DECIMAL(12, 3) NOT NULL,
+            "toStockAfter" DECIMAL(12, 3) NOT NULL,
+            "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT "pos_warehouse_transfer_items_pkey" PRIMARY KEY ("id"),
+            CONSTRAINT "pos_warehouse_transfer_items_transferId_fkey" FOREIGN KEY ("transferId") REFERENCES "pos_warehouse_transfers"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfer_items_productId_fkey" FOREIGN KEY ("productId") REFERENCES "pos_products"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
+            CONSTRAINT "pos_warehouse_transfer_items_presentationId_fkey" FOREIGN KEY ("presentationId") REFERENCES "pos_product_presentations"("id") ON DELETE SET NULL ON UPDATE CASCADE
+          );
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfer_items_transferId_idx"
+            ON "pos_warehouse_transfer_items"("transferId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_warehouse_transfer_items_productId_idx"
+            ON "pos_warehouse_transfer_items"("productId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_stock_movements"
+            ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint WHERE conname = 'pos_stock_movements_warehouseId_fkey'
+            ) THEN
+              ALTER TABLE "pos_stock_movements"
+                ADD CONSTRAINT "pos_stock_movements_warehouseId_fkey"
+                FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_stock_movements_businessId_warehouseId_createdAt_idx"
+            ON "pos_stock_movements"("businessId", "warehouseId", "createdAt");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_purchases"
+            ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint WHERE conname = 'pos_purchases_warehouseId_fkey'
+            ) THEN
+              ALTER TABLE "pos_purchases"
+                ADD CONSTRAINT "pos_purchases_warehouseId_fkey"
+                FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_purchases_businessId_warehouseId_idx"
+            ON "pos_purchases"("businessId", "warehouseId");
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_inventory_adjustments"
+            ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          DO $$
+          BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint WHERE conname = 'pos_inventory_adjustments_warehouseId_fkey'
+            ) THEN
+              ALTER TABLE "pos_inventory_adjustments"
+                ADD CONSTRAINT "pos_inventory_adjustments_warehouseId_fkey"
+                FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+            END IF;
+          END $$;
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_inventory_adjustments_businessId_warehouseId_createdAt_idx"
+            ON "pos_inventory_adjustments"("businessId", "warehouseId", "createdAt");
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 468b - Tablas de bodegas, saldos, traspasos y columnas warehouseId sincronizadas.',
         );
       },
     );

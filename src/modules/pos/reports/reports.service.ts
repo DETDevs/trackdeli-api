@@ -15,6 +15,10 @@ import {
   getDaysInMonth,
 } from "../../../common/utils/date.util";
 import { resolveBranchAccess } from "../../../common/utils/branch-access.util";
+import {
+  formatWarehouseTransferSuggestion,
+  loadOtherWarehousesStockMap,
+} from "../warehouses/warehouse-stock-alert.util";
 
 @Injectable()
 export class ReportsService {
@@ -755,13 +759,45 @@ export class ReportsService {
   }
 
   async getStockAlerts(businessId: string) {
-    const products = await this.prisma.product.findMany({
-      where: { businessId, isActive: true, trackStock: true },
-      include: { category: true },
-    });
-    return products
+    const [products, business] = await Promise.all([
+      this.prisma.product.findMany({
+        where: { businessId, isActive: true, trackStock: true },
+        include: { category: true },
+      }),
+      this.prisma.business.findUnique({
+        where: { id: businessId },
+        select: { warehousesEnabled: true },
+      }),
+    ]);
+
+    const alerted = products
       .filter((p) => Number(p.stock) <= Number(p.minStock))
       .sort((a, b) => Number(a.stock) - Number(b.stock));
+
+    if (!business?.warehousesEnabled || alerted.length === 0) {
+      return alerted;
+    }
+
+    const otherMap = await loadOtherWarehousesStockMap(
+      this.prisma,
+      businessId,
+      alerted.map((p) => p.id),
+    );
+
+    return alerted.map((p) => {
+      const otherWarehouses = otherMap.get(p.id) || [];
+      const otherWarehousesStock = this.round3Val(
+        otherWarehouses.reduce((acc, w) => acc + w.quantity, 0),
+      );
+      const transferSuggestion = formatWarehouseTransferSuggestion(otherWarehouses);
+      return {
+        ...p,
+        otherWarehousesStock,
+        otherWarehouses,
+        suggestedAction: otherWarehousesStock > 0 ? ('TRANSFER' as const) : ('PURCHASE' as const),
+        transferSuggestion,
+      };
+    });
   }
 
   async getCashRegisters(businessId: string, from?: string, to?: string) {
@@ -4213,6 +4249,7 @@ export class ReportsService {
     filters?: {
       categoryId?: string;
       search?: string;
+      warehouseId?: string;
     },
   ) {
     const business = await this.prisma.business.findUnique({
@@ -4223,6 +4260,7 @@ export class ReportsService {
         slug: true,
         currency: true,
         wholesaleEnabled: true,
+        warehousesEnabled: true,
       },
     });
 
@@ -4232,6 +4270,18 @@ export class ReportsService {
         error: 'Not Found',
         code: 'BUSINESS_NOT_FOUND',
         message: 'Negocio no encontrado.',
+      });
+    }
+
+    const warehousesEnabled = Boolean(business.warehousesEnabled);
+    const warehouseFilter = filters?.warehouseId?.trim() || undefined;
+
+    if (warehouseFilter && !warehousesEnabled) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'Forbidden',
+        code: 'WAREHOUSES_NOT_ENABLED',
+        message: 'El módulo de bodegas no está activado para este negocio.',
       });
     }
 
@@ -4292,6 +4342,84 @@ export class ReportsService {
       orderBy: [{ name: 'asc' }],
     });
 
+    type WarehouseRecord = {
+      id: string;
+      name: string;
+      code: string | null;
+      isMain: boolean;
+      isActive: boolean;
+    };
+
+    let warehousesList: WarehouseRecord[] = [];
+    let selectedWarehouse: WarehouseRecord | null = null;
+    // productId -> Map<warehouseId, quantity>
+    const secondaryByProduct = new Map<string, Map<string, number>>();
+    // productId -> sum across non-main warehouses
+    const totalSecondaryByProduct = new Map<string, number>();
+
+    if (warehousesEnabled) {
+      warehousesList = await this.prisma.posWarehouse.findMany({
+        where: { businessId },
+        select: { id: true, name: true, code: true, isMain: true, isActive: true },
+        orderBy: [{ isMain: 'desc' }, { name: 'asc' }],
+      });
+
+      const mainWh = warehousesList.find((w) => w.isMain) ?? null;
+
+      if (warehouseFilter) {
+        if (
+          warehouseFilter.toUpperCase() === 'MAIN' ||
+          (mainWh && warehouseFilter === mainWh.id)
+        ) {
+          selectedWarehouse = mainWh ?? {
+            id: 'MAIN',
+            name: 'Principal',
+            code: 'MAIN',
+            isMain: true,
+            isActive: true,
+          };
+        } else {
+          const found = warehousesList.find((w) => w.id === warehouseFilter);
+          if (!found) {
+            throw new NotFoundException({
+              statusCode: 404,
+              error: 'Not Found',
+              code: 'WAREHOUSE_NOT_FOUND',
+              message: 'Bodega no encontrada en este negocio.',
+            });
+          }
+          selectedWarehouse = found;
+        }
+      }
+
+      const productIds = rawProducts.map((p) => p.id);
+      if (productIds.length > 0) {
+        const whStockRows = await this.prisma.posWarehouseStock.findMany({
+          where: {
+            businessId,
+            productId: { in: productIds },
+            quantity: { gt: 0 },
+            warehouse: { isMain: false },
+          },
+          select: { productId: true, warehouseId: true, quantity: true },
+        });
+        for (const row of whStockRows) {
+          const qty = this.round3Val(Number(row.quantity || 0));
+          if (qty <= 0) continue;
+          let perWh = secondaryByProduct.get(row.productId);
+          if (!perWh) {
+            perWh = new Map<string, number>();
+            secondaryByProduct.set(row.productId, perWh);
+          }
+          perWh.set(row.warehouseId, qty);
+          totalSecondaryByProduct.set(
+            row.productId,
+            this.round3Val((totalSecondaryByProduct.get(row.productId) || 0) + qty),
+          );
+        }
+      }
+    }
+
     type InventoryValueProductRow = {
       id: string;
       name: string;
@@ -4304,6 +4432,8 @@ export class ReportsService {
       parentProductName: string | null;
       isVariant: boolean;
       stock: number;
+      mainStock?: number;
+      otherWarehousesStock?: number;
       unit: string;
       cost: number | null;
       hasCost: boolean;
@@ -4360,14 +4490,71 @@ export class ReportsService {
       }
     >();
 
-    for (const p of rawProducts) {
-      const stock = this.round3Val(Number(p.stock || 0));
-      if (stock === 0) continue;
+    const warehouseBuckets = new Map<
+      string,
+      {
+        warehouseId: string;
+        warehouseName: string;
+        code: string | null;
+        isMain: boolean;
+        isActive: boolean;
+        productCount: number;
+        costedProductCount: number;
+        withoutCostCount: number;
+        totalUnits: number;
+        costValue: number;
+        saleValue: number;
+        costedSaleValue: number;
+        wholesaleValue: number;
+      }
+    >();
 
-      const unit = (p.baseUnitName && p.baseUnitName.trim()) || p.unit || 'UND';
-      const code = p.sku || p.barcode || null;
-      const categoryId = p.category?.id ?? null;
-      const categoryName = p.category?.name || 'Sin categoría';
+    if (warehousesEnabled) {
+      const mainWh = warehousesList.find((w) => w.isMain);
+      if (!mainWh) {
+        warehouseBuckets.set('MAIN', {
+          warehouseId: 'MAIN',
+          warehouseName: 'Principal',
+          code: 'MAIN',
+          isMain: true,
+          isActive: true,
+          productCount: 0,
+          costedProductCount: 0,
+          withoutCostCount: 0,
+          totalUnits: 0,
+          costValue: 0,
+          saleValue: 0,
+          costedSaleValue: 0,
+          wholesaleValue: 0,
+        });
+      }
+      for (const w of warehousesList) {
+        warehouseBuckets.set(w.isMain ? w.id : w.id, {
+          warehouseId: w.id,
+          warehouseName: w.name,
+          code: w.code ?? null,
+          isMain: w.isMain,
+          isActive: w.isActive,
+          productCount: 0,
+          costedProductCount: 0,
+          withoutCostCount: 0,
+          totalUnits: 0,
+          costValue: 0,
+          saleValue: 0,
+          costedSaleValue: 0,
+          wholesaleValue: 0,
+        });
+      }
+    }
+
+    const mainBucketKey = warehousesEnabled
+      ? (warehousesList.find((w) => w.isMain)?.id ?? 'MAIN')
+      : null;
+
+    for (const p of rawProducts) {
+      const mainStock = this.round3Val(Number(p.stock || 0));
+      const otherStock = warehousesEnabled ? (totalSecondaryByProduct.get(p.id) || 0) : 0;
+
       const rawCost = p.cost !== null && p.cost !== undefined ? Number(p.cost) : null;
       const hasCost = rawCost !== null && !Number.isNaN(rawCost) && rawCost > 0;
       const cost = hasCost ? this.round4Val(rawCost!) : null;
@@ -4379,6 +4566,75 @@ export class ReportsService {
       const hasWholesale =
         rawWholesale !== null && !Number.isNaN(rawWholesale) && rawWholesale > 0;
       const wholesalePrice = hasWholesale ? this.round2Val(rawWholesale!) : null;
+
+      // Acumular desglose por bodega (siempre sobre todos los productos filtrados por categoría/búsqueda)
+      if (warehousesEnabled) {
+        if (mainStock > 0 && mainBucketKey) {
+          const mb = warehouseBuckets.get(mainBucketKey);
+          if (mb) {
+            const mCostVal = hasCost ? this.round2Val(mainStock * rawCost!) : null;
+            const mSaleVal = this.round2Val(mainStock * salePrice);
+            const mWholesaleVal = hasWholesale ? this.round2Val(mainStock * rawWholesale!) : null;
+            mb.productCount++;
+            mb.totalUnits += mainStock;
+            mb.saleValue += mSaleVal;
+            if (hasCost && mCostVal !== null) {
+              mb.costedProductCount++;
+              mb.costValue += mCostVal;
+              mb.costedSaleValue += mSaleVal;
+            } else {
+              mb.withoutCostCount++;
+            }
+            if (hasWholesale && mWholesaleVal !== null) {
+              mb.wholesaleValue += mWholesaleVal;
+            }
+          }
+        }
+        const perWh = secondaryByProduct.get(p.id);
+        if (perWh) {
+          for (const [whId, qty] of perWh.entries()) {
+            const wb = warehouseBuckets.get(whId);
+            if (!wb || qty <= 0) continue;
+            const wCostVal = hasCost ? this.round2Val(qty * rawCost!) : null;
+            const wSaleVal = this.round2Val(qty * salePrice);
+            const wWholesaleVal = hasWholesale ? this.round2Val(qty * rawWholesale!) : null;
+            wb.productCount++;
+            wb.totalUnits += qty;
+            wb.saleValue += wSaleVal;
+            if (hasCost && wCostVal !== null) {
+              wb.costedProductCount++;
+              wb.costValue += wCostVal;
+              wb.costedSaleValue += wSaleVal;
+            } else {
+              wb.withoutCostCount++;
+            }
+            if (hasWholesale && wWholesaleVal !== null) {
+              wb.wholesaleValue += wWholesaleVal;
+            }
+          }
+        }
+      }
+
+      // Stock efectivo según modo (sin bodegas / total todas las bodegas / filtrado por una bodega)
+      let stock: number;
+      if (!warehousesEnabled) {
+        stock = mainStock;
+      } else if (selectedWarehouse) {
+        if (selectedWarehouse.isMain) {
+          stock = mainStock;
+        } else {
+          stock = secondaryByProduct.get(p.id)?.get(selectedWarehouse.id) || 0;
+        }
+      } else {
+        stock = this.round3Val(mainStock + otherStock);
+      }
+
+      if (stock === 0) continue;
+
+      const unit = (p.baseUnitName && p.baseUnitName.trim()) || p.unit || 'UND';
+      const code = p.sku || p.barcode || null;
+      const categoryId = p.category?.id ?? null;
+      const categoryName = p.category?.name || 'Sin categoría';
 
       if (stock < 0) {
         negativeStockItems.push({
@@ -4420,6 +4676,7 @@ export class ReportsService {
         parentProductName: p.parentProduct?.name || null,
         isVariant: Boolean(p.parentProductId),
         stock,
+        ...(warehousesEnabled ? { mainStock, otherWarehousesStock: otherStock } : {}),
         unit,
         cost,
         hasCost,
@@ -4552,6 +4809,35 @@ export class ReportsService {
     const now = new Date();
     const generatedDate = formatDateInTimezone(now, DEFAULT_BUSINESS_TIMEZONE);
 
+    const byWarehouse = warehousesEnabled
+      ? Array.from(warehouseBuckets.values())
+          .filter((w) => w.isMain || w.isActive || w.totalUnits > 0)
+          .map((w) => {
+            const wCost = this.round2Val(w.costValue);
+            const wSale = this.round2Val(w.saleValue);
+            const wCostedSale = this.round2Val(w.costedSaleValue);
+            const wWholesale = this.round2Val(w.wholesaleValue);
+            const wProfit = this.round2Val(wCostedSale - wCost);
+            const wMargin = wCostedSale > 0 ? this.round2Val((wProfit / wCostedSale) * 100) : 0;
+            return {
+              warehouseId: w.warehouseId,
+              warehouseName: w.warehouseName,
+              code: w.code,
+              isMain: w.isMain,
+              isActive: w.isActive,
+              productCount: w.productCount,
+              costedProductCount: w.costedProductCount,
+              withoutCostCount: w.withoutCostCount,
+              totalUnits: this.round3Val(w.totalUnits),
+              costValue: wCost,
+              saleValue: wSale,
+              wholesaleValue: wWholesale,
+              potentialProfit: wProfit,
+              marginPct: wMargin,
+            };
+          })
+      : undefined;
+
     return {
       generatedAt: now.toISOString(),
       generatedDate,
@@ -4562,12 +4848,14 @@ export class ReportsService {
         currency,
         currencySymbol,
         wholesaleEnabled: Boolean(business.wholesaleEnabled),
+        ...(warehousesEnabled ? { warehousesEnabled: true } : {}),
       },
       currency,
       currencySymbol,
       filters: {
         categoryId: categoryFilter || null,
         search: searchFilter || null,
+        ...(warehousesEnabled ? { warehouseId: selectedWarehouse?.id ?? null } : {}),
       },
       totals: {
         productCount: products.length,
@@ -4584,6 +4872,7 @@ export class ReportsService {
         marginPct: totalMarginPct,
       },
       byCategory,
+      ...(warehousesEnabled ? { byWarehouse } : {}),
       products,
       warnings: {
         withoutCost: {
@@ -4608,6 +4897,7 @@ export class ReportsService {
     filters?: {
       categoryId?: string;
       search?: string;
+      warehouseId?: string;
     },
   ): Promise<{ filename: string; buffer: Buffer }> {
     const report = await this.getInventoryValueReport(businessId, filters);
@@ -4797,6 +5087,61 @@ export class ReportsService {
       { width: 12 },
       { width: 22 },
     ];
+
+    if (Array.isArray((report as any).byWarehouse) && (report as any).byWarehouse.length > 0) {
+      const wsWh = wb.addWorksheet('Por bodega', {
+        views: [{ state: 'frozen', ySplit: 1 }],
+      });
+      const whHeader = wsWh.addRow([
+        'Bodega',
+        'Código',
+        'Tipo',
+        'Productos',
+        'Unidades',
+        'Valor a costo',
+        'Valor a venta',
+        'Valor a mayor',
+        'Ganancia posible',
+        'Margen %',
+      ]);
+      whHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      whHeader.eachCell((cell) => {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+      });
+      for (const w of (report as any).byWarehouse) {
+        const r = wsWh.addRow([
+          w.warehouseName,
+          w.code || '',
+          w.isMain ? 'Principal' : 'Secundaria',
+          w.productCount,
+          w.totalUnits,
+          w.costValue,
+          w.saleValue,
+          w.wholesaleValue,
+          w.potentialProfit,
+          w.marginPct,
+        ]);
+        r.getCell(4).numFmt = '#,##0';
+        r.getCell(5).numFmt = qtyFmt;
+        r.getCell(6).numFmt = curFmt;
+        r.getCell(7).numFmt = curFmt;
+        r.getCell(8).numFmt = curFmt;
+        r.getCell(9).numFmt = curFmt;
+        r.getCell(10).numFmt = pctFmt;
+      }
+      wsWh.columns = [
+        { width: 28 },
+        { width: 14 },
+        { width: 14 },
+        { width: 12 },
+        { width: 14 },
+        { width: 18 },
+        { width: 18 },
+        { width: 18 },
+        { width: 18 },
+        { width: 12 },
+      ];
+    }
 
     const arrayBuffer = await wb.xlsx.writeBuffer();
     const buffer = Buffer.from(arrayBuffer as ArrayBuffer);

@@ -26,6 +26,10 @@ import {
   formatDateInTimezone,
 } from '../../../common/utils/date.util';
 import {
+  formatWarehouseTransferSuggestion,
+  loadOtherWarehousesStockMap,
+} from '../warehouses/warehouse-stock-alert.util';
+import {
   ALL_DAYS_OF_WEEK,
   ALL_PUSH_CATEGORIES,
   DEFAULT_DEDUPE_WINDOW_MINUTES,
@@ -1293,12 +1297,26 @@ export class PushService implements OnModuleInit {
               const p = products[0];
               const stockVal = Math.max(0, Number(p.stock || 0));
               const minVal = Number(p.minStock || 0);
+              let transferNote = '';
+              try {
+                const bizWh = await this.prisma.business.findUnique({
+                  where: { id: businessId },
+                  select: { warehousesEnabled: true },
+                });
+                if (bizWh?.warehousesEnabled) {
+                  const otherMap = await loadOtherWarehousesStockMap(this.prisma, businessId, [p.id]);
+                  const suggestion = formatWarehouseTransferSuggestion(otherMap.get(p.id) || []);
+                  if (suggestion) {
+                    transferNote = ` ${suggestion}.`;
+                  }
+                }
+              } catch {}
               if (stockVal <= 0) {
                 title = `Se acabó ${p.name}`;
-                body = 'Se vendió la última unidad.';
+                body = `Se vendió la última unidad.${transferNote}`;
               } else {
                 title = `Se está acabando ${p.name}`;
-                body = `Quedan ${this.formatQuantity(stockVal)}. Tu mínimo es ${this.formatQuantity(minVal)}.`;
+                body = `Quedan ${this.formatQuantity(stockVal)}. Tu mínimo es ${this.formatQuantity(minVal)}.${transferNote}`;
               }
             } else {
               const allZero = products.every((p) => Number(p.stock || 0) <= 0);

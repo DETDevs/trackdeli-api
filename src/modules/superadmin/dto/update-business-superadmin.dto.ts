@@ -244,6 +244,10 @@ export class SuperAdminUpdateBusinessDto extends UpdateBusinessDto {
   userPermissionsEnabled?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  warehousesEnabled?: boolean;
+
+  @IsOptional()
   @IsInt({ message: 'El límite diario de lecturas de facturas debe ser un número entero.' })
   @Min(1, { message: 'El límite diario de lecturas de facturas debe estar entre 1 y 1000.' })
   @Max(1000, { message: 'El límite diario de lecturas de facturas debe estar entre 1 y 1000.' })

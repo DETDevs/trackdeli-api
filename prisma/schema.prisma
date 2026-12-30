@@ -530,6 +530,12 @@ model Business {
   // 443a - Devoluciones a proveedor
   supplierReturns              SupplierReturn[]
   supplierCreditApplications   SupplierCreditApplication[]
+  // 468b - Bodegas dentro de una sucursal
+  warehousesEnabled            Boolean                     @default(false)
+  warehouses                   PosWarehouse[]
+  warehouseStocks              PosWarehouseStock[]
+  warehouseTransferCounter     PosWarehouseTransferCounter?
+  warehouseTransfers           PosWarehouseTransfer[]
 
   @@index([accountType])
   @@index([lastActivityAt])
@@ -706,6 +712,9 @@ model User {
   voidedSupplierReplacements        SupplierReturnReplacement[] @relation("SupplierReplacementVoidedBy")
   appliedSupplierCredits            SupplierCreditApplication[] @relation("SupplierCreditAppliedBy")
   voidedSupplierCredits             SupplierCreditApplication[] @relation("SupplierCreditVoidedBy")
+  // 468b - Traspasos entre bodegas
+  createdWarehouseTransfers         PosWarehouseTransfer[]      @relation("WarehouseTransferCreatedBy")
+  voidedWarehouseTransfers          PosWarehouseTransfer[]      @relation("WarehouseTransferVoidedBy")
 
   @@map("users")
 }
@@ -1308,6 +1317,9 @@ model Product {
   supplierProductPackagings   SupplierProductPackaging[]
   supplierReturnItems         SupplierReturnItem[]
   supplierReplacementItems    SupplierReturnReplacementItem[]
+  // 468b - Existencias y traspasos por bodega
+  warehouseStocks             PosWarehouseStock[]
+  warehouseTransferItems      PosWarehouseTransferItem[]
 
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
@@ -1558,6 +1570,7 @@ model ProductPresentation {
   supplierProductCodes      SupplierProductCode[]
   supplierProductPackagings SupplierProductPackaging[]
   supplierReturnItems       SupplierReturnItem[]
+  warehouseTransferItems    PosWarehouseTransferItem[]
 
   @@unique([businessId, barcode])
   @@index([businessId, productId, isActive, sortOrder])
@@ -2080,6 +2093,8 @@ model Purchase {
   id            String         @id @default(uuid())
   businessId    String
   business      Business       @relation(fields: [businessId], references: [id])
+  warehouseId   String?
+  warehouse     PosWarehouse?  @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
   supplierId    String?
   supplier      Supplier?      @relation(fields: [supplierId], references: [id])
   invoiceNumber String?        @db.VarChar(100)
@@ -2116,6 +2131,7 @@ model Purchase {
 
   @@index([businessId, purchaseDate])
   @@index([businessId, supplierId])
+  @@index([businessId, warehouseId])
   @@map("pos_purchases")
 }
 
@@ -2288,6 +2304,8 @@ model InventoryAdjustment {
   id          String                  @id @default(uuid())
   businessId  String
   business    Business                @relation(fields: [businessId], references: [id])
+  warehouseId String?
+  warehouse   PosWarehouse?           @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
   productId   String
   product     Product                 @relation(fields: [productId], references: [id])
   type        InventoryAdjustmentType
@@ -2303,6 +2321,7 @@ model InventoryAdjustment {
 
   @@index([businessId, productId])
   @@index([businessId, createdAt])
+  @@index([businessId, warehouseId, createdAt])
   @@map("pos_inventory_adjustments")
 }
 
@@ -2323,9 +2342,12 @@ model StockMovement {
   reference   String?           @db.VarChar(100)
   batchId     String?
   batch       ProductBatch?     @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  warehouseId String?
+  warehouse   PosWarehouse?     @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
 
   createdAt   DateTime          @default(now())
 
+  @@index([businessId, warehouseId, createdAt])
   @@map("pos_stock_movements")
 }
 
@@ -4999,4 +5021,109 @@ model SupplierCreditApplication {
   @@index([payableAccountId])
   @@index([businessId, supplierId])
   @@map("pos_supplier_credit_applications")
+}
+
+// 468b - Bodegas dentro de una sucursal (opt-in por negocio)
+model PosWarehouse {
+  id         String   @id @default(uuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name       String   @db.VarChar(100)
+  code       String?  @db.VarChar(30)
+  isMain     Boolean  @default(false)
+  isActive   Boolean  @default(true)
+  notes      String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  stocks               PosWarehouseStock[]
+  outgoingTransfers    PosWarehouseTransfer[] @relation("WarehouseTransferFrom")
+  incomingTransfers    PosWarehouseTransfer[] @relation("WarehouseTransferTo")
+  stockMovements       StockMovement[]
+  purchases            Purchase[]
+  inventoryAdjustments InventoryAdjustment[]
+
+  @@index([businessId, isActive])
+  @@map("pos_warehouses")
+}
+
+model PosWarehouseStock {
+  id          String       @id @default(uuid())
+  businessId  String
+  business    Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  warehouseId String
+  warehouse   PosWarehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  quantity    Decimal      @default(0) @db.Decimal(12, 3)
+  updatedAt   DateTime     @updatedAt
+
+  @@unique([warehouseId, productId])
+  @@index([businessId, productId])
+  @@index([businessId, warehouseId])
+  @@map("pos_warehouse_stocks")
+}
+
+model PosWarehouseTransferCounter {
+  businessId String   @id
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  lastNumber Int      @default(0)
+
+  @@map("pos_warehouse_transfer_counters")
+}
+
+model PosWarehouseTransfer {
+  id              String       @id @default(uuid())
+  businessId      String
+  business        Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  transferNumber  String       @db.VarChar(30)
+  fromWarehouseId String
+  fromWarehouse   PosWarehouse @relation("WarehouseTransferFrom", fields: [fromWarehouseId], references: [id])
+  toWarehouseId   String
+  toWarehouse     PosWarehouse @relation("WarehouseTransferTo", fields: [toWarehouseId], references: [id])
+  status          String       @default("COMPLETED") @db.VarChar(20) // COMPLETED | VOIDED
+  notes           String?
+  clientRequestId String?      @db.VarChar(100)
+  createdById     String
+  createdBy       User         @relation("WarehouseTransferCreatedBy", fields: [createdById], references: [id])
+  voidedAt        DateTime?
+  voidedById      String?
+  voidedBy        User?        @relation("WarehouseTransferVoidedBy", fields: [voidedById], references: [id], onDelete: SetNull)
+  voidReason      String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  items PosWarehouseTransferItem[]
+
+  @@unique([businessId, transferNumber])
+  @@unique([businessId, clientRequestId])
+  @@index([businessId, createdAt])
+  @@index([businessId, fromWarehouseId])
+  @@index([businessId, toWarehouseId])
+  @@map("pos_warehouse_transfers")
+}
+
+model PosWarehouseTransferItem {
+  id                  String               @id @default(uuid())
+  transferId          String
+  transfer            PosWarehouseTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  productId           String
+  product             Product              @relation(fields: [productId], references: [id])
+  productNameSnapshot String               @db.VarChar(200)
+  unitSnapshot        String               @default("UND") @db.VarChar(20)
+  presentationId      String?
+  presentation        ProductPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  presentationName    String?              @db.VarChar(80)
+  conversionFactor    Decimal              @default(1) @db.Decimal(12, 3)
+  quantity            Decimal              @db.Decimal(12, 3)
+  baseQuantity        Decimal              @db.Decimal(12, 3)
+  fromStockBefore     Decimal              @db.Decimal(12, 3)
+  fromStockAfter      Decimal              @db.Decimal(12, 3)
+  toStockBefore       Decimal              @db.Decimal(12, 3)
+  toStockAfter        Decimal              @db.Decimal(12, 3)
+  createdAt           DateTime             @default(now())
+
+  @@index([transferId])
+  @@index([productId])
+  @@map("pos_warehouse_transfer_items")
 }

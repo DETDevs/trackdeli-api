@@ -319,6 +319,7 @@ export class ProductsController {
     @Query("type") type?: string,
     @Query("from") from?: string,
     @Query("to") to?: string,
+    @Query("warehouseId") warehouseId?: string,
     @Query("page") page?: string,
     @Query("limit") limit?: string,
   ) {
@@ -326,6 +327,7 @@ export class ProductsController {
       type,
       from,
       to,
+      warehouseId,
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
     });
@@ -341,6 +343,7 @@ export class ProductsController {
     @Query("type") type?: string,
     @Query("from") from?: string,
     @Query("to") to?: string,
+    @Query("warehouseId") warehouseId?: string,
     @Query("page") page?: string,
     @Query("limit") limit?: string,
   ) {
@@ -348,6 +351,7 @@ export class ProductsController {
       type,
       from,
       to,
+      warehouseId,
       page: page ? parseInt(page, 10) : undefined,
       limit: limit ? parseInt(limit, 10) : undefined,
     });

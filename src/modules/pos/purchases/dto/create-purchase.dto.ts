@@ -185,6 +185,11 @@ export class CreatePurchaseDto {
   @IsString()
   supplierId?: string;
 
+  /** 468b: Bodega destino opcional (vacío = bodega principal) */
+  @IsOptional()
+  @IsString()
+  warehouseId?: string;
+
   @IsOptional()
   @SanitizeText()
   @IsString()

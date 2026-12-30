@@ -41,4 +41,9 @@ export class CreateAdjustmentDto {
   @IsOptional()
   @IsString()
   batchId?: string;
+
+  /** 468b: Bodega objetivo opcional (vacío = bodega principal) */
+  @IsOptional()
+  @IsString()
+  warehouseId?: string;
 }

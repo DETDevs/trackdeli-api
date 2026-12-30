@@ -31,6 +31,7 @@ export class SettingsService {
         warrantyLimitAction: true,
         aiInvoiceScanEnabled: true,
         aiInvoiceScanDailyLimit: true,
+        warehousesEnabled: true,
         deliveryChannelEnabled: true, pedidosYaChannelEnabled: true,
         deliveryDefaultFee: true, deliveryTaxable: true, deliveryRequireDriver: true,
         pedidosYaCommissionPct: true, pedidosYaTaxPct: true,
@@ -107,6 +108,8 @@ export class SettingsService {
       aiInvoiceScanEnabled: Boolean((business as any).aiInvoiceScanEnabled),
       ai_invoice_scan_daily_limit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
       aiInvoiceScanDailyLimit: Number((business as any).aiInvoiceScanDailyLimit ?? 30),
+      warehouses_enabled: Boolean((business as any).warehousesEnabled),
+      warehousesEnabled: Boolean((business as any).warehousesEnabled),
       saleUnits,
       channels: {
         delivery: {
