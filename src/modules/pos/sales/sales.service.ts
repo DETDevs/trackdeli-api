@@ -911,6 +911,7 @@ export class SalesService {
     internalOptions?: {
       allowFixedPrices?: boolean;
       skipOpenShiftCheck?: boolean;
+      presaleReservationReleased?: boolean;
       postCommitHooks?: Array<() => void>;
     },
   ) {
@@ -1168,6 +1169,47 @@ export class SalesService {
       });
       if (!business) throw new NotFoundException("Negocio no encontrado");
 
+      // 471d: Bloquear todos los productos de la venta (incluidos los de cotización
+      // y componentes de combos/recetas) en una sola consulta ORDER BY id ASC FOR UPDATE
+      // ANTES de bloquear businesses (invoiceCounter) y ANTES de leer stock/reservedStock.
+      // Orden global: cotización/pedido/ticket -> pos_products -> businesses -> clientes/crédito.
+      const seedProductIds = Array.from(
+        new Set<string>([
+          ...(dto.items || [])
+            .map((i) => i.productId)
+            .filter((id): id is string => Boolean(id)),
+          ...quotedItems
+            .map((qi) => qi.productId)
+            .filter((id): id is string => Boolean(id)),
+        ]),
+      );
+      if (seedProductIds.length > 0) {
+        const recipeCompLinks = await tx.productComponent.findMany({
+          where: {
+            businessId,
+            parentProductId: { in: seedProductIds },
+          },
+          select: { componentProductId: true },
+        });
+        const allSaleLockIds = Array.from(
+          new Set<string>([
+            ...seedProductIds,
+            ...recipeCompLinks
+              .map((r) => r.componentProductId)
+              .filter(Boolean),
+          ]),
+        ).sort();
+        if (allSaleLockIds.length > 0) {
+          await tx.$executeRaw`
+            SELECT id FROM "pos_products"
+            WHERE "businessId" = ${businessId}
+              AND "id" = ANY(${allSaleLockIds}::text[])
+            ORDER BY "id" ASC
+            FOR UPDATE;
+          `;
+        }
+      }
+
       const invoiceRows = await tx.$queryRaw<
         Array<{ invoicePrefix: string; invoiceCounter: number }>
       >`
@@ -1405,12 +1447,52 @@ export class SalesService {
         includeRecipeComponents: true,
       });
 
-      // 322a: Verificar si PREVENTA está activo para respetar reservedStock aunque twoStepSaleEnabled sea false
+      // 322a / 471a: Verificar si PREVENTA está activo para respetar reservedStock aunque twoStepSaleEnabled sea false.
+      // Nunca se ignoran las reservas ajenas: PresaleTicketsService.charge() y PreventaOrdersService.deliverOrder()
+      // liberan su propia reserva en la misma transacción antes de llamar a SalesService.create.
+      // Si un llamador directo enviara dto.presaleTicketId sin haber liberado aún, solo se descuenta la reserva de ese ticket.
       const isPreventaActive = await this.businessProductsService
         .isActive(businessId, BusinessProductType.PREVENTA, new Date(), tx)
         .catch(() => false);
       const shouldSubtractReserved =
-        (Boolean(business.twoStepSaleEnabled) || isPreventaActive) && !dto.presaleTicketId;
+        Boolean(business.twoStepSaleEnabled) || isPreventaActive;
+
+      const ownPresaleReservedByProduct = new Map<string, number>();
+      if (
+        shouldSubtractReserved &&
+        dto.presaleTicketId &&
+        !internalOptions?.presaleReservationReleased
+      ) {
+        const ticketItems = await tx.presaleTicketItem.findMany({
+          where: {
+            ticketId: dto.presaleTicketId,
+            removedAt: null,
+            ticket: { businessId, status: 'PENDING' },
+          },
+          select: { productId: true, reservedQty: true, reservedComponents: true },
+        });
+        for (const ti of ticketItems) {
+          const ownQty = round3(Number(ti.reservedQty || 0));
+          if (ti.productId && ownQty > 0) {
+            ownPresaleReservedByProduct.set(
+              ti.productId,
+              round3((ownPresaleReservedByProduct.get(ti.productId) || 0) + ownQty),
+            );
+          }
+          const comps = Array.isArray(ti.reservedComponents)
+            ? (ti.reservedComponents as any[])
+            : [];
+          for (const rc of comps) {
+            const cQty = round3(Number(rc?.reservedQty || 0));
+            if (rc?.productId && cQty > 0) {
+              ownPresaleReservedByProduct.set(
+                String(rc.productId),
+                round3((ownPresaleReservedByProduct.get(String(rc.productId)) || 0) + cQty),
+              );
+            }
+          }
+        }
+      }
 
       // 356a: Chequeo unificado de stock en unidad base por producto:
       // suma la demanda directa (suelta / presentaciones) + la demanda como componente de combos/recetas.
@@ -1432,7 +1514,11 @@ export class SalesService {
         const totalCombinedQty = round3(directQty + recipeQty);
 
         const currentStock = Number(product.stock);
-        const reservedStock = Number(product.reservedStock || 0);
+        const ownTicketReserved = ownPresaleReservedByProduct.get(productId) || 0;
+        const reservedStock = Math.max(
+          0,
+          round3(Number(product.reservedStock || 0) - ownTicketReserved),
+        );
         const availableStock = shouldSubtractReserved
           ? round3(currentStock - reservedStock)
           : round3(currentStock);

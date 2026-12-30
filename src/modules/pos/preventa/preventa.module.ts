@@ -5,6 +5,7 @@ import { AuditModule } from '../audit/audit.module';
 import { PushModule } from '../push/push.module';
 import { ReceiptLinksModule } from '../receipt-links/receipt-links.module';
 import { SalesModule } from '../sales/sales.module';
+import { PosDevicesModule } from '../devices/pos-devices.module';
 import { PreventaController } from './preventa.controller';
 import { PreventaService } from './preventa.service';
 import { PreventaCustomersService } from './preventa-customers.service';
@@ -22,6 +23,7 @@ import { PreventaGuard } from './preventa.guard';
     PushModule,
     ReceiptLinksModule,
     SalesModule,
+    PosDevicesModule,
   ],
   controllers: [PreventaController],
   providers: [

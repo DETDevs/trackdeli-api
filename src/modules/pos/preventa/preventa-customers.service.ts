@@ -40,6 +40,30 @@ export class PreventaCustomersService {
     private readonly auditService: AuditService,
   ) {}
 
+  private pickCustomerAuditSnapshot(c: any) {
+    return {
+      name: c.name ?? null,
+      contactName: c.contactName ?? null,
+      phone: c.phone ?? null,
+      whatsapp: c.whatsapp ?? null,
+      ruc: c.ruc ?? null,
+      email: c.email ?? null,
+      address: c.lastAddressText ?? null,
+      municipality: c.municipality ?? null,
+      department: c.department ?? null,
+      deliveryReference: c.deliveryReference ?? null,
+      creditLimit: c.creditLimit != null ? Number(c.creditLimit) : null,
+      creditTermDays: c.creditTermDays ?? null,
+      paymentCondition: c.paymentCondition ?? null,
+      priceTier: c.priceTier ?? null,
+      routeId: c.routeId ?? null,
+      visitOrder: c.visitOrder ?? null,
+      assignedSellerId: c.assignedSellerId ?? null,
+      isPendingReview: Boolean(c.isPendingReview),
+      isActive: Boolean(c.isActive),
+    };
+  }
+
   private cleanText(val?: string | null): string | null {
     if (val === undefined || val === null) return null;
     const trimmed = String(val).trim();
@@ -398,6 +422,7 @@ export class PreventaCustomersService {
     businessId: string,
     dto: CreatePreventaCustomerDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const isPreventista = user.role === UserRole.PREVENTISTA;
     const name = this.cleanText(dto.name);
@@ -499,40 +524,59 @@ export class PreventaCustomersService {
     }
 
     try {
-      const created = await this.prisma.customer.create({
-        data: {
-          businessId,
-          name,
-          contactName: this.cleanText(dto.contactName),
-          phone,
-          whatsapp: this.cleanText(dto.whatsapp),
-          ruc,
-          email: this.cleanText(dto.email),
-          lastAddressText: address,
-          municipality: this.cleanText(dto.municipality),
-          department: this.cleanText(dto.department),
-          deliveryReference: reference,
-          lastLatitude: latitude,
-          lastLongitude: longitude,
-          ...(latitude != null && longitude != null ? { lastConfirmedAt: new Date() } : {}),
-          notes: this.cleanText(dto.notes),
-          routeId,
-          visitOrder,
-          assignedSellerId,
-          priceTier,
-          paymentCondition,
-          creditLimit,
-          creditTermDays,
-          isPendingReview,
-          createdById: user.sub,
-          isActive,
-        },
-        include: {
-          route: {
-            include: { seller: { select: { id: true, name: true } } },
+      const created = await this.prisma.$transaction(async (tx) => {
+        const cust = await tx.customer.create({
+          data: {
+            businessId,
+            name,
+            contactName: this.cleanText(dto.contactName),
+            phone,
+            whatsapp: this.cleanText(dto.whatsapp),
+            ruc,
+            email: this.cleanText(dto.email),
+            lastAddressText: address,
+            municipality: this.cleanText(dto.municipality),
+            department: this.cleanText(dto.department),
+            deliveryReference: reference,
+            lastLatitude: latitude,
+            lastLongitude: longitude,
+            ...(latitude != null && longitude != null ? { lastConfirmedAt: new Date() } : {}),
+            notes: this.cleanText(dto.notes),
+            routeId,
+            visitOrder,
+            assignedSellerId,
+            priceTier,
+            paymentCondition,
+            creditLimit,
+            creditTermDays,
+            isPendingReview,
+            createdById: user.sub,
+            isActive,
           },
-          assignedSeller: { select: { id: true, name: true } },
-        },
+          include: {
+            route: {
+              include: { seller: { select: { id: true, name: true } } },
+            },
+            assignedSeller: { select: { id: true, name: true } },
+          },
+        });
+
+        await this.auditService.record(
+          {
+            businessId,
+            userId: user.sub,
+            userRole: user.role,
+            action: 'PREVENTA_CUSTOMER_CREATED',
+            entityType: 'Customer',
+            entityId: cust.id,
+            after: this.pickCustomerAuditSnapshot(cust),
+            terminalId: auditMeta?.terminalId,
+            ipAddress: auditMeta?.ipAddress,
+          },
+          tx,
+        );
+
+        return cust;
       });
 
       const { hasCartera, map } = await this.buildCreditSummaryMap(businessId, [created]);
@@ -558,6 +602,7 @@ export class PreventaCustomersService {
     customerId: string,
     dto: UpdatePreventaCustomerDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const isPreventista = user.role === UserRole.PREVENTISTA;
 
@@ -702,15 +747,49 @@ export class PreventaCustomersService {
     }
 
     try {
-      const updated = await this.prisma.customer.update({
-        where: { id: existing.id },
-        data: updateData,
-        include: {
-          route: {
-            include: { seller: { select: { id: true, name: true } } },
+      const beforeSnapshot = this.pickCustomerAuditSnapshot(existing);
+      const updated = await this.prisma.$transaction(async (tx) => {
+        const next = await tx.customer.update({
+          where: { id: existing.id },
+          data: updateData,
+          include: {
+            route: {
+              include: { seller: { select: { id: true, name: true } } },
+            },
+            assignedSeller: { select: { id: true, name: true } },
           },
-          assignedSeller: { select: { id: true, name: true } },
-        },
+        });
+
+        const afterSnapshot = this.pickCustomerAuditSnapshot(next);
+        const changedFields = Object.keys(afterSnapshot).filter(
+          (k) =>
+            JSON.stringify((beforeSnapshot as any)[k]) !==
+            JSON.stringify((afterSnapshot as any)[k]),
+        );
+
+        const isDeactivation = dto.isActive === false && existing.isActive;
+        await this.auditService.record(
+          {
+            businessId,
+            userId: user.sub,
+            userRole: user.role,
+            action: isDeactivation
+              ? 'PREVENTA_CUSTOMER_DEACTIVATED'
+              : 'PREVENTA_CUSTOMER_UPDATED',
+            entityType: 'Customer',
+            entityId: next.id,
+            before: beforeSnapshot,
+            after: {
+              ...afterSnapshot,
+              changedFields,
+            },
+            terminalId: auditMeta?.terminalId,
+            ipAddress: auditMeta?.ipAddress,
+          },
+          tx,
+        );
+
+        return next;
       });
 
       const { hasCartera, map } = await this.buildCreditSummaryMap(businessId, [updated]);
@@ -735,6 +814,7 @@ export class PreventaCustomersService {
     customerId: string,
     dto: ApprovePreventaCustomerDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const existing = await this.prisma.customer.findFirst({
       where: { id: customerId, businessId },
@@ -843,6 +923,8 @@ export class PreventaCustomersService {
             creditLimit: next.creditLimit,
             creditTermDays: next.creditTermDays,
           },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
         },
         tx,
       );

@@ -18,6 +18,7 @@ import * as crypto from 'crypto';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { BusinessProductsService } from '../../business-products/business-products.service';
 import { JwtPayload } from '../../../common/types/jwt-payload.interface';
 import { UpdateDeviceDto } from './dto/update-device.dto';
 import { UpdatePosSubscriptionDto } from './dto/update-pos-subscription.dto';
@@ -32,7 +33,11 @@ import {
   getBranchAuthorizedUsers,
 } from '../../../common/utils/branch-access.util';
 import { resolveUsersPermissionsForBusiness } from '../../../common/utils/user-permissions.util';
-import { resolveAuthorizedMobileDevice } from './mobile-device-access.util';
+import {
+  MobileDeviceScope,
+  normalizeMobileDeviceScope,
+  resolveAuthorizedMobileDevice,
+} from './mobile-device-access.util';
 import {
   deriveDevicePinVerifier,
   generateDeviceSecret,
@@ -72,6 +77,7 @@ export class PosDevicesService {
     private readonly configService: ConfigService,
     private readonly permissionsService: PosPermissionsService,
     private readonly policiesService: PoliciesService,
+    private readonly businessProductsService: BusinessProductsService,
   ) {}
 
   /**
@@ -88,9 +94,57 @@ export class PosDevicesService {
 
     if (
       user.role === UserRole.SUPERADMIN ||
-      user.role === UserRole.REPARTIDOR ||
-      user.role === UserRole.PREVENTISTA
+      user.role === UserRole.REPARTIDOR
     ) {
+      return;
+    }
+
+    const headers = req?.headers || {};
+    const deviceIdRaw = headers['x-device-id'] || headers['X-Device-Id'];
+    const deviceId = deviceIdRaw ? String(deviceIdRaw).trim() : null;
+
+    const deviceNameRaw = headers['x-device-name'] || headers['X-Device-Name'];
+    const deviceName = deviceNameRaw ? String(deviceNameRaw).trim() : null;
+
+    const platformRaw = headers['x-client-platform'] || headers['X-Client-Platform'];
+    const platform = platformRaw ? String(platformRaw).trim().toLowerCase() : null;
+    const isDesktopWin = platform === 'desktop-win';
+    const isMobile = Boolean(platform && platform.startsWith('mobile'));
+
+    const versionRaw = headers['x-client-version'] || headers['X-Client-Version'];
+    const appVersion = versionRaw ? String(versionRaw).trim() : null;
+
+    const ipAddress = req?.ip || req?.connection?.remoteAddress || undefined;
+
+    // 469a: PREVENTISTA desde app móvil (X-Client-Platform: mobile*) exige teléfono activo con deviceScope='PREVENTA'.
+    // Desde web u otras plataformas (sin 'mobile'), se comporta exactamente igual que hoy.
+    if (user.role === UserRole.PREVENTISTA) {
+      if (!isMobile) {
+        return;
+      }
+
+      const secretRaw = headers['x-device-secret'] || headers['X-Device-Secret'];
+      const deviceSecret = secretRaw ? String(secretRaw).trim() : null;
+
+      const resolvedMobile = await resolveAuthorizedMobileDevice(this.prisma, {
+        activeBusinessId: user.businessId,
+        deviceId,
+        deviceSecret,
+        platform: platform || 'mobile',
+        expectedScope: 'PREVENTA',
+      });
+
+      await this.prisma.posDevice.update({
+        where: { id: resolvedMobile.id },
+        data: {
+          lastSeenAt: new Date(),
+          lastUserId: user.id,
+          ...(appVersion && { appVersion }),
+          ...(platform && { platform }),
+          ...(deviceName && !resolvedMobile.name && { name: deviceName }),
+        },
+      });
+
       return;
     }
 
@@ -107,36 +161,32 @@ export class PosDevicesService {
       desktopSubs.find((s) => s.productType === BusinessProductType.COBROS);
 
     if (!posSub) {
+      // 469a: Incluso sin suscripción POS, impedir que un rol no-PREVENTISTA use un teléfono PREVENTA en mobile*
+      if (isMobile) {
+        const secretRaw = headers['x-device-secret'] || headers['X-Device-Secret'];
+        const deviceSecret = secretRaw ? String(secretRaw).trim() : null;
+        await resolveAuthorizedMobileDevice(this.prisma, {
+          activeBusinessId: user.businessId,
+          deviceId,
+          deviceSecret,
+          platform: platform || 'mobile',
+          maxMobileDevices: 0,
+          expectedScope: 'POS',
+        });
+      }
       return;
     }
     if (posSub.productType === BusinessProductType.COBROS && user.role === UserRole.VENDEDOR) {
       return;
     }
 
-    const headers = req?.headers || {};
-    const deviceIdRaw = headers['x-device-id'] || headers['X-Device-Id'];
-    const deviceId = deviceIdRaw ? String(deviceIdRaw).trim() : null;
-
-    const deviceNameRaw = headers['x-device-name'] || headers['X-Device-Name'];
-    const deviceName = deviceNameRaw ? String(deviceNameRaw).trim() : null;
-
-    const platformRaw = headers['x-client-platform'] || headers['X-Client-Platform'];
-    const platform = platformRaw ? String(platformRaw).trim().toLowerCase() : null;
-    const isDesktopWin = platform === 'desktop-win';
-
-    const versionRaw = headers['x-client-version'] || headers['X-Client-Version'];
-    const appVersion = versionRaw ? String(versionRaw).trim() : null;
-
-    const ipAddress = req?.ip || req?.connection?.remoteAddress || undefined;
-
     // 165a: Los dispositivos web solo se registran al cobrar, no al iniciar sesión
     if (platform && platform.startsWith('web')) {
       return;
     }
 
-    // 277a / 413c: Los teléfonos móviles solo se registran mediante código, nunca en el login.
+    // 277a / 413c / 469a: Los teléfonos móviles solo se registran mediante código, nunca en el login.
     // Permite operar con una vinculación activa en otra sucursal del mismo grupo sin crear fila en destino.
-    const isMobile = Boolean(platform && platform.startsWith('mobile'));
     if (isMobile) {
       const secretRaw = headers['x-device-secret'] || headers['X-Device-Secret'];
       const deviceSecret = secretRaw ? String(secretRaw).trim() : null;
@@ -147,6 +197,7 @@ export class PosDevicesService {
         deviceSecret,
         platform: platform || 'mobile',
         maxMobileDevices: (posSub as any).maxMobileDevices ?? 0,
+        expectedScope: 'POS',
       });
 
       // Actualizar lastSeenAt, lastUserId y metadata en la fila real del teléfono (sin crear fila en destino)
@@ -873,12 +924,115 @@ export class PosDevicesService {
     };
   }
 
-  async getBusinessDevices(businessId: string) {
+  async getMobileQuotas(businessId: string) {
+    const [posSub, preventaSub, activePosMobile, activePreventaMobile] = await Promise.all([
+      this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId,
+            productType: BusinessProductType.POS,
+          },
+        },
+        select: { status: true, maxMobileDevices: true },
+      }),
+      this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId,
+            productType: BusinessProductType.PREVENTA,
+          },
+        },
+        select: { status: true, maxRouteSellers: true },
+      }),
+      this.prisma.posDevice.count({
+        where: {
+          businessId,
+          category: 'MOBILE',
+          deviceScope: 'POS',
+          status: PosDeviceStatus.ACTIVE,
+        },
+      }),
+      this.prisma.posDevice.count({
+        where: {
+          businessId,
+          category: 'MOBILE',
+          deviceScope: 'PREVENTA',
+          status: PosDeviceStatus.ACTIVE,
+        },
+      }),
+    ]);
+
+    const maxPosMobile =
+      posSub && posSub.status === BusinessProductStatus.ACTIVE
+        ? (posSub.maxMobileDevices ?? 0)
+        : 0;
+    const isPreventaActive = await this.businessProductsService.isActive(
+      businessId,
+      BusinessProductType.PREVENTA,
+    );
+    const maxPreventaMobile = isPreventaActive
+      ? (preventaSub?.maxRouteSellers ?? 4)
+      : 0;
+
+    return {
+      pos: {
+        active: activePosMobile,
+        max: maxPosMobile,
+      },
+      preventa: {
+        active: activePreventaMobile,
+        max: maxPreventaMobile,
+      },
+    };
+  }
+
+  async getBusinessDevices(businessId: string, scope?: MobileDeviceScope) {
     const devices = await this.prisma.posDevice.findMany({
-      where: { businessId, archivedAt: null },
+      where: {
+        businessId,
+        archivedAt: null,
+        ...(scope ? { category: 'MOBILE', deviceScope: scope } : {}),
+      },
       orderBy: [{ lastSeenAt: 'desc' }, { createdAt: 'desc' }],
     });
-    return devices.map(({ secretHash, ...d }) => d);
+    return devices.map(({ secretHash, ...d }) => ({
+      ...d,
+      deviceScope: normalizeMobileDeviceScope(d.deviceScope),
+    }));
+  }
+
+  async getBusinessDevicesWithQuotas(businessId: string, scope?: MobileDeviceScope) {
+    const [devices, quotas] = await Promise.all([
+      this.getBusinessDevices(businessId, scope),
+      this.getMobileQuotas(businessId),
+    ]);
+    return { devices, quotas };
+  }
+
+  async revokeScopedMobileDevice(
+    businessId: string,
+    deviceIdOrId: string,
+    expectedScope: MobileDeviceScope,
+    actorUser?: JwtPayload,
+  ) {
+    const device = await this.prisma.posDevice.findFirst({
+      where: {
+        businessId,
+        category: 'MOBILE',
+        deviceScope: expectedScope,
+        OR: [{ id: deviceIdOrId }, { deviceId: deviceIdOrId }],
+      },
+      select: { id: true },
+    });
+    if (!device) {
+      throw new NotFoundException('Teléfono no encontrado');
+    }
+    return this.updateDevice(
+      businessId,
+      device.id,
+      { status: PosDeviceStatus.REVOKED },
+      actorUser,
+    );
   }
 
   async updateDevice(
@@ -1476,57 +1630,114 @@ export class PosDevicesService {
   }
 
   /**
-   * 277a - Genera un código de vinculación para app móvil (8 caracteres).
+   * 277a / 469a - Genera un código de vinculación para app móvil (8 caracteres).
    * Solo ENCARGADO y SUPERADMIN.
-   * Vence a los 10 minutos. Anula los anteriores sin usar de este negocio.
+   * Vence a los 10 minutos. Anula únicamente los códigos anteriores sin usar del mismo scope.
    */
-  async createMobilePairingCode(businessId: string, userId: string) {
-    const posSub = await this.prisma.businessProductSubscription.findUnique({
-      where: {
-        businessId_productType: {
-          businessId,
-          productType: BusinessProductType.POS,
+  async createMobilePairingCode(
+    businessId: string,
+    userId: string,
+    rawScope: MobileDeviceScope = 'POS',
+  ) {
+    const scope = normalizeMobileDeviceScope(rawScope);
+
+    if (scope === 'PREVENTA') {
+      const isPreventaActive = await this.businessProductsService.isActive(
+        businessId,
+        BusinessProductType.PREVENTA,
+      );
+      if (!isPreventaActive) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'PREVENTA_INACTIVE',
+          message: 'El módulo de preventa no está activo en este negocio. Contactá a NEXOL.',
+        });
+      }
+
+      const preventaSub = await this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId,
+            productType: BusinessProductType.PREVENTA,
+          },
         },
-      },
-    });
-
-    const maxMobileDevices = (posSub as any)?.maxMobileDevices ?? 0;
-    if (
-      !posSub ||
-      posSub.status !== BusinessProductStatus.ACTIVE ||
-      maxMobileDevices <= 0
-    ) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'Forbidden',
-        code: 'MOBILE_APP_NOT_ENABLED',
-        message: 'La app móvil no está activa para este negocio. Contactá a NEXOL.',
+        select: { maxRouteSellers: true },
       });
+      const maxPreventaMobileDevices = preventaSub?.maxRouteSellers ?? 4;
+
+      const activePreventaMobileDevices = await this.prisma.posDevice.count({
+        where: {
+          businessId,
+          category: 'MOBILE',
+          deviceScope: 'PREVENTA',
+          status: PosDeviceStatus.ACTIVE,
+        },
+      });
+
+      if (
+        maxPreventaMobileDevices <= 0 ||
+        activePreventaMobileDevices >= maxPreventaMobileDevices
+      ) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'PREVENTA_MOBILE_DEVICE_LIMIT',
+          message: `Límite de teléfonos de vendedores alcanzado (${activePreventaMobileDevices}/${maxPreventaMobileDevices}). Desvinculá un teléfono o contactá a NEXOL para ampliar el cupo.`,
+          maxPreventaMobileDevices,
+          activePreventaMobileDevices,
+        });
+      }
+    } else {
+      const posSub = await this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId,
+            productType: BusinessProductType.POS,
+          },
+        },
+      });
+
+      const maxMobileDevices = (posSub as any)?.maxMobileDevices ?? 0;
+      if (
+        !posSub ||
+        posSub.status !== BusinessProductStatus.ACTIVE ||
+        maxMobileDevices <= 0
+      ) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'MOBILE_APP_NOT_ENABLED',
+          message: 'La app móvil no está activa para este negocio. Contactá a NEXOL.',
+        });
+      }
+
+      const activeMobileDevices = await this.prisma.posDevice.count({
+        where: {
+          businessId,
+          category: 'MOBILE',
+          deviceScope: 'POS',
+          status: PosDeviceStatus.ACTIVE,
+        },
+      });
+
+      if (activeMobileDevices >= maxMobileDevices) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'MOBILE_DEVICE_LIMIT',
+          message: `Límite de teléfonos alcanzado (${activeMobileDevices}/${maxMobileDevices}). Pedile al encargado que libere un equipo o contactá a NEXOL para ampliar el cupo.`,
+          maxMobileDevices,
+          activeMobileDevices,
+        });
+      }
     }
 
-    const activeMobileDevices = await this.prisma.posDevice.count({
+    // 469a: Anular códigos anteriores sin usar SOLO del mismo scope
+    await this.prisma.posMobilePairingCode.updateMany({
       where: {
         businessId,
-        category: 'MOBILE',
-        status: PosDeviceStatus.ACTIVE,
-      },
-    });
-
-    if (activeMobileDevices >= maxMobileDevices) {
-      throw new ForbiddenException({
-        statusCode: 403,
-        error: 'Forbidden',
-        code: 'MOBILE_DEVICE_LIMIT',
-        message: `Límite de teléfonos alcanzado (${activeMobileDevices}/${maxMobileDevices}). Pedile al encargado que libere un equipo o contactá a NEXOL para ampliar el cupo.`,
-        maxMobileDevices,
-        activeMobileDevices,
-      });
-    }
-
-    // Anular códigos anteriores sin usar de este negocio
-    await (this.prisma as any).posMobilePairingCode.updateMany({
-      where: {
-        businessId,
+        deviceScope: scope,
         isUsed: false,
       },
       data: {
@@ -1544,10 +1755,11 @@ export class PosDevicesService {
     const codeHash = crypto.createHash('sha256').update(code).digest('hex');
     const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutos
 
-    await (this.prisma as any).posMobilePairingCode.create({
+    await this.prisma.posMobilePairingCode.create({
       data: {
         businessId,
         codeHash,
+        deviceScope: scope,
         expiresAt,
         createdBy: userId,
         isUsed: false,
@@ -1560,21 +1772,24 @@ export class PosDevicesService {
       userRole: 'ENCARGADO',
       action: 'MOBILE_PAIRING_CODE_GENERATED',
       entityType: 'PosMobilePairingCode',
-      reason: 'Código de vinculación generado para app móvil',
+      reason:
+        scope === 'PREVENTA'
+          ? 'Código de vinculación generado para vendedor de preventa'
+          : 'Código de vinculación generado para app móvil',
     });
 
-    return { code, expiresAt };
+    return { code, expiresAt, deviceScope: scope };
   }
 
   /**
-   * 277a - Vinculación de teléfono con código (sin sesión previa).
-   * Valida código, cupo, registra/reactiva teléfono y genera secreto del teléfono.
-   * Idempotente por deviceId + businessId.
+   * 277a / 469a - Vinculación de teléfono con código (sin sesión previa).
+   * Valida código, cupo según scope (POS o PREVENTA), registra/reactiva teléfono y genera secreto.
+   * Revincular un equipo cambiando de scope valida el cupo del scope destino.
    */
   async pairMobileDevice(dto: PairMobileDeviceDto, ipAddress?: string) {
     const cleanDeviceId = (dto.deviceId || '').trim();
     const cleanCode = (dto.code || '').trim().toUpperCase();
-    const cleanName = (dto.deviceName || '').trim() || 'Móvil POS';
+    const providedName = (dto.deviceName || '').trim();
     const cleanPlatform = (dto.platform || '').trim().toLowerCase() || 'mobile-android';
 
     const limiterKeys: string[] = [];
@@ -1595,7 +1810,7 @@ export class PosDevicesService {
 
     const codeHash = crypto.createHash('sha256').update(cleanCode).digest('hex');
 
-    const pairingRecord = await (this.prisma as any).posMobilePairingCode.findFirst({
+    const pairingRecord = await this.prisma.posMobilePairingCode.findFirst({
       where: {
         codeHash,
         isUsed: false,
@@ -1614,6 +1829,13 @@ export class PosDevicesService {
     }
 
     const businessId = pairingRecord.businessId;
+    const targetScope = normalizeMobileDeviceScope(pairingRecord.deviceScope);
+    const cleanName = providedName || (targetScope === 'PREVENTA' ? 'Móvil Preventa' : 'Móvil POS');
+
+    const isPreventaActive =
+      targetScope === 'PREVENTA'
+        ? await this.businessProductsService.isActive(businessId, BusinessProductType.PREVENTA)
+        : false;
 
     const result = await this.prisma.$transaction(
       async (tx: any) => {
@@ -1640,31 +1862,61 @@ export class PosDevicesService {
           });
         }
 
-        // 2. Validar suscripción POS y cupo móvil
-        const posSub = await tx.businessProductSubscription.findUnique({
-          where: {
-            businessId_productType: {
-              businessId,
-              productType: BusinessProductType.POS,
+        // 2. Validar suscripción y tope según scope del código
+        let maxAllowedForScope = 0;
+        if (targetScope === 'PREVENTA') {
+          if (!isPreventaActive) {
+            throw new ForbiddenException({
+              statusCode: 403,
+              error: 'Forbidden',
+              code: 'PREVENTA_INACTIVE',
+              message: 'El módulo de preventa no está activo en este negocio. Contactá a NEXOL.',
+            });
+          }
+          const preventaSub = await tx.businessProductSubscription.findUnique({
+            where: {
+              businessId_productType: {
+                businessId,
+                productType: BusinessProductType.PREVENTA,
+              },
             },
-          },
-        });
-
-        const maxMobile = (posSub as any)?.maxMobileDevices ?? 0;
-        if (
-          !posSub ||
-          posSub.status !== BusinessProductStatus.ACTIVE ||
-          maxMobile <= 0
-        ) {
-          throw new ForbiddenException({
-            statusCode: 403,
-            error: 'Forbidden',
-            code: 'MOBILE_APP_NOT_ENABLED',
-            message: 'La app móvil no está activa para este negocio. Contactá a NEXOL.',
+            select: { maxRouteSellers: true },
           });
+          maxAllowedForScope = preventaSub?.maxRouteSellers ?? 4;
+          if (maxAllowedForScope <= 0) {
+            throw new ForbiddenException({
+              statusCode: 403,
+              error: 'Forbidden',
+              code: 'PREVENTA_MOBILE_DEVICE_LIMIT',
+              message: 'No tenés cupo de teléfonos de vendedores disponible. Contactá a NEXOL.',
+            });
+          }
+        } else {
+          const posSub = await tx.businessProductSubscription.findUnique({
+            where: {
+              businessId_productType: {
+                businessId,
+                productType: BusinessProductType.POS,
+              },
+            },
+          });
+
+          maxAllowedForScope = (posSub as any)?.maxMobileDevices ?? 0;
+          if (
+            !posSub ||
+            posSub.status !== BusinessProductStatus.ACTIVE ||
+            maxAllowedForScope <= 0
+          ) {
+            throw new ForbiddenException({
+              statusCode: 403,
+              error: 'Forbidden',
+              code: 'MOBILE_APP_NOT_ENABLED',
+              message: 'La app móvil no está activa para este negocio. Contactá a NEXOL.',
+            });
+          }
         }
 
-        // 3. Verificar si el teléfono ya está registrado y activo en este negocio
+        // 3. Verificar si el teléfono ya está activo en el MISMO scope (cambiar de scope sí valida cupo destino)
         const existingDevice = await tx.posDevice.findUnique({
           where: {
             businessId_deviceId: {
@@ -1674,26 +1926,40 @@ export class PosDevicesService {
           },
         });
 
-        const isCurrentlyActiveMobile =
+        const isCurrentlyActiveInTargetScope =
           existingDevice &&
           existingDevice.category === 'MOBILE' &&
-          existingDevice.status === PosDeviceStatus.ACTIVE;
+          existingDevice.status === PosDeviceStatus.ACTIVE &&
+          normalizeMobileDeviceScope(existingDevice.deviceScope) === targetScope;
 
-        if (!isCurrentlyActiveMobile) {
-          const activeMobileDevices = await tx.posDevice.count({
+        if (!isCurrentlyActiveInTargetScope) {
+          const activeInTargetScope = await tx.posDevice.count({
             where: {
               businessId,
               category: 'MOBILE',
+              deviceScope: targetScope,
               status: PosDeviceStatus.ACTIVE,
             },
           });
 
-          if (activeMobileDevices >= maxMobile) {
+          if (activeInTargetScope >= maxAllowedForScope) {
+            if (targetScope === 'PREVENTA') {
+              throw new ForbiddenException({
+                statusCode: 403,
+                error: 'Forbidden',
+                code: 'PREVENTA_MOBILE_DEVICE_LIMIT',
+                message: `Límite de teléfonos de vendedores alcanzado (${activeInTargetScope}/${maxAllowedForScope}). Desvinculá un teléfono o contactá a NEXOL para ampliar el cupo.`,
+                maxPreventaMobileDevices: maxAllowedForScope,
+                activePreventaMobileDevices: activeInTargetScope,
+              });
+            }
             throw new ForbiddenException({
               statusCode: 403,
               error: 'Forbidden',
               code: 'MOBILE_DEVICE_LIMIT',
-              message: `Límite de teléfonos alcanzado (${activeMobileDevices}/${maxMobile}). Pedile al encargado que libere un equipo o contactá a NEXOL para ampliar el cupo.`,
+              message: `Límite de teléfonos alcanzado (${activeInTargetScope}/${maxAllowedForScope}). Pedile al encargado que libere un equipo o contactá a NEXOL para ampliar el cupo.`,
+              maxMobileDevices: maxAllowedForScope,
+              activeMobileDevices: activeInTargetScope,
             });
           }
         }
@@ -1702,7 +1968,7 @@ export class PosDevicesService {
         const deviceSecret = crypto.randomBytes(32).toString('hex');
         const secretHash = crypto.createHash('sha256').update(deviceSecret).digest('hex');
 
-        // 5. Upsert atómico del dispositivo móvil
+        // 5. Upsert atómico del dispositivo móvil con su deviceScope
         const device = await tx.posDevice.upsert({
           where: {
             businessId_deviceId: {
@@ -1713,6 +1979,7 @@ export class PosDevicesService {
           update: {
             name: cleanName,
             category: 'MOBILE',
+            deviceScope: targetScope,
             platform: cleanPlatform,
             status: PosDeviceStatus.ACTIVE,
             secretHash,
@@ -1724,6 +1991,7 @@ export class PosDevicesService {
             deviceId: cleanDeviceId,
             name: cleanName,
             category: 'MOBILE',
+            deviceScope: targetScope,
             platform: cleanPlatform,
             status: PosDeviceStatus.ACTIVE,
             secretHash,
@@ -1741,6 +2009,7 @@ export class PosDevicesService {
           businessId,
           businessName: business?.name || '',
           deviceSecret,
+          deviceScope: targetScope,
           deviceId: device.id,
         };
       },
@@ -1756,7 +2025,7 @@ export class PosDevicesService {
       action: 'MOBILE_DEVICE_PAIRED',
       entityType: 'PosDevice',
       entityId: result.deviceId,
-      reason: `Teléfono vinculado con código: deviceId=${cleanDeviceId}`,
+      reason: `Teléfono vinculado con código (${result.deviceScope}): deviceId=${cleanDeviceId}`,
       ipAddress,
     });
 
@@ -1764,6 +2033,7 @@ export class PosDevicesService {
       businessId: result.businessId,
       businessName: result.businessName,
       deviceSecret: result.deviceSecret,
+      deviceScope: result.deviceScope,
     };
   }
 

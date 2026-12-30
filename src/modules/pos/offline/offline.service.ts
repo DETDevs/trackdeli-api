@@ -274,6 +274,39 @@ export class OfflineService {
           });
           if (!business) throw new NotFoundException("Negocio no encontrado");
 
+          // 471b / 471d: Bloquear todos los productos a descontar (directos + componentes de receta)
+          // en una sola consulta ORDER BY id ASC FOR UPDATE ANTES de bloquear businesses (invoiceCounter)
+          // y ANTES de leer stock/reservedStock, manteniendo el orden global pos_products -> businesses.
+          const requestedLegacyProdIds = Array.from(
+            new Set(
+              saleDto.items
+                .map((it) => it.productId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          );
+          if (requestedLegacyProdIds.length > 0) {
+            const legacyRecipeLinks = await tx.productComponent.findMany({
+              where: {
+                businessId,
+                parentProductId: { in: requestedLegacyProdIds },
+              },
+              select: { componentProductId: true },
+            });
+            const allLegacyLockIds = Array.from(
+              new Set([
+                ...requestedLegacyProdIds,
+                ...legacyRecipeLinks.map((r) => r.componentProductId).filter(Boolean),
+              ]),
+            ).sort();
+            if (allLegacyLockIds.length > 0) {
+              await tx.$executeRaw`
+                SELECT id FROM pos_products
+                WHERE id = ANY(${allLegacyLockIds}::text[]) AND "businessId" = ${businessId}
+                ORDER BY id ASC FOR UPDATE;
+              `;
+            }
+          }
+
           const invoiceRows = await tx.$queryRaw<
             Array<{ invoicePrefix: string; invoiceCounter: number }>
           >`
@@ -340,6 +373,48 @@ export class OfflineService {
           const unitDecimalsMap = new Map<string, boolean>(
             businessUnits.map((u) => [u.code.toUpperCase(), u.allowsDecimals]),
           );
+          const posPolicies = await tx.posPolicies.findUnique({
+            where: { businessId },
+            select: { allowNegativeStock: true },
+          });
+          const allowNegativeStock = Boolean(posPolicies?.allowNegativeStock);
+
+          type LegacyStockReviewCode =
+            | "OFFLINE_NEGATIVE_STOCK"
+            | "OFFLINE_RESERVED_STOCK_USED"
+            | "OFFLINE_BATCH_INSUFFICIENT";
+          const legacyStockReviewByCode = new Map<
+            LegacyStockReviewCode,
+            Array<{
+              productId: string;
+              productName: string;
+              soldQty: number;
+              availableStock: number;
+              stockBefore: number;
+              stockAfter: number;
+              reservedStock: number;
+              unallocatedQty?: number;
+              reason: string;
+            }>
+          >();
+          const addLegacyStockReview = (
+            code: LegacyStockReviewCode,
+            entry: {
+              productId: string;
+              productName: string;
+              soldQty: number;
+              availableStock: number;
+              stockBefore: number;
+              stockAfter: number;
+              reservedStock: number;
+              unallocatedQty?: number;
+              reason: string;
+            },
+          ) => {
+            const list = legacyStockReviewByCode.get(code) || [];
+            list.push(entry);
+            legacyStockReviewByCode.set(code, list);
+          };
 
           for (const item of saleDto.items) {
             let itemAllocRes: any = null;
@@ -419,7 +494,14 @@ export class OfflineService {
                 const compProd = comp.componentProduct;
                 if (compProd && compProd.trackStock) {
                   const deductQty = round3(baseQty * Number(comp.quantity));
-                  const expectedStock = Number(compProd.stock);
+                  const freshComp = await tx.product.findUnique({
+                    where: { id: compProd.id },
+                    select: { stock: true, reservedStock: true },
+                  });
+                  const expectedStock = freshComp ? round3(Number(freshComp.stock)) : Number(compProd.stock);
+                  const reservedStock = freshComp
+                    ? Math.max(0, round3(Number(freshComp.reservedStock || 0)))
+                    : Math.max(0, round3(Number((compProd as any).reservedStock || 0)));
                   const resultingStock = round3(expectedStock - deductQty);
 
                   const isCompTracked = this.batchesService.isTracked(business, compProd);
@@ -476,13 +558,49 @@ export class OfflineService {
                         },
                       });
 
+                      const availBatch = round3(Math.max(0, deductQty - allocRes.unallocatedQty));
+                      const batchMsg = `Lote insuficiente en insumo "${compProd.name}": vendido ${deductQty}, disponible en lotes ${availBatch} (${allocRes.unallocatedQty} sin lote asignado)`;
                       discrepancies.push({
                         productId: compProd.id,
                         productName: compProd.name || product.name,
-                        expectedStock: round3(deductQty - allocRes.unallocatedQty),
+                        expectedStock: availBatch,
                         resultingStock: 0,
-                        message: `Insumo "${compProd.name}": ${allocRes.unallocatedQty} sin lote asignado por stock insuficiente`,
-                        notes: `Venta offline ${invoiceNumber}: ${allocRes.unallocatedQty} unidad(es) de insumo "${compProd.name}" sin lote asignado por stock insuficiente`,
+                        message: batchMsg,
+                        notes: `Venta sin conexión ${invoiceNumber}: ${batchMsg}`,
+                      });
+                      addLegacyStockReview("OFFLINE_BATCH_INSUFFICIENT", {
+                        productId: compProd.id,
+                        productName: compProd.name || product.name,
+                        soldQty: deductQty,
+                        availableStock: availBatch,
+                        stockBefore: expectedStock,
+                        stockAfter: allocRes.productStockAfter ?? 0,
+                        reservedStock,
+                        unallocatedQty: allocRes.unallocatedQty,
+                        reason: batchMsg,
+                      });
+                    }
+
+                    if (reservedStock > 0 && resultingStock < reservedStock) {
+                      const availFree = Math.max(0, round3(expectedStock - reservedStock));
+                      const resMsg = `Insumo "${compProd.name}" usó unidades reservadas: vendido ${deductQty}, disponible libre ${availFree} (existencia ${expectedStock}, reservado ${reservedStock})`;
+                      discrepancies.push({
+                        productId: compProd.id,
+                        productName: compProd.name || product.name,
+                        expectedStock,
+                        resultingStock,
+                        message: resMsg,
+                        notes: `Venta sin conexión ${invoiceNumber}: ${resMsg}`,
+                      });
+                      addLegacyStockReview("OFFLINE_RESERVED_STOCK_USED", {
+                        productId: compProd.id,
+                        productName: compProd.name || product.name,
+                        soldQty: deductQty,
+                        availableStock: availFree,
+                        stockBefore: expectedStock,
+                        stockAfter: allocRes.productStockAfter ?? 0,
+                        reservedStock,
+                        reason: resMsg,
                       });
                     }
 
@@ -502,13 +620,48 @@ export class OfflineService {
                     }
                   } else {
                     if (expectedStock < deductQty) {
+                      const negMsg = `Existencia negativa en insumo "${compProd.name}": vendido ${deductQty}, disponible ${expectedStock}, quedó en ${resultingStock}`;
                       discrepancies.push({
                         productId: compProd.id,
                         productName: compProd.name || product.name,
                         expectedStock,
                         resultingStock,
-                        message: `Consumo receta: stock insuficiente para "${compProd.name}"`,
-                        notes: `Venta offline ${invoiceNumber}: consumo receta stock insuficiente para "${compProd.name}" (disponible: ${expectedStock}, requerido: ${deductQty})`,
+                        message: negMsg,
+                        notes: `Venta sin conexión ${invoiceNumber}: ${negMsg}`,
+                      });
+                      if (!allowNegativeStock) {
+                        addLegacyStockReview("OFFLINE_NEGATIVE_STOCK", {
+                          productId: compProd.id,
+                          productName: compProd.name || product.name,
+                          soldQty: deductQty,
+                          availableStock: expectedStock,
+                          stockBefore: expectedStock,
+                          stockAfter: resultingStock,
+                          reservedStock,
+                          reason: negMsg,
+                        });
+                      }
+                    }
+                    if (reservedStock > 0 && resultingStock < reservedStock) {
+                      const availFree = Math.max(0, round3(expectedStock - reservedStock));
+                      const resMsg = `Insumo "${compProd.name}" usó unidades reservadas: vendido ${deductQty}, disponible libre ${availFree} (existencia ${expectedStock}, reservado ${reservedStock})`;
+                      discrepancies.push({
+                        productId: compProd.id,
+                        productName: compProd.name || product.name,
+                        expectedStock,
+                        resultingStock,
+                        message: resMsg,
+                        notes: `Venta sin conexión ${invoiceNumber}: ${resMsg}`,
+                      });
+                      addLegacyStockReview("OFFLINE_RESERVED_STOCK_USED", {
+                        productId: compProd.id,
+                        productName: compProd.name || product.name,
+                        soldQty: deductQty,
+                        availableStock: availFree,
+                        stockBefore: expectedStock,
+                        stockAfter: resultingStock,
+                        reservedStock,
+                        reason: resMsg,
                       });
                     }
                     await tx.product.update({
@@ -536,7 +689,14 @@ export class OfflineService {
                 }
               }
             } else if (product && product.trackStock) {
-              const expectedStock = Number(product.stock);
+              const freshProd = await tx.product.findUnique({
+                where: { id: product.id },
+                select: { stock: true, reservedStock: true },
+              });
+              const expectedStock = freshProd ? round3(Number(freshProd.stock)) : Number(product.stock);
+              const reservedStock = freshProd
+                ? Math.max(0, round3(Number(freshProd.reservedStock || 0)))
+                : Math.max(0, round3(Number((product as any).reservedStock || 0)));
               const resultingStock = round3(expectedStock - baseQty);
               const baseUnitLabel = (product as any)?.baseUnitName?.trim() || 'Unidad';
               const presSuffix = presentation?.name
@@ -598,13 +758,49 @@ export class OfflineService {
                     },
                   });
 
+                  const availBatch = round3(Math.max(0, baseQty - allocRes.unallocatedQty));
+                  const batchMsg = `Lote insuficiente en "${product.name}": vendido ${baseQty}, disponible en lotes ${availBatch} (${allocRes.unallocatedQty} sin lote asignado)`;
                   discrepancies.push({
                     productId: product.id,
                     productName: product.name,
-                    expectedStock: round3(baseQty - allocRes.unallocatedQty),
+                    expectedStock: availBatch,
                     resultingStock: 0,
-                    message: `Producto "${product.name}": ${allocRes.unallocatedQty} sin lote asignado por stock insuficiente`,
-                    notes: `Venta offline ${invoiceNumber}${presSuffix}: ${allocRes.unallocatedQty} unidad(es) de "${product.name}" sin lote asignado por falta de stock`,
+                    message: batchMsg,
+                    notes: `Venta sin conexión ${invoiceNumber}${presSuffix}: ${batchMsg}`,
+                  });
+                  addLegacyStockReview("OFFLINE_BATCH_INSUFFICIENT", {
+                    productId: product.id,
+                    productName: product.name,
+                    soldQty: baseQty,
+                    availableStock: availBatch,
+                    stockBefore: expectedStock,
+                    stockAfter: allocRes.productStockAfter ?? 0,
+                    reservedStock,
+                    unallocatedQty: allocRes.unallocatedQty,
+                    reason: batchMsg,
+                  });
+                }
+
+                if (reservedStock > 0 && resultingStock < reservedStock) {
+                  const availFree = Math.max(0, round3(expectedStock - reservedStock));
+                  const resMsg = `"${product.name}" usó unidades reservadas: vendido ${baseQty}, disponible libre ${availFree} (existencia ${expectedStock}, reservado ${reservedStock})`;
+                  discrepancies.push({
+                    productId: product.id,
+                    productName: product.name,
+                    expectedStock,
+                    resultingStock,
+                    message: resMsg,
+                    notes: `Venta sin conexión ${invoiceNumber}${presSuffix}: ${resMsg}`,
+                  });
+                  addLegacyStockReview("OFFLINE_RESERVED_STOCK_USED", {
+                    productId: product.id,
+                    productName: product.name,
+                    soldQty: baseQty,
+                    availableStock: availFree,
+                    stockBefore: expectedStock,
+                    stockAfter: allocRes.productStockAfter ?? 0,
+                    reservedStock,
+                    reason: resMsg,
                   });
                 }
 
@@ -624,13 +820,48 @@ export class OfflineService {
                 }
               } else {
                 if (expectedStock < baseQty) {
+                  const negMsg = `Existencia negativa en "${product.name}": vendido ${baseQty}, disponible ${expectedStock}, quedó en ${resultingStock}`;
                   discrepancies.push({
                     productId: product.id,
                     productName: product.name,
                     expectedStock,
                     resultingStock,
-                    message: `Stock insuficiente para "${product.name}" (disponible: ${expectedStock}, solicitado: ${baseQty})`,
-                    notes: `Venta offline ${invoiceNumber}${presSuffix}: stock insuficiente (disponible: ${expectedStock}, requerido: ${baseQty})`,
+                    message: negMsg,
+                    notes: `Venta sin conexión ${invoiceNumber}${presSuffix}: ${negMsg}`,
+                  });
+                  if (!allowNegativeStock) {
+                    addLegacyStockReview("OFFLINE_NEGATIVE_STOCK", {
+                      productId: product.id,
+                      productName: product.name,
+                      soldQty: baseQty,
+                      availableStock: expectedStock,
+                      stockBefore: expectedStock,
+                      stockAfter: resultingStock,
+                      reservedStock,
+                      reason: negMsg,
+                    });
+                  }
+                }
+                if (reservedStock > 0 && resultingStock < reservedStock) {
+                  const availFree = Math.max(0, round3(expectedStock - reservedStock));
+                  const resMsg = `"${product.name}" usó unidades reservadas: vendido ${baseQty}, disponible libre ${availFree} (existencia ${expectedStock}, reservado ${reservedStock})`;
+                  discrepancies.push({
+                    productId: product.id,
+                    productName: product.name,
+                    expectedStock,
+                    resultingStock,
+                    message: resMsg,
+                    notes: `Venta sin conexión ${invoiceNumber}${presSuffix}: ${resMsg}`,
+                  });
+                  addLegacyStockReview("OFFLINE_RESERVED_STOCK_USED", {
+                    productId: product.id,
+                    productName: product.name,
+                    soldQty: baseQty,
+                    availableStock: availFree,
+                    stockBefore: expectedStock,
+                    stockAfter: resultingStock,
+                    reservedStock,
+                    reason: resMsg,
                   });
                 }
                 await tx.product.update({
@@ -1083,6 +1314,13 @@ export class OfflineService {
           const finalAmountPaid = actualPaymentMethod === 'PEDIDOSYA_APP' ? total : amountPaid;
           const finalChange = actualPaymentMethod === 'PEDIDOSYA_APP' ? 0 : change;
 
+          const legacyStockReviewReasons = Array.from(legacyStockReviewByCode.values())
+            .flat()
+            .map((e) => e.reason);
+          const finalNeedsReview = needsReview || legacyStockReviewByCode.size > 0;
+          const finalReviewReason =
+            [reviewReason, ...legacyStockReviewReasons].filter(Boolean).join(" · ") || null;
+
           const createdSale = await tx.sale.create({
             data: {
               businessId,
@@ -1094,7 +1332,9 @@ export class OfflineService {
               syncedAt: new Date(),
               isOffline: true,
               soldWithoutOpenShift,
-              hasNegativeStock: discrepancies.length > 0,
+              hasNegativeStock:
+                legacyStockReviewByCode.has("OFFLINE_NEGATIVE_STOCK") ||
+                discrepancies.length > 0,
               clientGeneratedId: saleDto.clientGeneratedId,
               posTerminalId: terminal?.id || null,
               customerId,
@@ -1104,8 +1344,8 @@ export class OfflineService {
               sellerId,
               sellerName,
               presaleTicketId,
-              needsReview,
-              reviewReason,
+              needsReview: finalNeedsReview,
+              reviewReason: finalReviewReason,
               channel,
               deliveryFee,
               deliveryAddress,
@@ -1219,6 +1459,37 @@ export class OfflineService {
                   notes: disc.notes || disc.message || `Venta offline ${invoiceNumber}: stock insuficiente (disponible: ${disc.expectedStock}, requerido: ${disc.expectedStock - disc.resultingStock})`,
                 },
               });
+            }
+          }
+
+          // 471b: Crear UNA sola PosOfflineReviewItem por venta y motivo en la ruta legacy
+          if (legacyStockReviewByCode.size > 0) {
+            for (const [code, entries] of legacyStockReviewByCode.entries()) {
+              const existingRev = await tx.posOfflineReviewItem.findFirst({
+                where: { businessId, entityId: createdSale.id, code },
+                select: { id: true },
+              });
+              if (!existingRev) {
+                await tx.posOfflineReviewItem.create({
+                  data: {
+                    businessId,
+                    entityType: isOfflineCredit ? "CREDIT_SALE" : "SALE",
+                    entityId: createdSale.id,
+                    operationType: "SALE",
+                    clientRequestId: saleDto.clientGeneratedId,
+                    deviceId: deviceId || dto.deviceIdentifier || null,
+                    deviceName: terminal?.name || null,
+                    userId: effectiveCashierId,
+                    code,
+                    reason: entries.map((e) => e.reason).join(" · "),
+                    conflictData: {
+                      saleId: createdSale.id,
+                      invoiceNumber,
+                      items: entries,
+                    } as any,
+                  },
+                });
+              }
             }
           }
 

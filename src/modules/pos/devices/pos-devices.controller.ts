@@ -10,6 +10,7 @@ import { PosDeviceStatus, UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { PosDevicesService } from './pos-devices.service';
 import { UpdateDeviceDto } from './dto/update-device.dto';
+import { MobileDeviceScope } from './mobile-device-access.util';
 
 @SkipMembershipCheck()
 @UseGuards(JwtAuthGuard, PosGuard)
@@ -50,12 +51,33 @@ export class PosDevicesController {
     );
   }
 
+  @Get('mobile-quotas')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.CAJERO)
+  @RequirePermission('settings', 'VIEW')
+  getMobileQuotas(@CurrentUser() user: JwtPayload, @Query('businessId') qBid?: string) {
+    const businessId = resolveBusinessId(user, qBid);
+    return this.service.getMobileQuotas(businessId);
+  }
+
   @Get()
   @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN, UserRole.CAJERO)
   @RequirePermission('settings', 'VIEW')
-  getDevices(@CurrentUser() user: JwtPayload, @Query('businessId') qBid?: string) {
+  getDevices(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+    @Query('scope') rawScope?: string,
+    @Query('includeQuotas') includeQuotas?: string,
+  ) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.service.getBusinessDevices(businessId);
+    const upperScope = String(rawScope || '').trim().toUpperCase();
+    const scope: MobileDeviceScope | undefined =
+      upperScope === 'POS' || upperScope === 'PREVENTA'
+        ? (upperScope as MobileDeviceScope)
+        : undefined;
+    if (includeQuotas === 'true' || includeQuotas === '1') {
+      return this.service.getBusinessDevicesWithQuotas(businessId, scope);
+    }
+    return this.service.getBusinessDevices(businessId, scope);
   }
 
   @Patch(':id')

@@ -818,6 +818,7 @@ export class OfflineBatchService {
                 occurredAt,
                 capabilities,
                 hasCartera,
+                policies,
                 op,
                 batchLocalIdToServerId,
                 rejectedLocalIds,
@@ -1419,6 +1420,7 @@ export class OfflineBatchService {
       occurredAt: Date;
       capabilities: OfflineCapabilities;
       hasCartera: boolean;
+      policies: any;
       op: OfflineBatchOperationDto;
       batchLocalIdToServerId: Map<string, string>;
       rejectedLocalIds: Set<string>;
@@ -1432,10 +1434,12 @@ export class OfflineBatchService {
       occurredAt,
       capabilities,
       hasCartera,
+      policies,
       op,
       batchLocalIdToServerId,
       rejectedLocalIds,
     } = ctx;
+    const allowNegativeStock = Boolean(policies?.allowNegativeStock);
     const payload = op.payload || {};
 
     // Verificar si ya existe por clientGeneratedId (compatibilidad con sync-offline-sales)
@@ -2047,7 +2051,7 @@ export class OfflineBatchService {
         : "La venta a crédito superó el límite de crédito del cliente";
 
     const effectiveNeedsReview = needsInvoiceReview || creditLimitExceeded;
-    const effectiveReviewReason =
+    let effectiveReviewReason =
       [
         invoiceReviewReason,
         creditLimitExceeded ? creditLimitReviewMessage : undefined,
@@ -2212,7 +2216,62 @@ export class OfflineBatchService {
       );
     }
 
-    // ── Descuento de inventario + StockMovement + InventoryDiscrepancy ──
+    // ── Descuento de inventario + StockMovement + InventoryDiscrepancy (471b) ──
+    // Bloquear todos los productos a descontar (directos + componentes de receta)
+    // en una sola consulta ORDER BY id ASC FOR UPDATE antes de leer stock/reservedStock.
+    const lockProductIdsSet = new Set<string>();
+    for (const line of preparedLines) {
+      if (
+        line.product.isRecipe &&
+        Array.isArray(line.product.recipeComponents) &&
+        line.product.recipeComponents.length > 0
+      ) {
+        for (const comp of line.product.recipeComponents) {
+          if (comp.componentProduct?.trackStock && comp.componentProduct?.id) {
+            lockProductIdsSet.add(comp.componentProduct.id);
+          }
+        }
+      } else if (line.product.trackStock && line.product.id) {
+        lockProductIdsSet.add(line.product.id);
+      }
+    }
+    const orderedLockProductIds = Array.from(lockProductIdsSet).sort();
+    if (orderedLockProductIds.length > 0) {
+      await tx.$executeRaw`
+        SELECT id FROM pos_products
+        WHERE id = ANY(${orderedLockProductIds}::text[]) AND "businessId" = ${businessId}
+        ORDER BY id ASC FOR UPDATE;
+      `;
+    }
+
+    type OfflineStockReviewCode =
+      | "OFFLINE_NEGATIVE_STOCK"
+      | "OFFLINE_RESERVED_STOCK_USED"
+      | "OFFLINE_BATCH_INSUFFICIENT";
+    interface OfflineStockReviewEntry {
+      code: OfflineStockReviewCode;
+      productId: string;
+      productName: string;
+      soldQty: number;
+      availableStock: number;
+      stockBefore: number;
+      stockAfter: number;
+      reservedStock: number;
+      unallocatedQty?: number;
+      reason: string;
+    }
+
+    const stockReviewByCode = new Map<
+      OfflineStockReviewCode,
+      OfflineStockReviewEntry[]
+    >();
+    const addStockReview = (entry: OfflineStockReviewEntry) => {
+      const list = stockReviewByCode.get(entry.code) || [];
+      list.push(entry);
+      stockReviewByCode.set(entry.code, list);
+    };
+    let saleHasNegativeStock = false;
+
     const saleStockChanges = new Map<string, number>();
     for (let idx = 0; idx < preparedLines.length; idx++) {
       const line = preparedLines[idx];
@@ -2230,13 +2289,19 @@ export class OfflineBatchService {
           const compQty = round3(baseQty * Number(comp.quantity));
           const freshComp = await tx.product.findUnique({
             where: { id: compProd.id },
-            select: { stock: true, name: true },
+            select: { stock: true, reservedStock: true, name: true },
           });
           const stockBefore = freshComp ? round3(Number(freshComp.stock)) : 0;
+          const reservedStock = freshComp
+            ? Math.max(0, round3(Number(freshComp.reservedStock || 0)))
+            : 0;
+          const availableUnreserved = round3(stockBefore - reservedStock);
           if (!saleStockChanges.has(compProd.id)) {
             saleStockChanges.set(compProd.id, stockBefore);
           }
-          let stockAfter = round3(stockBefore - compQty);
+          const projectedStockAfter = round3(stockBefore - compQty);
+          let stockAfter = projectedStockAfter;
+          let unallocatedQty = 0;
 
           const isCompTracked = this.batchesService.isTracked(business, compProd);
           if (isCompTracked) {
@@ -2245,6 +2310,7 @@ export class OfflineBatchService {
               productId: compProd.id,
               qty: compQty,
             });
+            unallocatedQty = round3(Number(allocRes.unallocatedQty || 0));
             if (allocRes.productStockAfter !== undefined) {
               stockAfter = allocRes.productStockAfter;
             }
@@ -2279,14 +2345,14 @@ export class OfflineBatchService {
                 });
               }
             }
-            if (allocRes.unallocatedQty > 0) {
+            if (unallocatedQty > 0) {
               await tx.stockMovement.create({
                 data: {
                   businessId,
                   productId: compProd.id,
                   userId: opUser.id,
                   type: "VENTA",
-                  quantity: -allocRes.unallocatedQty,
+                  quantity: -unallocatedQty,
                   stockBefore,
                   stockAfter,
                   concept: `Venta offline ${finalInvoiceNumber} (receta: ${line.product.name}) (Sin lote asignado)`,
@@ -2318,15 +2384,68 @@ export class OfflineBatchService {
             });
           }
 
+          const compDiscrepancyReasons: string[] = [];
           if (stockAfter < 0) {
+            const msg = `Existencia negativa en insumo "${compProd.name}": vendido ${compQty}, disponible ${stockBefore}, quedó en ${stockAfter}`;
+            compDiscrepancyReasons.push(msg);
+            if (!allowNegativeStock) {
+              saleHasNegativeStock = true;
+              addStockReview({
+                code: "OFFLINE_NEGATIVE_STOCK",
+                productId: compProd.id,
+                productName: compProd.name,
+                soldQty: compQty,
+                availableStock: stockBefore,
+                stockBefore,
+                stockAfter,
+                reservedStock,
+                reason: msg,
+              });
+            }
+          }
+          if (reservedStock > 0 && projectedStockAfter < reservedStock) {
+            const availFree = Math.max(0, availableUnreserved);
+            const msg = `Insumo "${compProd.name}" usó unidades reservadas: vendido ${compQty}, disponible libre ${availFree} (existencia ${stockBefore}, reservado ${reservedStock})`;
+            compDiscrepancyReasons.push(msg);
+            addStockReview({
+              code: "OFFLINE_RESERVED_STOCK_USED",
+              productId: compProd.id,
+              productName: compProd.name,
+              soldQty: compQty,
+              availableStock: availFree,
+              stockBefore,
+              stockAfter,
+              reservedStock,
+              reason: msg,
+            });
+          }
+          if (unallocatedQty > 0) {
+            const availBatch = round3(Math.max(0, compQty - unallocatedQty));
+            const msg = `Lote insuficiente en insumo "${compProd.name}": vendido ${compQty}, disponible en lotes ${availBatch} (${unallocatedQty} sin lote asignado)`;
+            compDiscrepancyReasons.push(msg);
+            addStockReview({
+              code: "OFFLINE_BATCH_INSUFFICIENT",
+              productId: compProd.id,
+              productName: compProd.name,
+              soldQty: compQty,
+              availableStock: availBatch,
+              stockBefore,
+              stockAfter,
+              reservedStock,
+              unallocatedQty,
+              reason: msg,
+            });
+          }
+
+          if (compDiscrepancyReasons.length > 0) {
             await tx.inventoryDiscrepancy.create({
               data: {
                 businessId,
                 saleId: sale.id,
                 productId: compProd.id,
                 expectedStock: stockBefore,
-                resultingStock: stockAfter,
-                notes: `Venta offline ${finalInvoiceNumber}: stock negativo en insumo "${compProd.name}" (disponible: ${stockBefore}, vendido: ${compQty})`,
+                resultingStock: projectedStockAfter,
+                notes: `Venta sin conexión ${finalInvoiceNumber}: ${compDiscrepancyReasons.join(" · ")}`,
                 createdAt: occurredAt,
               },
             });
@@ -2335,13 +2454,19 @@ export class OfflineBatchService {
       } else if (line.product.trackStock) {
         const freshProd = await tx.product.findUnique({
           where: { id: line.product.id },
-          select: { stock: true },
+          select: { stock: true, reservedStock: true, name: true },
         });
         const stockBefore = freshProd ? round3(Number(freshProd.stock)) : 0;
+        const reservedStock = freshProd
+          ? Math.max(0, round3(Number(freshProd.reservedStock || 0)))
+          : 0;
+        const availableUnreserved = round3(stockBefore - reservedStock);
         if (!saleStockChanges.has(line.product.id)) {
           saleStockChanges.set(line.product.id, stockBefore);
         }
-        let stockAfter = round3(stockBefore - baseQty);
+        const projectedStockAfter = round3(stockBefore - baseQty);
+        let stockAfter = projectedStockAfter;
+        let unallocatedQty = 0;
         const baseConcept = line.presentation
           ? `Venta offline ${finalInvoiceNumber} (${line.quantity} × ${line.presentation.name})`
           : `Venta offline ${finalInvoiceNumber}`;
@@ -2353,6 +2478,7 @@ export class OfflineBatchService {
             productId: line.product.id,
             qty: baseQty,
           });
+          unallocatedQty = round3(Number(allocRes.unallocatedQty || 0));
           if (allocRes.productStockAfter !== undefined) {
             stockAfter = allocRes.productStockAfter;
           }
@@ -2387,14 +2513,14 @@ export class OfflineBatchService {
               });
             }
           }
-          if (allocRes.unallocatedQty > 0) {
+          if (unallocatedQty > 0) {
             await tx.stockMovement.create({
               data: {
                 businessId,
                 productId: line.product.id,
                 userId: opUser.id,
                 type: "VENTA",
-                quantity: -allocRes.unallocatedQty,
+                quantity: -unallocatedQty,
                 stockBefore,
                 stockAfter,
                 concept: `${baseConcept} (Sin lote asignado)`,
@@ -2426,20 +2552,123 @@ export class OfflineBatchService {
           });
         }
 
+        const prodDiscrepancyReasons: string[] = [];
         if (stockAfter < 0) {
+          const msg = `Existencia negativa en "${line.product.name}": vendido ${baseQty}, disponible ${stockBefore}, quedó en ${stockAfter}`;
+          prodDiscrepancyReasons.push(msg);
+          if (!allowNegativeStock) {
+            saleHasNegativeStock = true;
+            addStockReview({
+              code: "OFFLINE_NEGATIVE_STOCK",
+              productId: line.product.id,
+              productName: line.product.name,
+              soldQty: baseQty,
+              availableStock: stockBefore,
+              stockBefore,
+              stockAfter,
+              reservedStock,
+              reason: msg,
+            });
+          }
+        }
+        if (reservedStock > 0 && projectedStockAfter < reservedStock) {
+          const availFree = Math.max(0, availableUnreserved);
+          const msg = `"${line.product.name}" usó unidades reservadas: vendido ${baseQty}, disponible libre ${availFree} (existencia ${stockBefore}, reservado ${reservedStock})`;
+          prodDiscrepancyReasons.push(msg);
+          addStockReview({
+            code: "OFFLINE_RESERVED_STOCK_USED",
+            productId: line.product.id,
+            productName: line.product.name,
+            soldQty: baseQty,
+            availableStock: availFree,
+            stockBefore,
+            stockAfter,
+            reservedStock,
+            reason: msg,
+          });
+        }
+        if (unallocatedQty > 0) {
+          const availBatch = round3(Math.max(0, baseQty - unallocatedQty));
+          const msg = `Lote insuficiente en "${line.product.name}": vendido ${baseQty}, disponible en lotes ${availBatch} (${unallocatedQty} sin lote asignado)`;
+          prodDiscrepancyReasons.push(msg);
+          addStockReview({
+            code: "OFFLINE_BATCH_INSUFFICIENT",
+            productId: line.product.id,
+            productName: line.product.name,
+            soldQty: baseQty,
+            availableStock: availBatch,
+            stockBefore,
+            stockAfter,
+            reservedStock,
+            unallocatedQty,
+            reason: msg,
+          });
+        }
+
+        if (prodDiscrepancyReasons.length > 0) {
           await tx.inventoryDiscrepancy.create({
             data: {
               businessId,
               saleId: sale.id,
               productId: line.product.id,
               expectedStock: stockBefore,
-              resultingStock: stockAfter,
-              notes: `Venta offline ${finalInvoiceNumber}: stock negativo en "${line.product.name}" (disponible: ${stockBefore}, vendido: ${baseQty})`,
+              resultingStock: projectedStockAfter,
+              notes: `Venta sin conexión ${finalInvoiceNumber}: ${prodDiscrepancyReasons.join(" · ")}`,
               createdAt: occurredAt,
             },
           });
         }
       }
+    }
+
+    // 471b: Si hubo existencia negativa, uso de unidades reservadas o lote insuficiente,
+    // marcar la venta para revisión y crear UNA sola PosOfflineReviewItem por venta y motivo.
+    let stockReviewSummary: string | null = null;
+    if (stockReviewByCode.size > 0) {
+      const allReasons: string[] = [];
+      for (const [code, entries] of stockReviewByCode.entries()) {
+        const codeReason = entries.map((e) => e.reason).join(" · ");
+        allReasons.push(codeReason);
+
+        const existingReview = await tx.posOfflineReviewItem.findFirst({
+          where: { businessId, entityId: sale.id, code },
+          select: { id: true },
+        });
+        if (!existingReview) {
+          await tx.posOfflineReviewItem.create({
+            data: {
+              businessId,
+              entityType: isCreditSale ? "CREDIT_SALE" : "SALE",
+              entityId: sale.id,
+              operationType: "SALE",
+              clientRequestId: op.clientRequestId.trim(),
+              deviceId: device.deviceId,
+              deviceName: device.name,
+              userId: opUser.id,
+              userName: opUser.name,
+              code,
+              reason: codeReason,
+              conflictData: {
+                saleId: sale.id,
+                invoiceNumber: finalInvoiceNumber,
+                items: entries,
+              } as any,
+            },
+          });
+        }
+      }
+      stockReviewSummary = allReasons.join(" · ");
+      effectiveReviewReason = [effectiveReviewReason, stockReviewSummary]
+        .filter(Boolean)
+        .join(" · ");
+      await tx.sale.update({
+        where: { id: sale.id },
+        data: {
+          hasNegativeStock: saleHasNegativeStock ? true : undefined,
+          needsReview: true,
+          reviewReason: effectiveReviewReason,
+        },
+      });
     }
 
     // 336a: Si es venta a crédito, crear CreditAccount + CreditInstallment y auditar
@@ -2678,6 +2907,25 @@ export class OfflineBatchService {
           saleId: sale.id,
           invoiceNumber: finalInvoiceNumber,
           issues: warrantyReviewIssues,
+        },
+        reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
+        pushEvent: salePushEvent,
+      };
+    }
+
+    if (stockReviewByCode.size > 0 && stockReviewSummary) {
+      const [primaryCode] = Array.from(stockReviewByCode.keys());
+      const allStockIssues = Array.from(stockReviewByCode.values()).flat();
+      return {
+        status: "NEEDS_REVIEW",
+        serverId: sale.id,
+        invoiceNumber: finalInvoiceNumber,
+        code: primaryCode,
+        message: stockReviewSummary,
+        conflictData: {
+          saleId: sale.id,
+          invoiceNumber: finalInvoiceNumber,
+          issues: allStockIssues,
         },
         reviewEntityType: isCreditSale ? "CREDIT_SALE" : "SALE",
         pushEvent: salePushEvent,
@@ -5508,10 +5756,21 @@ export class OfflineBatchService {
       },
     });
 
+    // 471b: Bloquear todos los productos de la compra en orden determinístico por id (evita deadlocks)
+    const purchaseLockIds = Array.from(
+      new Set(preparedItems.map((it) => it.productId).filter(Boolean)),
+    ).sort();
+    if (purchaseLockIds.length > 0) {
+      await tx.$executeRaw`
+        SELECT id FROM pos_products
+        WHERE id = ANY(${purchaseLockIds}::text[]) AND "businessId" = ${businessId}
+        ORDER BY id ASC FOR UPDATE;
+      `;
+    }
+
     for (let itemIdx = 0; itemIdx < preparedItems.length; itemIdx++) {
       const item = preparedItems[itemIdx];
       const finItem = offlineFinancials.items[itemIdx];
-      await tx.$queryRaw`SELECT id FROM pos_products WHERE id = ${item.productId} FOR UPDATE`;
       const product = await tx.product.findFirst({
         where: { id: item.productId, businessId },
       });

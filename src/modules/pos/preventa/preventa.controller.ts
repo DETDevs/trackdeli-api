@@ -10,12 +10,13 @@ import {
   Post,
   Put,
   Query,
+  Req,
   Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { UserRole } from '@prisma/client';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
@@ -34,6 +35,7 @@ import { PreventaCatalogService } from './preventa-catalog.service';
 import { PreventaOrdersService } from './preventa-orders.service';
 import { PreventaReportsService } from './preventa-reports.service';
 import { ReceiptLinksService } from '../receipt-links/receipt-links.service';
+import { PosDevicesService } from '../devices/pos-devices.service';
 import { CreateRouteSellerDto } from './dto/create-route-seller.dto';
 import { UpdateRouteSellerDto } from './dto/update-route-seller.dto';
 import { UpdatePreventaSettingsDto } from './dto/update-preventa-settings.dto';
@@ -76,7 +78,29 @@ export class PreventaController {
     private readonly ordersService: PreventaOrdersService,
     private readonly reportsService: PreventaReportsService,
     private readonly receiptLinksService: ReceiptLinksService,
+    private readonly posDevicesService: PosDevicesService,
   ) {}
+
+  private extractAuditMeta(req?: Request): { terminalId?: string; ipAddress?: string } {
+    if (!req) return {};
+    const rawDev = req.headers?.['x-device-id'] ?? req.headers?.['x-terminal-id'];
+    const terminalId = Array.isArray(rawDev)
+      ? rawDev[0]?.trim() || undefined
+      : typeof rawDev === 'string'
+        ? rawDev.trim() || undefined
+        : undefined;
+    const rawFwd = req.headers?.['x-forwarded-for'];
+    const fwdIp = Array.isArray(rawFwd)
+      ? rawFwd[0]?.split(',')[0]?.trim()
+      : typeof rawFwd === 'string'
+        ? rawFwd.split(',')[0]?.trim()
+        : undefined;
+    const ipAddress = fwdIp || req.ip || req.socket?.remoteAddress || undefined;
+    return {
+      ...(terminalId ? { terminalId } : {}),
+      ...(ipAddress ? { ipAddress } : {}),
+    };
+  }
 
   private sendReportResponse(
     res: Response,
@@ -113,9 +137,15 @@ export class PreventaController {
   createSeller(
     @Body() dto: CreateRouteSellerDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.service.createSeller(resolveBusinessId(user, qBid), dto, user);
+    return this.service.createSeller(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Patch('sellers/:id')
@@ -126,9 +156,69 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: UpdateRouteSellerDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.service.updateSeller(resolveBusinessId(user, qBid), id, dto, user);
+    return this.service.updateSeller(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
+  }
+
+  /**
+   * 469a - Generar código de vinculación móvil exclusivo para vendedores de preventa
+   * (bajo PreventaGuard: funciona aun con maxMobileDevices = 0 o sin suscripción POS).
+   */
+  @Post('mobile-pairing-codes')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
+  createPreventaMobilePairingCode(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.posDevicesService.createMobilePairingCode(
+      resolveBusinessId(user, qBid),
+      user.sub,
+      'PREVENTA',
+    );
+  }
+
+  /**
+   * 469a - Listar teléfonos vinculados de vendedores de preventa + ambos cupos por separado.
+   */
+  @Get('mobile-devices')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'VIEW')
+  listPreventaMobileDevices(
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.posDevicesService.getBusinessDevicesWithQuotas(
+      resolveBusinessId(user, qBid),
+      'PREVENTA',
+    );
+  }
+
+  /**
+   * 469a - Desvincular un teléfono de vendedor de preventa (bajo PreventaGuard).
+   */
+  @Patch('mobile-devices/:id/revoke')
+  @Roles(UserRole.ENCARGADO, UserRole.SUPERADMIN)
+  @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
+  revokePreventaMobileDevice(
+    @Param('id') id: string,
+    @CurrentUser() user: JwtPayload,
+    @Query('businessId') qBid?: string,
+  ) {
+    return this.posDevicesService.revokeScopedMobileDevice(
+      resolveBusinessId(user, qBid),
+      id,
+      'PREVENTA',
+      user,
+    );
   }
 
   @Get('settings')
@@ -153,9 +243,15 @@ export class PreventaController {
   updateSettings(
     @Body() dto: UpdatePreventaSettingsDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.service.updateSettings(resolveBusinessId(user, qBid), dto, user);
+    return this.service.updateSettings(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   // ─── 321a: Clientes de ruta ───
@@ -215,9 +311,15 @@ export class PreventaController {
   createCustomer(
     @Body() dto: CreatePreventaCustomerDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.customersService.createCustomer(resolveBusinessId(user, qBid), dto, user);
+    return this.customersService.createCustomer(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Patch('customers/:id')
@@ -233,9 +335,16 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: UpdatePreventaCustomerDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.customersService.updateCustomer(resolveBusinessId(user, qBid), id, dto, user);
+    return this.customersService.updateCustomer(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('customers/:id/approve')
@@ -246,9 +355,16 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: ApprovePreventaCustomerDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.customersService.approveCustomer(resolveBusinessId(user, qBid), id, dto, user);
+    return this.customersService.approveCustomer(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   // ─── 321a: Rutas ───
@@ -273,9 +389,15 @@ export class PreventaController {
   createRoute(
     @Body() dto: CreatePreventaRouteDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.routesService.createRoute(resolveBusinessId(user, qBid), dto, user);
+    return this.routesService.createRoute(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('routes/reassign-seller')
@@ -284,9 +406,15 @@ export class PreventaController {
   reassignSeller(
     @Body() dto: ReassignRouteSellerDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.routesService.reassignSeller(resolveBusinessId(user, qBid), dto, user);
+    return this.routesService.reassignSeller(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Patch('routes/:id')
@@ -296,9 +424,16 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: UpdatePreventaRouteDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.routesService.updateRoute(resolveBusinessId(user, qBid), id, dto, user);
+    return this.routesService.updateRoute(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('routes/:id/deactivate')
@@ -307,9 +442,15 @@ export class PreventaController {
   deactivateRoute(
     @Param('id') id: string,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.routesService.deactivateRoute(resolveBusinessId(user, qBid), id, user);
+    return this.routesService.deactivateRoute(
+      resolveBusinessId(user, qBid),
+      id,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Put('routes/:id/customers')
@@ -319,6 +460,7 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: SetRouteCustomersDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
     return this.routesService.setRouteCustomers(
@@ -326,6 +468,7 @@ export class PreventaController {
       id,
       dto.customerIds,
       user,
+      this.extractAuditMeta(req),
     );
   }
 
@@ -354,9 +497,15 @@ export class PreventaController {
   createNoOrderVisit(
     @Body() dto: CreateNoOrderVisitDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.routesService.createNoOrderVisit(resolveBusinessId(user, qBid), dto, user);
+    return this.routesService.createNoOrderVisit(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   // ─── 322a: Catálogo del vendedor ───
@@ -462,9 +611,15 @@ export class PreventaController {
   createOrder(
     @Body() dto: CreatePreorderDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.ordersService.createOrder(resolveBusinessId(user, qBid), dto, user);
+    return this.ordersService.createOrder(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('orders/prepare')
@@ -473,9 +628,15 @@ export class PreventaController {
   prepareOrders(
     @Body() dto: BatchPreorderIdsDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.ordersService.prepareOrders(resolveBusinessId(user, qBid), dto, user);
+    return this.ordersService.prepareOrders(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('orders/ready')
@@ -484,9 +645,15 @@ export class PreventaController {
   markOrdersReady(
     @Body() dto: BatchPreorderIdsDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.ordersService.markOrdersReady(resolveBusinessId(user, qBid), dto, user);
+    return this.ordersService.markOrdersReady(
+      resolveBusinessId(user, qBid),
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Get('orders/:id/pick-sheet')
@@ -518,9 +685,16 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: UpdatePreorderDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.ordersService.updateOrder(resolveBusinessId(user, qBid), id, dto, user);
+    return this.ordersService.updateOrder(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('orders/:id/shortage')
@@ -530,9 +704,16 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: ShortagePreorderDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.ordersService.reportShortage(resolveBusinessId(user, qBid), id, dto, user);
+    return this.ordersService.reportShortage(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('orders/:id/deliver')
@@ -542,13 +723,17 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: DeliverPreorderDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
     @Headers('x-device-id') deviceId?: string,
     @Headers('x-client-platform') clientPlatform?: string,
   ) {
+    const auditMeta = this.extractAuditMeta(req);
     return this.ordersService.deliverOrder(resolveBusinessId(user, qBid), id, dto || {}, user, {
       deviceId,
       clientPlatform,
+      terminalId: auditMeta.terminalId,
+      ipAddress: auditMeta.ipAddress,
     });
   }
 
@@ -559,9 +744,16 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: NotDeliveredPreorderDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.ordersService.markNotDelivered(resolveBusinessId(user, qBid), id, dto, user);
+    return this.ordersService.markNotDelivered(
+      resolveBusinessId(user, qBid),
+      id,
+      dto,
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('orders/:id/cancel')
@@ -571,9 +763,16 @@ export class PreventaController {
     @Param('id') id: string,
     @Body() dto: CancelPreorderDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req: Request,
     @Query('businessId') qBid?: string,
   ) {
-    return this.ordersService.cancelOrder(resolveBusinessId(user, qBid), id, dto || {}, user);
+    return this.ordersService.cancelOrder(
+      resolveBusinessId(user, qBid),
+      id,
+      dto || {},
+      user,
+      this.extractAuditMeta(req),
+    );
   }
 
   @Post('orders/:id/share-link')

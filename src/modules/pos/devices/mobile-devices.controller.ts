@@ -23,6 +23,7 @@ import { UserRole } from '@prisma/client';
 import { resolveBusinessId } from '../pos.utils';
 import { PosDevicesService } from './pos-devices.service';
 import { PairMobileDeviceDto } from './dto/pair-mobile-device.dto';
+import { CreateMobilePairingCodeDto } from './dto/create-mobile-pairing-code.dto';
 
 @SkipMembershipCheck()
 @Controller('pos/mobile-devices')
@@ -30,8 +31,8 @@ export class MobileDevicesController {
   constructor(private readonly service: PosDevicesService) {}
 
   /**
-   * 277a - Generar código de vinculación para app móvil (8 caracteres, vence a los 10 min).
-   * Solo ENCARGADO y SUPERADMIN.
+   * 277a / 469a - Generar código de vinculación para app móvil (8 caracteres, vence a los 10 min).
+   * Acepta scope opcional ('POS' por defecto | 'PREVENTA'). Solo ENCARGADO y SUPERADMIN.
    */
   @Post('pairing-codes')
   @UseGuards(JwtAuthGuard, PosGuard)
@@ -39,10 +40,11 @@ export class MobileDevicesController {
   @RequirePermission('settings', 'EDIT', { noRoleBypass: true })
   async createPairingCode(
     @CurrentUser() user: JwtPayload,
+    @Body() dto?: CreateMobilePairingCodeDto,
     @Query('businessId') qBid?: string,
   ) {
     const businessId = resolveBusinessId(user, qBid);
-    return this.service.createMobilePairingCode(businessId, user.sub);
+    return this.service.createMobilePairingCode(businessId, user.sub, dto?.scope || 'POS');
   }
 
   /**

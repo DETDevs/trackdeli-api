@@ -210,17 +210,29 @@ export class PresaleTicketsService {
       const randomSuffix = `${Date.now().toString(36).slice(-4).toUpperCase()}${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
       const scanCode = `TK-${displayNumber}-${randomSuffix}`;
 
-      // 5. Reserva de stock atómica: ordenar IDs para evitar interbloqueos
+      // 5. Reserva de stock atómica: descubrir insumos de recetas y bloquear TODOS los productos
+      // en una sola consulta ORDER BY id ASC FOR UPDATE antes de leer stock/reservedStock (471a).
       const requestedProductIds = Array.from(
         new Set(dto.items.map((i) => i.productId)),
+      );
+      const recipeLinks = await tx.productComponent.findMany({
+        where: { businessId, parentProductId: { in: requestedProductIds } },
+        select: { componentProductId: true },
+      });
+      const allLockIds = Array.from(
+        new Set([
+          ...requestedProductIds,
+          ...recipeLinks.map((r) => r.componentProductId).filter(Boolean),
+        ]),
       ).sort();
 
-      // Bloquear productos principales
-      await tx.$executeRaw`
-        SELECT id FROM pos_products
-        WHERE id = ANY(${requestedProductIds}::text[]) AND "businessId" = ${businessId}
-        ORDER BY id FOR UPDATE;
-      `;
+      if (allLockIds.length > 0) {
+        await tx.$executeRaw`
+          SELECT id FROM pos_products
+          WHERE id = ANY(${allLockIds}::text[]) AND "businessId" = ${businessId}
+          ORDER BY id ASC FOR UPDATE;
+        `;
+      }
 
       const products = await tx.product.findMany({
         where: { id: { in: requestedProductIds }, businessId },
@@ -234,24 +246,6 @@ export class PresaleTicketsService {
       const productMap = new Map(products.map((p) => [p.id, p]));
       for (const p of products) {
         assertNotVariantParent(p);
-      }
-
-      // Bloquear también los componentes de recetas
-      const recipeCompIds: string[] = [];
-      for (const p of products) {
-        if (p.isRecipe && p.recipeComponents) {
-          for (const rc of p.recipeComponents) {
-            if (rc.componentProductId) recipeCompIds.push(rc.componentProductId);
-          }
-        }
-      }
-      if (recipeCompIds.length > 0) {
-        const sortedCompIds = Array.from(new Set(recipeCompIds)).sort();
-        await tx.$executeRaw`
-          SELECT id FROM pos_products
-          WHERE id = ANY(${sortedCompIds}::text[]) AND "businessId" = ${businessId}
-          ORDER BY id FOR UPDATE;
-        `;
       }
 
       // Validar disponibilidad acumulando demanda dentro del mismo ticket
@@ -913,7 +907,18 @@ export class PresaleTicketsService {
             let nextReservedComps: PresaleReservedComponentEntry[] | undefined;
             if (existingReservedComps.length > 0) {
               nextReservedComps = [];
-              for (const rc of existingReservedComps) {
+              const sortedComps = [...existingReservedComps].sort((a, b) =>
+                a.productId.localeCompare(b.productId),
+              );
+              const compLockIds = Array.from(new Set(sortedComps.map((rc) => rc.productId)));
+              if (compLockIds.length > 0) {
+                await tx.$executeRaw`
+                  SELECT id FROM pos_products
+                  WHERE id = ANY(${compLockIds}::text[]) AND "businessId" = ${businessId}
+                  ORDER BY id ASC FOR UPDATE;
+                `;
+              }
+              for (const rc of sortedComps) {
                 const targetReserved =
                   rc.quantityPerUnit > 0
                     ? Math.min(rc.reservedQty, round3(newQty * rc.quantityPerUnit))
@@ -977,6 +982,25 @@ export class PresaleTicketsService {
             throw new BadRequestException('El productId es obligatorio para agregar producto');
           }
           const qty = Number(act.quantity || 1);
+
+          // 471a: Descubrir posibles componentes de receta y bloquear TODOS los productos
+          // en orden determinístico (ORDER BY id ASC FOR UPDATE) antes de leer stock/reservedStock.
+          const addRecipeLinks = await tx.productComponent.findMany({
+            where: { businessId, parentProductId: act.productId },
+            select: { componentProductId: true },
+          });
+          const addLockIds = Array.from(
+            new Set([
+              act.productId,
+              ...addRecipeLinks.map((r) => r.componentProductId).filter(Boolean),
+            ]),
+          ).sort();
+          await tx.$executeRaw`
+            SELECT id FROM pos_products
+            WHERE id = ANY(${addLockIds}::text[]) AND "businessId" = ${businessId}
+            ORDER BY id ASC FOR UPDATE;
+          `;
+
           const product = await tx.product.findFirst({
             where: { id: act.productId, businessId },
             include: {
@@ -990,45 +1014,32 @@ export class PresaleTicketsService {
 
           const policies = await this.policiesService.get(businessId, tx);
 
-          // Reservar stock si aplica (producto simple o componentes de combo/receta)
+          // Reservar stock si aplica (producto simple o componentes de combo/receta) con datos ya bloqueados
           let reservedQty = 0;
           const addedReservedComps: PresaleReservedComponentEntry[] = [];
           if (product.isRecipe && product.recipeComponents && product.recipeComponents.length > 0) {
-            const compIds = product.recipeComponents
-              .map((c) => c.componentProductId)
-              .filter(Boolean)
-              .sort();
-            if (compIds.length > 0) {
-              await tx.$executeRaw`
-                SELECT id FROM pos_products
-                WHERE id = ANY(${compIds}::text[]) AND "businessId" = ${businessId}
-                ORDER BY id FOR UPDATE;
-              `;
-            }
-            for (const comp of product.recipeComponents) {
+            const sortedRecipeComps = [...product.recipeComponents].sort((a, b) =>
+              String(a.componentProductId || '').localeCompare(String(b.componentProductId || '')),
+            );
+            for (const comp of sortedRecipeComps) {
               const compProd = comp.componentProduct;
               if (!compProd?.trackStock) continue;
-              const freshComp = await tx.product.findUnique({
-                where: { id: compProd.id },
-                select: { id: true, name: true, stock: true, reservedStock: true },
-              });
-              if (!freshComp) continue;
               const qtyPerUnit = round3(Number(comp.quantity));
               const compReqQty = round3(qty * qtyPerUnit);
               const compAvailable = round3(
-                Number(freshComp.stock) - Number(freshComp.reservedStock || 0),
+                Number(compProd.stock) - Number(compProd.reservedStock || 0),
               );
               if (compAvailable < compReqQty && !policies.allowNegativeStock) {
                 throw new ConflictException(
-                  `Stock insuficiente para "${freshComp.name}" (insumo de "${product.name}"). Disponible: ${Math.max(0, compAvailable)}, solicitado: ${compReqQty}`,
+                  `Stock insuficiente para "${compProd.name}" (insumo de "${product.name}"). Disponible: ${Math.max(0, compAvailable)}, solicitado: ${compReqQty}`,
                 );
               }
               await tx.product.update({
-                where: { id: freshComp.id },
+                where: { id: compProd.id },
                 data: { reservedStock: { increment: compReqQty } },
               });
               addedReservedComps.push({
-                productId: freshComp.id,
+                productId: compProd.id,
                 quantityPerUnit: qtyPerUnit,
                 reservedQty: compReqQty,
               });
@@ -1279,7 +1290,52 @@ export class PresaleTicketsService {
         })),
       };
 
-      // 4. Crear la venta atómicamente pasando externalTx
+      // 4. 471a / 471d: Bloquear TODOS los productos del ticket y sus componentes de combos/recetas
+      // en una sola consulta ORDER BY id ASC FOR UPDATE antes de liberar reservas y entrar a SalesService.create()
+      // (que luego bloquea businesses), evitando deadlocks AB-BA.
+      const ticketReleaseLockIds = new Set<string>();
+      const ticketDirectProdIds: string[] = [];
+      for (const item of activeItems) {
+        if (item.productId) {
+          ticketReleaseLockIds.add(item.productId);
+          ticketDirectProdIds.push(item.productId);
+        }
+        const comps = Array.isArray(item.reservedComponents)
+          ? (item.reservedComponents as any[])
+          : [];
+        for (const rc of comps) {
+          if (rc?.productId) {
+            ticketReleaseLockIds.add(String(rc.productId));
+          }
+        }
+      }
+      if (ticketDirectProdIds.length > 0) {
+        const ticketCompLinks = await tx.productComponent.findMany({
+          where: {
+            businessId,
+            parentProductId: { in: Array.from(new Set(ticketDirectProdIds)) },
+          },
+          select: { componentProductId: true },
+        });
+        for (const link of ticketCompLinks) {
+          if (link.componentProductId) {
+            ticketReleaseLockIds.add(link.componentProductId);
+          }
+        }
+      }
+      const sortedTicketReleaseIds = Array.from(ticketReleaseLockIds).sort();
+      if (sortedTicketReleaseIds.length > 0) {
+        await tx.$executeRaw`
+          SELECT id FROM pos_products
+          WHERE id = ANY(${sortedTicketReleaseIds}::text[]) AND "businessId" = ${businessId}
+          ORDER BY id ASC FOR UPDATE;
+        `;
+      }
+      for (const item of activeItems) {
+        await this.releaseTicketItemReservations(tx, item);
+      }
+
+      // 5. Crear la venta atómicamente pasando externalTx
       const sale = await this.salesService.create(
         saleDto,
         businessId,
@@ -1287,13 +1343,8 @@ export class PresaleTicketsService {
         cashier.role,
         clientInfo,
         tx,
-        { postCommitHooks },
+        { postCommitHooks, presaleReservationReleased: true },
       );
-
-      // 5. Liberar reservas de stock de este ticket (productos simples y componentes de combos)
-      for (const item of activeItems) {
-        await this.releaseTicketItemReservations(tx, item);
-      }
 
       const cashierName = cashier.name || cashier.email || 'Cajero';
 

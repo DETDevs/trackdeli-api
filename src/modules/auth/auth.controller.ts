@@ -60,8 +60,8 @@ export class AuthController {
 
   @Post('refresh')
   @Public()
-  async refresh(@Body() body: { refreshToken: string }): Promise<TokenResponseDto> {
-    return this.authService.refresh(body.refreshToken);
+  async refresh(@Body() body: { refreshToken: string }, @Req() req: any): Promise<TokenResponseDto> {
+    return this.authService.refresh(body.refreshToken, req);
   }
 
   @Post('change-password')
