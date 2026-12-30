@@ -108,6 +108,7 @@ export class PreventaService {
     businessId: string,
     dto: CreateRouteSellerDto,
     actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const quota = await this.getQuota(businessId);
     this.assertQuotaAvailable(quota.used, quota.max);
@@ -137,25 +138,51 @@ export class PreventaService {
     const rawPassword = providedPassword || this.generateTempPassword();
     const passwordHash = await bcrypt.hash(rawPassword, 10);
 
-    const seller = await this.prisma.user.create({
-      data: {
-        businessId,
-        name,
-        email,
-        phone: dto.phone ? dto.phone.trim() : null,
-        role: UserRole.PREVENTISTA,
-        passwordHash,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        role: true,
-        isActive: true,
-        createdAt: true,
-      },
+    const seller = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          businessId,
+          name,
+          email,
+          phone: dto.phone ? dto.phone.trim() : null,
+          role: UserRole.PREVENTISTA,
+          passwordHash,
+          isActive: true,
+        },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phone: true,
+          role: true,
+          isActive: true,
+          createdAt: true,
+        },
+      });
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: actor.sub,
+          userRole: actor.role,
+          action: 'PREVENTA_SELLER_CREATED',
+          entityType: 'User',
+          entityId: created.id,
+          after: {
+            id: created.id,
+            name: created.name,
+            email: created.email,
+            phone: created.phone,
+            role: created.role,
+            isActive: created.isActive,
+          },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
+      return created;
     });
 
     const nextQuota = await this.getQuota(businessId);
@@ -176,6 +203,7 @@ export class PreventaService {
     sellerId: string,
     dto: UpdateRouteSellerDto,
     actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const existing = await this.prisma.user.findFirst({
       where: {
@@ -279,27 +307,54 @@ export class PreventaService {
       createdAt: true,
     };
 
-    const seller = passwordChanged
-      ? (
-          await this.prisma.$transaction([
-            this.prisma.user.update({
-              where: { id: existing.id },
-              data: updateData,
-              select: sellerSelect,
-            }),
-            this.prisma.passwordChangeLog.create({
-              data: {
-                targetUserId: existing.id,
-                changedByUserId: actor.sub,
-              },
-            }),
-          ])
-        )[0]
-      : await this.prisma.user.update({
-          where: { id: existing.id },
-          data: updateData,
-          select: sellerSelect,
+    const seller = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({
+        where: { id: existing.id },
+        data: updateData,
+        select: sellerSelect,
+      });
+
+      if (passwordChanged) {
+        await tx.passwordChangeLog.create({
+          data: {
+            targetUserId: existing.id,
+            changedByUserId: actor.sub,
+          },
         });
+      }
+
+      const isDeactivation = dto.isActive === false && existing.isActive;
+      await this.auditService.record(
+        {
+          businessId,
+          userId: actor.sub,
+          userRole: actor.role,
+          action: isDeactivation
+            ? 'PREVENTA_SELLER_DEACTIVATED'
+            : 'PREVENTA_SELLER_UPDATED',
+          entityType: 'User',
+          entityId: existing.id,
+          before: {
+            name: existing.name,
+            email: existing.email,
+            phone: existing.phone,
+            isActive: existing.isActive,
+          },
+          after: {
+            name: updated.name,
+            email: updated.email,
+            phone: updated.phone,
+            isActive: updated.isActive,
+            ...(passwordChanged ? { passwordUpdated: true } : {}),
+          },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
+      return updated;
+    });
 
     if (dto.isActive === false && existing.isActive) {
       try {
@@ -352,6 +407,7 @@ export class PreventaService {
     businessId: string,
     dto: UpdatePreventaSettingsDto,
     actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const before = await this.getOrCreateSettings(businessId);
     const updateData: any = {};
@@ -418,6 +474,8 @@ export class PreventaService {
           entityId: businessId,
           before,
           after: next,
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
         },
         tx,
       );

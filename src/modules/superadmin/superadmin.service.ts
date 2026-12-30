@@ -211,12 +211,14 @@ export class SuperAdminService {
         lastSeenAt: Date | null;
         activeDesktopDevices: number;
         activeMobileDevices: number;
+        activePreventaMobileDevices: number;
         activeDevices: number;
       }>>(`
         SELECT "businessId",
                MAX("lastSeenAt") as "lastSeenAt",
                COUNT(CASE WHEN "status" = 'ACTIVE' AND "category" = 'DESKTOP' THEN 1 END)::INTEGER as "activeDesktopDevices",
-               COUNT(CASE WHEN "status" = 'ACTIVE' AND "category" = 'MOBILE' THEN 1 END)::INTEGER as "activeMobileDevices",
+               COUNT(CASE WHEN "status" = 'ACTIVE' AND "category" = 'MOBILE' AND COALESCE("deviceScope", 'POS') = 'POS' THEN 1 END)::INTEGER as "activeMobileDevices",
+               COUNT(CASE WHEN "status" = 'ACTIVE' AND "category" = 'MOBILE' AND "deviceScope" = 'PREVENTA' THEN 1 END)::INTEGER as "activePreventaMobileDevices",
                COUNT(CASE WHEN "status" = 'ACTIVE' THEN 1 END)::INTEGER as "activeDevices"
         FROM "pos_devices"
         GROUP BY "businessId"
@@ -520,6 +522,13 @@ export class SuperAdminService {
         active: dev?.activeMobileDevices || 0,
         allowed: (posSub as any)?.maxMobileDevices ?? 0,
       };
+      const preventaSubForList = b.productSubscriptions?.find(
+        (s: any) => s.productType === BusinessProductType.PREVENTA && s.status === BusinessProductStatus.ACTIVE,
+      );
+      const preventaMobileDevices = {
+        active: dev?.activePreventaMobileDevices || 0,
+        allowed: preventaSubForList ? ((preventaSubForList as any).maxRouteSellers ?? 4) : 0,
+      };
 
       const users = {
         active: userMap.get(b.id) || 0,
@@ -589,6 +598,8 @@ export class SuperAdminService {
         maxMobileDevices: (posSub as any)?.maxMobileDevices ?? 0,
         activeMobileDevices: dev?.activeMobileDevices || 0,
         mobileDevices,
+        activePreventaMobileDevices: dev?.activePreventaMobileDevices || 0,
+        preventaMobileDevices,
         trialHours: posSub?.trialHours ?? null,
         trialStartedAt: posSub?.trialStartedAt ?? null,
         trialEndsAt: posSub?.trialEndsAt ?? null,
@@ -1704,7 +1715,20 @@ export class SuperAdminService {
       where: { businessId: id, status: PosDeviceStatus.ACTIVE, category: 'DESKTOP' },
     });
     const activeMobileDevices = await this.prisma.posDevice.count({
-      where: { businessId: id, status: PosDeviceStatus.ACTIVE, category: 'MOBILE' },
+      where: {
+        businessId: id,
+        status: PosDeviceStatus.ACTIVE,
+        category: 'MOBILE',
+        deviceScope: 'POS',
+      },
+    });
+    const activePreventaMobileDevices = await this.prisma.posDevice.count({
+      where: {
+        businessId: id,
+        status: PosDeviceStatus.ACTIVE,
+        category: 'MOBILE',
+        deviceScope: 'PREVENTA',
+      },
     });
 
     const userUsage = await this.userQuotaService.getUsage(id);
@@ -1795,6 +1819,11 @@ export class SuperAdminService {
       maxDevices,
       maxMobileDevices,
       activeMobileDevices,
+      activePreventaMobileDevices,
+      preventaMobileDevices: {
+        active: activePreventaMobileDevices,
+        allowed: hasPreventaActive ? (maxRouteSellers ?? 4) : 0,
+      },
       backofficeTier: (posSub as any)?.backofficeTier ?? 'BASIC',
       trialHours: (posSub as any)?.trialHours ?? null,
       trialStartedAt: (posSub as any)?.trialStartedAt ?? null,
@@ -6258,7 +6287,15 @@ export class SuperAdminService {
       throw new NotFoundException('Negocio no encontrado');
     }
 
-    const [active, revoked, archived] = await Promise.all([
+    const [
+      active,
+      revoked,
+      archived,
+      activeMobilePos,
+      activeMobilePreventa,
+      posSub,
+      preventaSub,
+    ] = await Promise.all([
       this.prisma.posDevice.count({
         where: { businessId, status: PosDeviceStatus.ACTIVE, archivedAt: null },
       }),
@@ -6268,9 +6305,65 @@ export class SuperAdminService {
       this.prisma.posDevice.count({
         where: { businessId, archivedAt: { not: null } },
       }),
+      this.prisma.posDevice.count({
+        where: {
+          businessId,
+          category: 'MOBILE',
+          deviceScope: 'POS',
+          status: PosDeviceStatus.ACTIVE,
+          archivedAt: null,
+        },
+      }),
+      this.prisma.posDevice.count({
+        where: {
+          businessId,
+          category: 'MOBILE',
+          deviceScope: 'PREVENTA',
+          status: PosDeviceStatus.ACTIVE,
+          archivedAt: null,
+        },
+      }),
+      this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId,
+            productType: BusinessProductType.POS,
+          },
+        },
+        select: { status: true, maxMobileDevices: true },
+      }),
+      this.prisma.businessProductSubscription.findUnique({
+        where: {
+          businessId_productType: {
+            businessId,
+            productType: BusinessProductType.PREVENTA,
+          },
+        },
+        select: { status: true, maxRouteSellers: true },
+      }),
     ]);
 
-    return { active, revoked, archived };
+    return {
+      active,
+      revoked,
+      archived,
+      mobileQuotas: {
+        pos: {
+          active: activeMobilePos,
+          max:
+            posSub && posSub.status === BusinessProductStatus.ACTIVE
+              ? (posSub.maxMobileDevices ?? 0)
+              : 0,
+        },
+        preventa: {
+          active: activeMobilePreventa,
+          max:
+            preventaSub && preventaSub.status === BusinessProductStatus.ACTIVE
+              ? (preventaSub.maxRouteSellers ?? 4)
+              : 0,
+        },
+      },
+    };
   }
 
   async updateBusinessDevice(

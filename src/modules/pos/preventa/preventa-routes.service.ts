@@ -170,6 +170,7 @@ export class PreventaRoutesService {
     businessId: string,
     dto: CreatePreventaRouteDto,
     actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const name = (dto.name || '').trim();
     if (!name) {
@@ -197,21 +198,49 @@ export class PreventaRoutesService {
       }
     }
 
-    const created = await this.prisma.posRoute.create({
-      data: {
-        businessId,
-        name,
-        sellerId: seller.id,
-        visitDays,
-        visitFrequency,
-        biweeklyAnchorDate: visitFrequency === 'BIWEEKLY' ? biweeklyAnchorDate : null,
-        notes: dto.notes ? dto.notes.trim() : null,
-        isActive: true,
-      },
-      include: {
-        seller: { select: { id: true, name: true } },
-        _count: { select: { customers: { where: { isActive: true } } } },
-      },
+    const created = await this.prisma.$transaction(async (tx) => {
+      const route = await tx.posRoute.create({
+        data: {
+          businessId,
+          name,
+          sellerId: seller.id,
+          visitDays,
+          visitFrequency,
+          biweeklyAnchorDate: visitFrequency === 'BIWEEKLY' ? biweeklyAnchorDate : null,
+          notes: dto.notes ? dto.notes.trim() : null,
+          isActive: true,
+        },
+        include: {
+          seller: { select: { id: true, name: true } },
+          _count: { select: { customers: { where: { isActive: true } } } },
+        },
+      });
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: actor.sub,
+          userRole: actor.role,
+          action: 'PREVENTA_ROUTE_CREATED',
+          entityType: 'PosRoute',
+          entityId: route.id,
+          after: {
+            name: route.name,
+            sellerId: route.sellerId,
+            sellerName: route.seller?.name ?? null,
+            visitDays: route.visitDays,
+            visitFrequency: route.visitFrequency,
+            biweeklyAnchorDate: route.biweeklyAnchorDate,
+            isActive: route.isActive,
+            notes: route.notes,
+          },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
+      return route;
     });
 
     this.logger.log(`[createRoute] actorId=${actor.sub} creó ruta ${created.id} (${created.name}) sellerId=${seller.id}`);
@@ -223,6 +252,7 @@ export class PreventaRoutesService {
     routeId: string,
     dto: UpdatePreventaRouteDto,
     actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const existing = await this.prisma.posRoute.findFirst({
       where: { id: routeId, businessId },
@@ -304,6 +334,39 @@ export class PreventaRoutesService {
         });
       }
 
+      await this.auditService.record(
+        {
+          businessId,
+          userId: actor.sub,
+          userRole: actor.role,
+          action: 'PREVENTA_ROUTE_UPDATED',
+          entityType: 'PosRoute',
+          entityId: r.id,
+          before: {
+            name: existing.name,
+            sellerId: existing.sellerId,
+            visitDays: existing.visitDays,
+            visitFrequency: existing.visitFrequency,
+            biweeklyAnchorDate: existing.biweeklyAnchorDate,
+            isActive: existing.isActive,
+            notes: existing.notes,
+          },
+          after: {
+            name: r.name,
+            sellerId: r.sellerId,
+            sellerName: r.seller?.name ?? null,
+            visitDays: r.visitDays,
+            visitFrequency: r.visitFrequency,
+            biweeklyAnchorDate: r.biweeklyAnchorDate,
+            isActive: r.isActive,
+            notes: r.notes,
+          },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
       return r;
     });
 
@@ -311,7 +374,12 @@ export class PreventaRoutesService {
     return this.formatRoute(updated);
   }
 
-  async deactivateRoute(businessId: string, routeId: string, actor: JwtPayload) {
+  async deactivateRoute(
+    businessId: string,
+    routeId: string,
+    actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
+  ) {
     const existing = await this.prisma.posRoute.findFirst({
       where: { id: routeId, businessId },
     });
@@ -325,13 +393,41 @@ export class PreventaRoutesService {
     }
 
     // Desactivar no borra nada; clientes siguen visibles para el encargado
-    const updated = await this.prisma.posRoute.update({
-      where: { id: existing.id },
-      data: { isActive: false },
-      include: {
-        seller: { select: { id: true, name: true } },
-        _count: { select: { customers: { where: { isActive: true } } } },
-      },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const r = await tx.posRoute.update({
+        where: { id: existing.id },
+        data: { isActive: false },
+        include: {
+          seller: { select: { id: true, name: true } },
+          _count: { select: { customers: { where: { isActive: true } } } },
+        },
+      });
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: actor.sub,
+          userRole: actor.role,
+          action: 'PREVENTA_ROUTE_DEACTIVATED',
+          entityType: 'PosRoute',
+          entityId: r.id,
+          before: {
+            name: existing.name,
+            sellerId: existing.sellerId,
+            isActive: existing.isActive,
+          },
+          after: {
+            name: r.name,
+            sellerId: r.sellerId,
+            isActive: r.isActive,
+          },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
+      return r;
     });
 
     this.logger.log(`[deactivateRoute] actorId=${actor.sub} desactivó ruta ${updated.id}`);
@@ -343,6 +439,7 @@ export class PreventaRoutesService {
     routeId: string,
     customerIds: string[],
     actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const route = await this.prisma.posRoute.findFirst({
       where: { id: routeId, businessId },
@@ -383,6 +480,12 @@ export class PreventaRoutesService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      const beforeCustomers = await tx.customer.findMany({
+        where: { businessId, routeId: route.id },
+        select: { id: true },
+        orderBy: [{ visitOrder: 'asc' }, { name: 'asc' }],
+      });
+
       // Quitar los que salieron de esta ruta
       await tx.customer.updateMany({
         where: {
@@ -407,6 +510,29 @@ export class PreventaRoutesService {
           },
         });
       }
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: actor.sub,
+          userRole: actor.role,
+          action: 'PREVENTA_ROUTE_CUSTOMERS_UPDATED',
+          entityType: 'PosRoute',
+          entityId: route.id,
+          before: {
+            routeName: route.name,
+            customerIds: beforeCustomers.map((c) => c.id),
+          },
+          after: {
+            routeName: route.name,
+            customerIds: dedupedIds,
+            customersCount: dedupedIds.length,
+          },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
     });
 
     this.logger.log(`[setRouteCustomers] actorId=${actor.sub} asignó ${dedupedIds.length} clientes a ruta ${route.id}`);
@@ -436,6 +562,7 @@ export class PreventaRoutesService {
     businessId: string,
     dto: ReassignRouteSellerDto,
     actor: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const fromId = dto.fromSellerId.trim();
     const toId = dto.toSellerId.trim();
@@ -490,6 +617,8 @@ export class PreventaRoutesService {
             routesMoved: rRes.count,
             customersMoved: cRes.count,
           },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
         },
         tx,
       );
@@ -645,6 +774,7 @@ export class PreventaRoutesService {
     businessId: string,
     dto: CreateNoOrderVisitDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const cleanClientRequestId = (dto.clientRequestId || '').trim();
     if (!cleanClientRequestId) {
@@ -744,21 +874,53 @@ export class PreventaRoutesService {
         : customer.route?.sellerId || customer.assignedSellerId || user.sub;
 
     try {
-      const created = await this.prisma.posRouteVisit.create({
-        data: {
-          businessId,
-          routeId: customer.routeId ?? null,
-          customerId: customer.id,
-          sellerId: effectiveSellerId,
-          visitDate,
-          outcome: 'NO_ORDER',
-          noOrderReason: dto.noOrderReason,
-          noOrderNotes: cleanNotes,
-          latitude: dto.latitude ?? null,
-          longitude: dto.longitude ?? null,
-          visitedAt: new Date(),
-          clientRequestId: cleanClientRequestId,
-        },
+      const created = await this.prisma.$transaction(async (tx) => {
+        const visit = await tx.posRouteVisit.create({
+          data: {
+            businessId,
+            routeId: customer.routeId ?? null,
+            customerId: customer.id,
+            sellerId: effectiveSellerId,
+            visitDate,
+            outcome: 'NO_ORDER',
+            noOrderReason: dto.noOrderReason,
+            noOrderNotes: cleanNotes,
+            latitude: dto.latitude ?? null,
+            longitude: dto.longitude ?? null,
+            visitedAt: new Date(),
+            clientRequestId: cleanClientRequestId,
+          },
+        });
+
+        await this.auditService.record(
+          {
+            businessId,
+            userId: user.sub,
+            userRole: user.role,
+            action: 'PREVENTA_NO_ORDER_VISIT_CREATED',
+            entityType: 'PosRouteVisit',
+            entityId: visit.id,
+            after: {
+              visitId: visit.id,
+              customerId: customer.id,
+              customerName: customer.name,
+              routeId: visit.routeId,
+              sellerId: effectiveSellerId,
+              recordedById: user.sub,
+              recordedByRole: user.role,
+              visitDate,
+              outcome: 'NO_ORDER',
+              noOrderReason: dto.noOrderReason,
+              noOrderNotes: cleanNotes,
+            },
+            reason: cleanNotes || dto.noOrderReason,
+            terminalId: auditMeta?.terminalId,
+            ipAddress: auditMeta?.ipAddress,
+          },
+          tx,
+        );
+
+        return visit;
       });
 
       return {

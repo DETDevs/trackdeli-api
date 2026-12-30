@@ -7,6 +7,17 @@ import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { timingSafeHexEqual } from './offline-pin-crypto.util';
 
+export const MOBILE_DEVICE_SCOPES = ['POS', 'PREVENTA'] as const;
+export type MobileDeviceScope = (typeof MOBILE_DEVICE_SCOPES)[number];
+
+export function normalizeMobileDeviceScope(
+  raw?: string | null,
+): MobileDeviceScope {
+  return String(raw || '').trim().toUpperCase() === 'PREVENTA'
+    ? 'PREVENTA'
+    : 'POS';
+}
+
 export interface ResolvedMobileDevice {
   id: string;
   deviceId: string;
@@ -14,6 +25,7 @@ export interface ResolvedMobileDevice {
   activeBusinessId: string;
   platform: string;
   name: string | null;
+  deviceScope: MobileDeviceScope;
   isCrossBranch: boolean;
 }
 
@@ -24,6 +36,8 @@ export interface ResolveMobileDeviceInput {
   platform: string;
   /** Si el llamador ya leyó `maxMobileDevices` de la suscripción POS, pasarlo para evitar consulta duplicada. */
   maxMobileDevices?: number | null;
+  /** 469a: Tipo de teléfono esperado según el rol ('POS' por defecto; 'PREVENTA' para PREVENTISTA). */
+  expectedScope?: MobileDeviceScope;
 }
 
 const NOT_PAIRED_MESSAGE =
@@ -31,6 +45,12 @@ const NOT_PAIRED_MESSAGE =
 
 const MOBILE_APP_DISABLED_MESSAGE =
   'La app móvil no está activa para este negocio. Contactá a NEXOL.';
+
+const PREVENTA_ONLY_DEVICE_MESSAGE =
+  'Este teléfono está vinculado solo para vendedores de preventa. Para entrar con tu usuario, vinculalo con un código de POS.';
+
+const REQUIRES_PREVENTA_DEVICE_MESSAGE =
+  'Este teléfono está vinculado para POS. Para entrar como vendedor de preventa, pedile a tu encargado un código de vendedor.';
 
 function throwNotPaired(): never {
   throw new ForbiddenException({
@@ -50,24 +70,158 @@ function throwMobileAppNotEnabled(): never {
   });
 }
 
+function throwPreventaOnlyDevice(): never {
+  throw new ForbiddenException({
+    statusCode: 403,
+    error: 'Forbidden',
+    code: 'MOBILE_DEVICE_PREVENTA_ONLY',
+    message: PREVENTA_ONLY_DEVICE_MESSAGE,
+  });
+}
+
+function throwRequiresPreventaDevice(): never {
+  throw new ForbiddenException({
+    statusCode: 403,
+    error: 'Forbidden',
+    code: 'PREVENTA_REQUIRES_PREVENTA_DEVICE',
+    message: REQUIRES_PREVENTA_DEVICE_MESSAGE,
+  });
+}
+
 /**
- * 413c — Valida y resuelve un teléfono vinculado en la sucursal activa o en otra sucursal
- * del MISMO grupo (`organizationId`), siguiendo el patrón del 341d para desktop:
- * - La sucursal activa debe tener la app móvil habilitada (`maxMobileDevices > 0`).
- *   Si no la tiene, responde `403 MOBILE_APP_NOT_ENABLED` (distinto de `MOBILE_DEVICE_NOT_PAIRED`
- *   para que la app no se desvincule).
- * - Si el teléfono está `REVOKED` en cualquier sucursal del grupo -> `403 MOBILE_DEVICE_NOT_PAIRED`.
- * - Si existen vinculaciones activas del mismo `deviceId` en varias sucursales del grupo,
- *   elige la que coincida con el secreto recibido (priorizando la sucursal activa, luego `firstSeenAt ASC`).
- * - Nunca cruza grupos, nunca crea filas en destino ni consume cupo.
- * - Un negocio sin grupo (`organizationId == null`) se comporta exactamente igual que antes.
+ * 413c / 469a — Valida y resuelve un teléfono vinculado:
+ * - expectedScope = 'PREVENTA' (PREVENTISTA):
+ *   - No exige `maxMobileDevices > 0` (su cupo es `maxRouteSellers` de PREVENTA).
+ *   - Busca en la sucursal activa (`businessId`, `deviceId`, `category = 'MOBILE'`).
+ *   - Si no existe, está `REVOKED` o el secreto no coincide -> `403 MOBILE_DEVICE_NOT_PAIRED`.
+ *   - Si el teléfono activo pertenece a `deviceScope = 'POS'` -> `403 PREVENTA_REQUIRES_PREVENTA_DEVICE`.
+ * - expectedScope = 'POS' (roles POS):
+ *   - Si el teléfono activo en el negocio/grupo con ese secreto tiene `deviceScope = 'PREVENTA'` ->
+ *     `403 MOBILE_DEVICE_PREVENTA_ONLY` (incluso si `maxMobileDevices = 0`, para dar mensaje claro).
+ *   - La sucursal activa debe tener `maxMobileDevices > 0` (`403 MOBILE_APP_NOT_ENABLED`).
+ *   - Soporta sucursales del mismo grupo (`organizationId`) como en #413c, sin cruzar scopes.
  */
 export async function resolveAuthorizedMobileDevice(
   prisma: PrismaService,
   input: ResolveMobileDeviceInput,
 ): Promise<ResolvedMobileDevice> {
+  const expectedScope: MobileDeviceScope = input.expectedScope || 'POS';
   const cleanDeviceId = (input.deviceId || '').trim();
   const cleanDeviceSecret = (input.deviceSecret || '').trim();
+
+  // ── Flujo PREVENTA (PREVENTISTA) ───────────────────────────────────────────
+  if (expectedScope === 'PREVENTA') {
+    if (!cleanDeviceId || !cleanDeviceSecret) {
+      throwNotPaired();
+    }
+
+    const providedSecretHash = crypto
+      .createHash('sha256')
+      .update(cleanDeviceSecret)
+      .digest('hex');
+
+    const localDevice = await prisma.posDevice.findFirst({
+      where: {
+        businessId: input.activeBusinessId,
+        deviceId: cleanDeviceId,
+        category: 'MOBILE',
+      },
+      select: {
+        id: true,
+        deviceId: true,
+        businessId: true,
+        platform: true,
+        name: true,
+        status: true,
+        deviceScope: true,
+        secretHash: true,
+      },
+    });
+
+    if (
+      !localDevice ||
+      localDevice.status !== PosDeviceStatus.ACTIVE ||
+      !localDevice.secretHash ||
+      !timingSafeHexEqual(providedSecretHash, localDevice.secretHash)
+    ) {
+      throwNotPaired();
+    }
+
+    const actualScope = normalizeMobileDeviceScope(localDevice.deviceScope);
+    if (actualScope !== 'PREVENTA') {
+      throwRequiresPreventaDevice();
+    }
+
+    return {
+      id: localDevice.id,
+      deviceId: localDevice.deviceId,
+      pairedBusinessId: localDevice.businessId,
+      activeBusinessId: input.activeBusinessId,
+      platform: localDevice.platform || input.platform,
+      name: localDevice.name,
+      deviceScope: 'PREVENTA',
+      isCrossBranch: false,
+    };
+  }
+
+  // ── Flujo POS (CAJERO, ENCARGADO, VENDEDOR, WAITER, etc.) ──────────────────
+  const providedSecretHash = cleanDeviceSecret
+    ? crypto.createHash('sha256').update(cleanDeviceSecret).digest('hex')
+    : null;
+
+  const activeBiz = await prisma.business.findUnique({
+    where: { id: input.activeBusinessId },
+    select: { id: true, organizationId: true },
+  });
+
+  if (!activeBiz) {
+    throwNotPaired();
+  }
+
+  // Detectar primero si un rol POS intenta entrar desde un teléfono vinculado solo para PREVENTA
+  // (incluso cuando maxMobileDevices = 0 en ese negocio, para responder MOBILE_DEVICE_PREVENTA_ONLY).
+  if (cleanDeviceId && providedSecretHash) {
+    const scopeCheckDevices = activeBiz.organizationId
+      ? await prisma.posDevice.findMany({
+          where: {
+            deviceId: cleanDeviceId,
+            category: 'MOBILE',
+            status: PosDeviceStatus.ACTIVE,
+            business: { organizationId: activeBiz.organizationId },
+          },
+          select: {
+            businessId: true,
+            deviceScope: true,
+            secretHash: true,
+          },
+        })
+      : await prisma.posDevice.findMany({
+          where: {
+            businessId: input.activeBusinessId,
+            deviceId: cleanDeviceId,
+            category: 'MOBILE',
+            status: PosDeviceStatus.ACTIVE,
+          },
+          select: {
+            businessId: true,
+            deviceScope: true,
+            secretHash: true,
+          },
+        });
+
+    const matchingBySecret = scopeCheckDevices.filter(
+      (d) => Boolean(d.secretHash) && timingSafeHexEqual(providedSecretHash, d.secretHash!),
+    );
+    const matchedForCheck =
+      matchingBySecret.find((d) => d.businessId === input.activeBusinessId) ||
+      matchingBySecret[0];
+    if (
+      matchedForCheck &&
+      normalizeMobileDeviceScope(matchedForCheck.deviceScope) === 'PREVENTA'
+    ) {
+      throwPreventaOnlyDevice();
+    }
+  }
 
   let maxMobileDevices = input.maxMobileDevices;
   if (maxMobileDevices === undefined) {
@@ -87,21 +241,7 @@ export async function resolveAuthorizedMobileDevice(
     throwMobileAppNotEnabled();
   }
 
-  if (!cleanDeviceId || !cleanDeviceSecret) {
-    throwNotPaired();
-  }
-
-  const providedSecretHash = crypto
-    .createHash('sha256')
-    .update(cleanDeviceSecret)
-    .digest('hex');
-
-  const activeBiz = await prisma.business.findUnique({
-    where: { id: input.activeBusinessId },
-    select: { id: true, organizationId: true },
-  });
-
-  if (!activeBiz) {
+  if (!cleanDeviceId || !providedSecretHash) {
     throwNotPaired();
   }
 
@@ -120,6 +260,7 @@ export async function resolveAuthorizedMobileDevice(
         platform: true,
         name: true,
         status: true,
+        deviceScope: true,
         secretHash: true,
       },
     });
@@ -133,6 +274,11 @@ export async function resolveAuthorizedMobileDevice(
       throwNotPaired();
     }
 
+    const actualScope = normalizeMobileDeviceScope(localDevice.deviceScope);
+    if (actualScope !== 'POS') {
+      throwPreventaOnlyDevice();
+    }
+
     return {
       id: localDevice.id,
       deviceId: localDevice.deviceId,
@@ -140,6 +286,7 @@ export async function resolveAuthorizedMobileDevice(
       activeBusinessId: input.activeBusinessId,
       platform: localDevice.platform || input.platform,
       name: localDevice.name,
+      deviceScope: 'POS',
       isCrossBranch: false,
     };
   }
@@ -158,6 +305,7 @@ export async function resolveAuthorizedMobileDevice(
       platform: true,
       name: true,
       status: true,
+      deviceScope: true,
       secretHash: true,
       firstSeenAt: true,
       createdAt: true,
@@ -169,8 +317,6 @@ export async function resolveAuthorizedMobileDevice(
     throwNotPaired();
   }
 
-  // Elegir la vinculación activa que coincida con el secreto recibido
-  // (priorizando la sucursal activa si existiera, luego firstSeenAt ASC).
   const activeMatching = groupDevices.filter(
     (d) =>
       d.status === PosDeviceStatus.ACTIVE &&
@@ -186,6 +332,10 @@ export async function resolveAuthorizedMobileDevice(
     activeMatching.find((d) => d.businessId === input.activeBusinessId) ||
     activeMatching[0];
 
+  if (normalizeMobileDeviceScope(matched.deviceScope) !== 'POS') {
+    throwPreventaOnlyDevice();
+  }
+
   return {
     id: matched.id,
     deviceId: matched.deviceId,
@@ -193,6 +343,7 @@ export async function resolveAuthorizedMobileDevice(
     activeBusinessId: input.activeBusinessId,
     platform: matched.platform || input.platform,
     name: matched.name,
+    deviceScope: 'POS',
     isCrossBranch: matched.businessId !== input.activeBusinessId,
   };
 }

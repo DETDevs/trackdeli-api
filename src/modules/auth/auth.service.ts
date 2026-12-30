@@ -13,6 +13,7 @@ import { JwtPayload } from '../../common/types/jwt-payload.interface';
 import { User, AuthProvider, BusinessProductStatus, BusinessProductType, PosDeviceStatus, UserRole } from '@prisma/client';
 import { FirebaseService } from '../notifications/firebase.service';
 import { PosDevicesService } from '../pos/devices/pos-devices.service';
+import { resolveAuthorizedMobileDevice } from '../pos/devices/mobile-device-access.util';
 import { BusinessProductsService } from '../business-products/business-products.service';
 import { AuditService } from '../pos/audit/audit.service';
 import { hashDeviceSecret, timingSafeHexEqual } from '../pos/devices/offline-pin-crypto.util';
@@ -1413,7 +1414,7 @@ export class AuthService {
     }
   }
 
-  async refresh(refreshToken: string): Promise<TokenResponseDto> {
+  async refresh(refreshToken: string, req?: any): Promise<TokenResponseDto> {
     try {
       const decoded = this.jwtService.verify(refreshToken, {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
@@ -1463,7 +1464,20 @@ export class AuthService {
         }
       }
 
-      // 321a (Fase 0): Si es PREVENTISTA, validar que el módulo PREVENTA siga activo al refrescar
+      // 321a / 469a: Si es PREVENTISTA, validar que el módulo PREVENTA siga activo al refrescar
+      // y, si viene desde app móvil (X-Client-Platform: mobile*), validar teléfono activo de scope PREVENTA.
+      const refreshHeaders = req?.headers || {};
+      const refreshPlatformRaw =
+        refreshHeaders['x-client-platform'] || refreshHeaders['X-Client-Platform'];
+      const refreshPlatform = String(refreshPlatformRaw || '').trim().toLowerCase();
+      const isMobileRefresh = refreshPlatform.startsWith('mobile');
+      const refreshDeviceId = String(
+        refreshHeaders['x-device-id'] || refreshHeaders['X-Device-Id'] || '',
+      ).trim();
+      const refreshDeviceSecret = String(
+        refreshHeaders['x-device-secret'] || refreshHeaders['X-Device-Secret'] || '',
+      ).trim();
+
       if (user.role === UserRole.PREVENTISTA) {
         const isPreventaActive = activeBusinessId
           ? await this.businessProductsService.isActive(activeBusinessId, BusinessProductType.PREVENTA)
@@ -1476,6 +1490,31 @@ export class AuthService {
             message: 'El módulo de preventa no está activo en este negocio. Hablá con tu encargado.',
           });
         }
+
+        if (isMobileRefresh && activeBusinessId) {
+          await resolveAuthorizedMobileDevice(this.prisma, {
+            activeBusinessId,
+            deviceId: refreshDeviceId || null,
+            deviceSecret: refreshDeviceSecret || null,
+            platform: refreshPlatform,
+            expectedScope: 'PREVENTA',
+          });
+        }
+      } else if (
+        isMobileRefresh &&
+        activeBusinessId &&
+        user.role !== UserRole.SUPERADMIN &&
+        user.role !== UserRole.REPARTIDOR &&
+        refreshDeviceId &&
+        refreshDeviceSecret
+      ) {
+        await resolveAuthorizedMobileDevice(this.prisma, {
+          activeBusinessId,
+          deviceId: refreshDeviceId,
+          deviceSecret: refreshDeviceSecret,
+          platform: refreshPlatform,
+          expectedScope: 'POS',
+        });
       }
 
       let posSub: any = null;

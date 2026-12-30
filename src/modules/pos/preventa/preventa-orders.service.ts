@@ -13,6 +13,7 @@ import { BusinessProductsService } from '../../business-products/business-produc
 import { PushService } from '../push/push.service';
 import { PushCategory } from '../push/push.constants';
 import { SalesService } from '../sales/sales.service';
+import { AuditService } from '../audit/audit.service';
 import {
   isWebClientPlatform,
   NON_WEB_REGISTER_SOURCE_WHERE,
@@ -94,7 +95,26 @@ export class PreventaOrdersService {
     private readonly customersService: PreventaCustomersService,
     private readonly pushService: PushService,
     private readonly salesService: SalesService,
+    private readonly auditService: AuditService,
   ) { }
+
+  private formatAuditOrderItem(it: any) {
+    return {
+      itemId: it.id,
+      productId: it.productId,
+      presentationId: it.presentationId ?? null,
+      productName: it.productNameSnapshot,
+      unitName: it.unitNameSnapshot,
+      orderedQty: Number(it.orderedQty),
+      preparedQty: Number(it.preparedQty),
+      bonusQty: Number(it.bonusQty || 0),
+      deliveredQty: it.deliveredQty != null ? Number(it.deliveredQty) : null,
+      deliveredBonusQty:
+        it.deliveredBonusQty != null ? Number(it.deliveredBonusQty) : null,
+      unitPrice: Number(it.unitPrice),
+      lineTotal: Number(it.lineTotal),
+    };
+  }
 
   private async allocateNextOrderNumber(
     tx: Prisma.TransactionClient,
@@ -515,6 +535,7 @@ export class PreventaOrdersService {
     businessId: string,
     dto: CreatePreorderDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const cleanClientReqId = dto.clientRequestId?.trim() || null;
 
@@ -859,6 +880,32 @@ export class PreventaOrdersService {
           });
         }
 
+        await this.auditService.record(
+          {
+            businessId,
+            userId: user.sub,
+            userRole: user.role,
+            action: 'PREVENTA_ORDER_CREATED',
+            entityType: 'PosPreorder',
+            entityId: order.id,
+            after: {
+              orderNumber: order.orderNumber,
+              customerId: order.customerId,
+              customerName: order.customer?.name ?? null,
+              sellerId: order.sellerId,
+              status: order.status,
+              paymentCondition: order.paymentCondition,
+              deliveryDate: order.deliveryDate,
+              subtotal: Number(order.subtotal),
+              total: Number(order.total),
+              items: order.items.map((it) => this.formatAuditOrderItem(it)),
+            },
+            terminalId: auditMeta?.terminalId,
+            ipAddress: auditMeta?.ipAddress,
+          },
+          tx,
+        );
+
         return { order, warnings, replay: false };
       });
 
@@ -935,6 +982,7 @@ export class PreventaOrdersService {
     orderId: string,
     dto: UpdatePreorderDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const settings = await this.prisma.posPreventaSettings.upsert({
       where: { businessId },
@@ -1175,6 +1223,18 @@ export class PreventaOrdersService {
         settings,
       );
 
+      const beforeOrderSnapshot = {
+        orderNumber: existing.orderNumber,
+        customerId: existing.customerId,
+        customerName: existing.customer?.name ?? null,
+        paymentCondition: existing.paymentCondition,
+        deliveryDate: existing.deliveryDate,
+        notes: existing.notes ?? null,
+        subtotal: Number(existing.subtotal),
+        total: Number(existing.total),
+        items: existing.items.map((it) => this.formatAuditOrderItem(it)),
+      };
+
       if (resolvedLines) {
         await tx.posPreorderItem.deleteMany({ where: { preorderId: existing.id } });
         await tx.posPreorderItem.createMany({
@@ -1246,6 +1306,32 @@ export class PreventaOrdersService {
         },
       });
 
+      await this.auditService.record(
+        {
+          businessId,
+          userId: user.sub,
+          userRole: user.role,
+          action: 'PREVENTA_ORDER_UPDATED',
+          entityType: 'PosPreorder',
+          entityId: nextOrder.id,
+          before: beforeOrderSnapshot,
+          after: {
+            orderNumber: nextOrder.orderNumber,
+            customerId: nextOrder.customerId,
+            customerName: nextOrder.customer?.name ?? null,
+            paymentCondition: nextOrder.paymentCondition,
+            deliveryDate: nextOrder.deliveryDate,
+            notes: nextOrder.notes ?? null,
+            subtotal: Number(nextOrder.subtotal),
+            total: Number(nextOrder.total),
+            items: nextOrder.items.map((it) => this.formatAuditOrderItem(it)),
+          },
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
       return {
         updated: nextOrder,
         warnings: creditWarnings,
@@ -1264,6 +1350,7 @@ export class PreventaOrdersService {
     orderId: string,
     dto: CancelPreorderDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const actorUser = await this.prisma.user.findUnique({
       where: { id: user.sub },
@@ -1364,7 +1451,7 @@ export class PreventaOrdersService {
         data: { reservedBaseQty: new Prisma.Decimal(0) },
       });
 
-      return tx.posPreorder.update({
+      const cancelledOrder = await tx.posPreorder.update({
         where: { id: existing.id },
         data: {
           status: 'CANCELLED',
@@ -1387,6 +1474,37 @@ export class PreventaOrdersService {
           route: { select: { id: true, name: true } },
         },
       });
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: user.sub,
+          userRole: user.role,
+          action: 'PREVENTA_ORDER_CANCELLED',
+          entityType: 'PosPreorder',
+          entityId: cancelledOrder.id,
+          before: {
+            orderNumber: existing.orderNumber,
+            customerId: existing.customerId,
+            customerName: cancelledOrder.customer?.name ?? null,
+            status: existing.status,
+            total: Number(existing.total),
+          },
+          after: {
+            orderNumber: cancelledOrder.orderNumber,
+            customerId: cancelledOrder.customerId,
+            customerName: cancelledOrder.customer?.name ?? null,
+            status: 'CANCELLED',
+            cancelReason: cleanReason,
+          },
+          reason: cleanReason || 'Pedido cancelado',
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
+      return cancelledOrder;
     });
 
     return this.formatOrder(cancelled);
@@ -1398,6 +1516,7 @@ export class PreventaOrdersService {
     businessId: string,
     dto: BatchPreorderIdsDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const uniqueIds = Array.from(
       new Set((dto.orderIds || []).map((id) => id.trim()).filter(Boolean)),
@@ -1482,6 +1601,33 @@ export class PreventaOrdersService {
             route: { select: { id: true, name: true } },
           },
         });
+
+        await this.auditService.record(
+          {
+            businessId,
+            userId: user.sub,
+            userRole: user.role,
+            action: 'PREVENTA_ORDER_PREPARED',
+            entityType: 'PosPreorder',
+            entityId: upd.id,
+            before: {
+              orderNumber: upd.orderNumber,
+              customerId: upd.customerId,
+              customerName: upd.customer?.name ?? null,
+              status: 'RAISED',
+            },
+            after: {
+              orderNumber: upd.orderNumber,
+              customerId: upd.customerId,
+              customerName: upd.customer?.name ?? null,
+              status: 'PREPARING',
+            },
+            terminalId: auditMeta?.terminalId,
+            ipAddress: auditMeta?.ipAddress,
+          },
+          tx,
+        );
+
         updatedOrders.push(this.formatOrder(upd));
       }
 
@@ -1499,6 +1645,7 @@ export class PreventaOrdersService {
     orderId: string,
     dto: ShortagePreorderDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const settings = await this.prisma.posPreventaSettings.upsert({
       where: { businessId },
@@ -1977,6 +2124,15 @@ export class PreventaOrdersService {
       });
       const shareLinkInvalidated = revokeRes.count > 0;
 
+      const beforeShortageSnapshot = {
+        orderNumber: order.orderNumber,
+        customerId: order.customerId,
+        customerName: order.customer?.name ?? null,
+        status: order.status,
+        total: previousTotal,
+        items: order.items.map((it) => this.formatAuditOrderItem(it)),
+      };
+
       const updatedOrder = await tx.posPreorder.update({
         where: { id: order.id },
         data: {
@@ -2000,6 +2156,30 @@ export class PreventaOrdersService {
         },
       });
 
+      await this.auditService.record(
+        {
+          businessId,
+          userId: user.sub,
+          userRole: user.role,
+          action: 'PREVENTA_ORDER_ADJUSTED',
+          entityType: 'PosPreorder',
+          entityId: updatedOrder.id,
+          before: beforeShortageSnapshot,
+          after: {
+            orderNumber: updatedOrder.orderNumber,
+            customerId: updatedOrder.customerId,
+            customerName: updatedOrder.customer?.name ?? null,
+            status: updatedOrder.status,
+            total: Number(updatedOrder.total),
+            items: updatedOrder.items.map((it) => this.formatAuditOrderItem(it)),
+          },
+          reason: adjustments.map((a) => a.reason).filter(Boolean).join(' · ') || undefined,
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
       const shortageUserNames = await this.loadShortageUserNamesMap(tx, [updatedOrder]);
       return {
         updated: updatedOrder,
@@ -2020,6 +2200,7 @@ export class PreventaOrdersService {
     businessId: string,
     dto: BatchPreorderIdsDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const uniqueIds = Array.from(
       new Set((dto.orderIds || []).map((id) => id.trim()).filter(Boolean)),
@@ -2104,6 +2285,33 @@ export class PreventaOrdersService {
             route: { select: { id: true, name: true } },
           },
         });
+
+        await this.auditService.record(
+          {
+            businessId,
+            userId: user.sub,
+            userRole: user.role,
+            action: 'PREVENTA_ORDER_READY',
+            entityType: 'PosPreorder',
+            entityId: upd.id,
+            before: {
+              orderNumber: upd.orderNumber,
+              customerId: upd.customerId,
+              customerName: upd.customer?.name ?? null,
+              status: 'PREPARING',
+            },
+            after: {
+              orderNumber: upd.orderNumber,
+              customerId: upd.customerId,
+              customerName: upd.customer?.name ?? null,
+              status: 'READY',
+            },
+            terminalId: auditMeta?.terminalId,
+            ipAddress: auditMeta?.ipAddress,
+          },
+          tx,
+        );
+
         updatedOrders.push(this.formatOrder(upd));
       }
 
@@ -2472,7 +2680,12 @@ export class PreventaOrdersService {
     orderId: string,
     dto: DeliverPreorderDto,
     user: JwtPayload,
-    clientInfo?: { deviceId?: string; clientPlatform?: string },
+    clientInfo?: {
+      deviceId?: string;
+      clientPlatform?: string;
+      terminalId?: string;
+      ipAddress?: string;
+    },
   ) {
     const cleanReqId = dto?.clientRequestId?.trim() || null;
 
@@ -2824,32 +3037,51 @@ export class PreventaOrdersService {
 
         // Liberar TODA la reserva de este pedido antes de invocar SalesService.create()
         // para que SalesService vea las unidades reservadas como disponibles y solo descuente lo entregado.
+        // 471d: Incluir TODOS los productos del pedido y sus componentes de combos/recetas
+        // en un solo bloqueo ORDER BY id ASC FOR UPDATE antes de entrar a SalesService.create()
+        // (que luego bloquea businesses), evitando deadlocks AB-BA.
         const releaseByProd = new Map<string, number>();
+        const deliverOrderProdIds = new Set<string>();
         for (const it of order.items) {
+          if (it.productId) deliverOrderProdIds.add(it.productId);
           const qty = round3(Number(it.reservedBaseQty || 0));
           if (qty > 0) {
             releaseByProd.set(it.productId, round3((releaseByProd.get(it.productId) || 0) + qty));
           }
         }
-        const sortedProdIds = Array.from(releaseByProd.keys()).sort();
-        if (sortedProdIds.length > 0) {
+        const seedDeliverIds = Array.from(deliverOrderProdIds);
+        const deliverCompLinks =
+          seedDeliverIds.length > 0
+            ? await tx.productComponent.findMany({
+                where: { businessId, parentProductId: { in: seedDeliverIds } },
+                select: { componentProductId: true },
+              })
+            : [];
+        const allDeliverLockIds = Array.from(
+          new Set<string>([
+            ...seedDeliverIds,
+            ...deliverCompLinks.map((c) => c.componentProductId).filter(Boolean),
+          ]),
+        ).sort();
+        if (allDeliverLockIds.length > 0) {
           await tx.$queryRaw`
             SELECT id FROM "pos_products"
             WHERE "businessId" = ${businessId}
-              AND id = ANY(${sortedProdIds}::text[])
+              AND id = ANY(${allDeliverLockIds}::text[])
             ORDER BY id ASC
             FOR UPDATE
           `;
-          for (const pid of sortedProdIds) {
-            const dec = releaseByProd.get(pid) || 0;
-            if (dec > 0) {
-              await tx.$executeRaw`
-                UPDATE "pos_products"
-                SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
-                    "updatedAt" = NOW()
-                WHERE id = ${pid} AND "businessId" = ${businessId}
-              `;
-            }
+        }
+        const sortedProdIds = Array.from(releaseByProd.keys()).sort();
+        for (const pid of sortedProdIds) {
+          const dec = releaseByProd.get(pid) || 0;
+          if (dec > 0) {
+            await tx.$executeRaw`
+              UPDATE "pos_products"
+              SET "reservedStock" = GREATEST(0, "reservedStock" - ${dec}),
+                  "updatedAt" = NOW()
+              WHERE id = ${pid} AND "businessId" = ${businessId}
+            `;
           }
         }
 
@@ -3053,6 +3285,42 @@ export class PreventaOrdersService {
           },
         });
 
+        await this.auditService.record(
+          {
+            businessId,
+            userId: user.sub,
+            userRole: user.role,
+            action: isComplete
+              ? 'PREVENTA_ORDER_DELIVERED'
+              : 'PREVENTA_ORDER_PARTIALLY_DELIVERED',
+            entityType: 'PosPreorder',
+            entityId: updatedOrder.id,
+            before: {
+              orderNumber: order.orderNumber,
+              customerId: order.customerId,
+              customerName: updatedOrder.customer?.name ?? null,
+              status: order.status,
+              orderedTotal: Number(order.total),
+              items: order.items.map((it) => this.formatAuditOrderItem(it)),
+            },
+            after: {
+              orderNumber: updatedOrder.orderNumber,
+              customerId: updatedOrder.customerId,
+              customerName: updatedOrder.customer?.name ?? null,
+              status: nextStatus,
+              isPartial: !isComplete,
+              saleId: sale.id,
+              invoiceNumber: sale.invoiceNumber,
+              paymentCondition,
+              deliveredTotal,
+              items: updatedOrder.items.map((it) => this.formatAuditOrderItem(it)),
+            },
+            terminalId: clientInfo?.terminalId || clientInfo?.deviceId,
+            ipAddress: clientInfo?.ipAddress,
+          },
+          tx,
+        );
+
         return { replay: false as const, order: updatedOrder, sale };
       });
 
@@ -3101,6 +3369,7 @@ export class PreventaOrdersService {
     orderId: string,
     dto: NotDeliveredPreorderDto,
     user: JwtPayload,
+    auditMeta?: { terminalId?: string; ipAddress?: string },
   ) {
     const cleanNotes = dto.notes?.trim() || null;
     if (dto.reason === 'OTHER' && !cleanNotes) {
@@ -3194,7 +3463,7 @@ export class PreventaOrdersService {
         ? `No entregado · ${reasonLabels[dto.reason] || dto.reason}: ${cleanNotes}`
         : `No entregado · ${reasonLabels[dto.reason] || dto.reason}`;
 
-      return tx.posPreorder.update({
+      const notDeliveredOrder = await tx.posPreorder.update({
         where: { id: order.id },
         data: {
           status: 'NOT_DELIVERED',
@@ -3221,6 +3490,37 @@ export class PreventaOrdersService {
           route: { select: { id: true, name: true } },
         },
       });
+
+      await this.auditService.record(
+        {
+          businessId,
+          userId: user.sub,
+          userRole: user.role,
+          action: 'PREVENTA_ORDER_NOT_DELIVERED',
+          entityType: 'PosPreorder',
+          entityId: notDeliveredOrder.id,
+          before: {
+            orderNumber: order.orderNumber,
+            customerId: order.customerId,
+            customerName: notDeliveredOrder.customer?.name ?? null,
+            status: order.status,
+            total: Number(order.total),
+          },
+          after: {
+            orderNumber: notDeliveredOrder.orderNumber,
+            customerId: notDeliveredOrder.customerId,
+            customerName: notDeliveredOrder.customer?.name ?? null,
+            status: 'NOT_DELIVERED',
+            notDeliveredReason: storedReason,
+          },
+          reason: storedReason,
+          terminalId: auditMeta?.terminalId,
+          ipAddress: auditMeta?.ipAddress,
+        },
+        tx,
+      );
+
+      return notDeliveredOrder;
     });
 
     return this.formatOrder(updated);

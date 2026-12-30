@@ -2526,6 +2526,7 @@ WHERE a."customerId" = c."id"
         ['458a · ensurePerformanceAndSnapshotSchema', () => this.ensurePerformanceAndSnapshotSchema()],
         ['462a · ensurePreventaOverDispatchSchema', () => this.ensurePreventaOverDispatchSchema()],
         ['463a · ensureCreditPaymentCashRegisterSchema', () => this.ensureCreditPaymentCashRegisterSchema()],
+        ['469a · ensurePreventaMobileDevicesSchema', () => this.ensurePreventaMobileDevicesSchema()],
         ['ensureTaxConfigurationBackfilled', () => this.ensureTaxConfigurationBackfilled()],
         ['ensurePosPoliciesBackfilled', () => this.ensurePosPoliciesBackfilled()],
         ['ensurePosPaymentsBackfilled', () => this.ensurePosPaymentsBackfilled()],
@@ -11261,6 +11262,40 @@ WHERE a."customerId" = c."id"
 
         this.logger.log(
           '[PrismaService] ✓ 463a - Columnas pos_cash_movements.source y pos_credit_payments.cashMovementId sincronizadas.',
+        );
+      },
+    );
+  }
+
+  /**
+   * 469a - Teléfonos de vendedor de preventa:
+   * - pos_devices."deviceScope" VARCHAR(20) NOT NULL DEFAULT 'POS' ('POS' | 'PREVENTA')
+   * - pos_mobile_pairing_codes."deviceScope" VARCHAR(20) NOT NULL DEFAULT 'POS'
+   * - Índice compuesto (businessId, category, deviceScope, status) en pos_devices
+   * DDL idempotente con withAdvisoryLock(340045).
+   */
+  private async ensurePreventaMobileDevicesSchema(): Promise<void> {
+    await this.withAdvisoryLock(
+      340045,
+      'ensurePreventaMobileDevicesSchema',
+      async (tx) => {
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_devices"
+            ADD COLUMN IF NOT EXISTS "deviceScope" VARCHAR(20) NOT NULL DEFAULT 'POS';
+        `);
+
+        await tx.$executeRawUnsafe(`
+          ALTER TABLE "pos_mobile_pairing_codes"
+            ADD COLUMN IF NOT EXISTS "deviceScope" VARCHAR(20) NOT NULL DEFAULT 'POS';
+        `);
+
+        await tx.$executeRawUnsafe(`
+          CREATE INDEX IF NOT EXISTS "pos_devices_businessId_category_deviceScope_status_idx"
+            ON "pos_devices"("businessId", "category", "deviceScope", "status");
+        `);
+
+        this.logger.log(
+          '[PrismaService] ✓ 469a - Columnas deviceScope e índice de teléfonos POS/Preventa sincronizados.',
         );
       },
     );

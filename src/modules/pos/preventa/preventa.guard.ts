@@ -7,6 +7,8 @@ import {
 import { BusinessProductType, UserRole } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { BusinessProductsService } from '../../business-products/business-products.service';
+import { resolveAuthorizedMobileDevice } from '../devices/mobile-device-access.util';
+import { shouldWriteMobileDeviceLastSeen } from '../../../common/activity/business-activity.service';
 
 /**
  * 320a — Guard del módulo de preventa (/pos/preventa/*).
@@ -114,6 +116,43 @@ export class PreventaGuard implements CanActivate {
           message: !sub?.activatedAt
             ? 'El módulo de preventa no está activo en este negocio.'
             : 'El módulo de preventa está inactivo o vencido. Solo tenés acceso de lectura.',
+        });
+      }
+    }
+
+    // 469a: Solo cuando X-Client-Platform empieza con "mobile":
+    // - PREVENTISTA exige teléfono activo de scope PREVENTA (sin tocar la preventa web).
+    // - Roles POS (CAJERO, ENCARGADO) desde un teléfono PREVENTA son rechazados con MOBILE_DEVICE_PREVENTA_ONLY.
+    const rawPlatform =
+      request.headers?.['x-client-platform'] || request.headers?.['X-Client-Platform'];
+    const platform = String(rawPlatform || '').trim().toLowerCase();
+    if (platform.startsWith('mobile')) {
+      const deviceIdRaw =
+        request.headers?.['x-device-id'] || request.headers?.['X-Device-Id'];
+      const deviceSecretRaw =
+        request.headers?.['x-device-secret'] || request.headers?.['X-Device-Secret'];
+
+      if (user.role === UserRole.PREVENTISTA) {
+        const resolvedMobile = await resolveAuthorizedMobileDevice(this.prisma, {
+          activeBusinessId: businessId,
+          deviceId: deviceIdRaw ? String(deviceIdRaw) : null,
+          deviceSecret: deviceSecretRaw ? String(deviceSecretRaw) : null,
+          platform,
+          expectedScope: 'PREVENTA',
+        });
+
+        if (shouldWriteMobileDeviceLastSeen(resolvedMobile.id, user.sub)) {
+          this.prisma
+            .$executeRaw`UPDATE "pos_devices" SET "lastSeenAt" = NOW(), "lastUserId" = ${user.sub} WHERE "id" = ${resolvedMobile.id}`
+            .catch(() => {});
+        }
+      } else if (user.role !== UserRole.SUPERADMIN) {
+        await resolveAuthorizedMobileDevice(this.prisma, {
+          activeBusinessId: businessId,
+          deviceId: deviceIdRaw ? String(deviceIdRaw) : null,
+          deviceSecret: deviceSecretRaw ? String(deviceSecretRaw) : null,
+          platform,
+          expectedScope: 'POS',
         });
       }
     }
