@@ -1115,6 +1115,477 @@ export class ProductsService {
     return formattedProduct;
   }
 
+  /**
+   * 476a: Valida y crea un producto nuevo DENTRO de una transacción de compra ya abierta.
+   * Reutiliza exactamente las mismas validaciones que `create()`, pero:
+   * - Fuerza `stock = 0` (las unidades entran únicamente como movimiento de la compra).
+   * - Nunca genera movimiento INITIAL ni lote inicial.
+   * - Verifica código de barras y SKU usando `tx` (detectando colisiones contra catálogo
+   *   y contra productos creados en líneas anteriores de la misma compra) e incluye el número de línea.
+   */
+  async createFromPurchaseInTx(
+    tx: Prisma.TransactionClient,
+    rawDto: CreateProductDto,
+    businessId: string,
+    options: {
+      lineNumber: number;
+      defaultSupplierId?: string | null;
+      defaultCost?: number;
+    },
+  ) {
+    const linePrefix = `Línea ${options.lineNumber}: `;
+    // Clonar para no mutar el DTO original del request (preserva hash de idempotencia)
+    const dto: CreateProductDto = {
+      ...rawDto,
+      ...(rawDto.attributes ? { attributes: { ...rawDto.attributes } } : {}),
+    };
+
+    // En compra nunca se usa stock inicial ni lote inicial del producto
+    dto.stock = 0;
+    delete (dto as any).initialLotNumber;
+    delete (dto as any).initialExpiryDate;
+
+    if (!dto.supplierId && !(dto as any).supplier_id && options.defaultSupplierId) {
+      dto.supplierId = options.defaultSupplierId;
+    }
+    if ((dto.cost === undefined || dto.cost === null) && options.defaultCost !== undefined) {
+      dto.cost = options.defaultCost;
+    }
+
+    if (dto.barcode !== undefined && dto.barcode !== null) {
+      const trimmedBarcode = String(dto.barcode).trim();
+      if (trimmedBarcode) {
+        const [existingProd, existingPres] = await Promise.all([
+          tx.product.findFirst({
+            where: { businessId, barcode: trimmedBarcode },
+            select: { id: true, name: true },
+          }),
+          tx.productPresentation.findFirst({
+            where: { businessId, barcode: trimmedBarcode },
+            select: { id: true },
+          }),
+        ]);
+        if (existingProd || existingPres) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'BARCODE_TAKEN',
+            lineNumber: options.lineNumber,
+            message: `${linePrefix}el código de barras "${trimmedBarcode}" ya está registrado en el catálogo.`,
+          });
+        }
+        dto.barcode = trimmedBarcode;
+      } else {
+        dto.barcode = undefined;
+      }
+    }
+
+    if (dto.sku !== undefined && dto.sku !== null) {
+      const trimmedSku = String(dto.sku).trim();
+      if (trimmedSku) {
+        const existingSku = await tx.product.findFirst({
+          where: { businessId, sku: trimmedSku },
+          select: { id: true, name: true },
+        });
+        if (existingSku) {
+          throw new ConflictException({
+            statusCode: 409,
+            error: 'Conflict',
+            code: 'SKU_TAKEN',
+            lineNumber: options.lineNumber,
+            message: `${linePrefix}el SKU "${trimmedSku}" ya está registrado en el catálogo.`,
+          });
+        }
+        dto.sku = trimmedSku;
+      } else {
+        dto.sku = undefined;
+      }
+    }
+
+    if (!dto.categoryId) {
+      throw new BadRequestException(`${linePrefix}la categoría es obligatoria.`);
+    }
+
+    const category = await tx.category.findFirst({
+      where: { id: dto.categoryId, businessId, isActive: true },
+    });
+    if (!category) {
+      throw new BadRequestException(
+        `${linePrefix}la categoría especificada no existe o no pertenece a este negocio.`,
+      );
+    }
+
+    const business = await tx.business.findUnique({
+      where: { id: businessId },
+      select: {
+        wholesaleEnabled: true,
+        useListPrice: true,
+        posVertical: true,
+        industry: { select: { code: true } },
+      },
+    });
+    const industryCode = business?.industry?.code;
+    const isPharmacy = isPharmacyIndustry(industryCode);
+    const useListPrice = Boolean(business?.useListPrice);
+    const incomingServiceKind: ServiceKind | null =
+      dto.serviceKind === 'SERVICE' || dto.serviceKind === 'COMBO' ? dto.serviceKind : null;
+    const createType: 'PRODUCT' | 'SERVICE' = incomingServiceKind ? 'SERVICE' : (dto.type ?? 'PRODUCT');
+
+    normalizePharmacyAttributes(dto);
+    if (dto.listPrice === undefined && (dto as any).list_price !== undefined) {
+      dto.listPrice = (dto as any).list_price;
+    }
+    if (dto.minStock === undefined && (dto as any).min_stock !== undefined) {
+      dto.minStock = (dto as any).min_stock;
+    }
+    if (dto.supplierId === undefined && (dto as any).supplier_id !== undefined) {
+      dto.supplierId = (dto as any).supplier_id;
+    }
+
+    let resolvedPharmacyItemType: PharmacyItemType | null = null;
+    if (isPharmacy && createType === 'PRODUCT') {
+      const rawPharmacyType =
+        dto.pharmacyItemType !== undefined
+          ? dto.pharmacyItemType
+          : (dto as any).pharmacy_item_type;
+      const explicitType = parsePharmacyItemTypeOrThrow(rawPharmacyType);
+      resolvedPharmacyItemType = explicitType ?? resolvePharmacyItemTypeForCategory(category as any);
+
+      if (resolvedPharmacyItemType === 'SUPPLY') {
+        dto.attributes = applySupplyAttributesSanitization(dto.attributes);
+        delete (dto as any).principio_activo;
+        delete (dto as any).activeIngredient;
+        delete (dto as any).active_ingredient;
+      }
+    }
+
+    const supplierId = dto.supplierId;
+    let supplierBelongsToBiz = false;
+    if (supplierId) {
+      const supplier = await tx.supplier.findFirst({
+        where: { id: supplierId, businessId, isActive: true },
+      });
+      supplierBelongsToBiz = Boolean(supplier);
+      if (!supplierBelongsToBiz && !isPharmacy) {
+        throw new BadRequestException(
+          `${linePrefix}el proveedor especificado no existe o no pertenece a este negocio.`,
+        );
+      }
+    }
+
+    try {
+      validateProductCreationForIndustry(industryCode, createType, dto, supplierBelongsToBiz, {
+        useListPrice,
+        pharmacyItemType: resolvedPharmacyItemType,
+      });
+    } catch (err: any) {
+      if (err instanceof BadRequestException) {
+        const resp = err.getResponse() as any;
+        const msg = typeof resp === 'string' ? resp : resp?.message || err.message;
+        throw new BadRequestException(`${linePrefix}${msg}`);
+      }
+      throw err;
+    }
+
+    if (isPharmacy) {
+      await this.ensurePharmacyFieldDefinitions(businessId);
+    }
+
+    let trackStock = dto.trackStock ?? dto.trackInventory;
+    const type: 'PRODUCT' | 'SERVICE' = createType;
+    if (type === 'SERVICE') {
+      trackStock = false;
+    }
+    if (trackStock === undefined) {
+      const subscription = await tx.businessProductSubscription.findUnique({
+        where: { businessId_productType: { businessId, productType: BusinessProductType.POS } },
+        select: { posVertical: true },
+      });
+      const vertical = subscription?.posVertical || business?.posVertical || PosVertical.RETAIL;
+      trackStock = vertical === PosVertical.RESTAURANTE ? false : true;
+    }
+
+    const createExemptRequiredKeys =
+      isPharmacy && resolvedPharmacyItemType === 'SUPPLY'
+        ? PHARMACY_CLINICAL_FIELD_KEYS
+        : undefined;
+    const validatedAttributes = await this.validateAttributes(
+      businessId,
+      dto.attributes,
+      undefined,
+      createExemptRequiredKeys,
+    );
+
+    const unit = ((industryCode === 'farmacia' && !dto.unit) ? 'UND' : (dto.unit || 'UND')).trim().toUpperCase();
+    const unitDef = await this.unitsService.findByCode(businessId, unit);
+    if (!unitDef || !unitDef.isActive) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        code: 'INVALID_UNIT',
+        lineNumber: options.lineNumber,
+        message: `${linePrefix}la unidad de medida "${unit}" no existe o está desactivada en este negocio.`,
+      });
+    }
+
+    if (dto.minStock !== undefined && dto.minStock !== null) {
+      dto.minStock = validateProductQuantity(unit, dto.minStock, dto.name, false, unitDef.allowsDecimals);
+    }
+    if (dto.maxStock !== undefined && dto.maxStock !== null) {
+      dto.maxStock = validateProductQuantity(unit, dto.maxStock, dto.name, false, unitDef.allowsDecimals);
+    }
+
+    let resolvedServiceKind: ServiceKind | null = null;
+    let resolvedComponentsPricing: ComponentsPricingMode | null = null;
+    let resolvedComboPricingMode: ComboPricingMode | null = null;
+    let resolvedLaborPrice: number | null = null;
+    let resolvedPrice: number;
+    let resolvedCostOverride: number | undefined;
+    let resolvedMarkupOverride: number | null | undefined;
+    let validatedCreateComponents: {
+      businessId: string;
+      componentProductId: string;
+      quantity: number;
+    }[] = [];
+
+    if (type === 'SERVICE') {
+      const incomingComps = Array.isArray(dto.components) ? dto.components : [];
+      resolvedServiceKind =
+        incomingServiceKind ?? (incomingComps.length > 0 ? 'COMBO' : 'SERVICE');
+
+      if (resolvedServiceKind === 'COMBO' && incomingComps.length === 0) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'COMBO_REQUIRES_COMPONENTS',
+          lineNumber: options.lineNumber,
+          message: `${linePrefix}un combo debe tener al menos un producto componente.`,
+        });
+      }
+
+      const compValidation =
+        incomingComps.length > 0
+          ? await this.validateRecipeComponentsInput(businessId, incomingComps)
+          : { validatedData: [], totals: computeComponentsTotals([]) };
+      validatedCreateComponents = compValidation.validatedData;
+
+      if (resolvedServiceKind === 'SERVICE') {
+        resolvedComponentsPricing = dto.componentsPricing ?? 'INCLUDED';
+        const rawLabor =
+          dto.laborPrice !== undefined && dto.laborPrice !== null
+            ? Number(dto.laborPrice)
+            : dto.price !== undefined && dto.price !== null
+              ? Number(dto.price)
+              : null;
+        if (rawLabor === null || !Number.isFinite(rawLabor) || rawLabor < 0) {
+          throw new BadRequestException(
+            `${linePrefix}debés indicar el precio de la mano de obra para el servicio.`,
+          );
+        }
+        resolvedLaborPrice = fromCents(toCents(rawLabor));
+        resolvedPrice = fromCents(
+          computeCustomerPriceCents({
+            serviceKind: 'SERVICE',
+            componentsPricing: resolvedComponentsPricing,
+            laborPrice: resolvedLaborPrice,
+            componentsPriceSumCents: compValidation.totals.componentsPriceSumCents,
+          }),
+        );
+      } else {
+        resolvedComboPricingMode = dto.comboPricingMode ?? 'FIXED';
+        if (resolvedComboPricingMode === 'FIXED') {
+          if (dto.price === undefined || dto.price === null || !Number.isFinite(Number(dto.price)) || Number(dto.price) < 0) {
+            throw new BadRequestException(`${linePrefix}debés indicar el precio fijo del combo.`);
+          }
+          resolvedPrice = fromCents(toCents(dto.price));
+        } else {
+          resolvedPrice = compValidation.totals.componentsPriceSum;
+        }
+      }
+      resolvedCostOverride = compValidation.totals.componentsCost;
+      resolvedMarkupOverride = null;
+    } else {
+      if (dto.price === undefined || dto.price === null || !Number.isFinite(Number(dto.price)) || Number(dto.price) < 0) {
+        throw new BadRequestException(`${linePrefix}el precio del producto es obligatorio.`);
+      }
+      resolvedPrice = Number(dto.price);
+    }
+
+    const rawWholesalePrice = dto.wholesalePrice !== undefined ? dto.wholesalePrice : dto.wholesale_price;
+    const rawWholesaleMinQty = dto.wholesaleMinQty !== undefined ? dto.wholesaleMinQty : dto.wholesale_min_qty;
+
+    if (rawWholesalePrice !== undefined || rawWholesaleMinQty !== undefined) {
+      if (rawWholesalePrice != null && rawWholesaleMinQty == null) {
+        throw new BadRequestException(`${linePrefix}si indicás precio por mayor, la cantidad mínima es obligatoria.`);
+      }
+      if (rawWholesaleMinQty != null && rawWholesalePrice == null) {
+        throw new BadRequestException(`${linePrefix}si indicás cantidad mínima por mayor, el precio por mayor es obligatorio.`);
+      }
+      if (rawWholesalePrice != null && rawWholesaleMinQty != null) {
+        if (!business?.wholesaleEnabled) {
+          throw new BadRequestException(`${linePrefix}la venta por mayor no está habilitada en este negocio.`);
+        }
+        if (rawWholesalePrice <= 0) {
+          throw new BadRequestException(`${linePrefix}el precio por mayor debe ser mayor a 0.`);
+        }
+        if (rawWholesaleMinQty < 2) {
+          throw new BadRequestException(`${linePrefix}la cantidad mínima para precio por mayor debe ser mayor o igual a 2.`);
+        }
+        if (rawWholesalePrice >= resolvedPrice) {
+          throw new BadRequestException(`${linePrefix}el precio por mayor debe ser menor que el precio normal.`);
+        }
+      }
+    }
+
+    const rawAllowDiscount =
+      dto.allowDiscount !== undefined ? dto.allowDiscount : dto.allow_discount;
+    const rawPromoDiscountPct =
+      dto.promoDiscountPct !== undefined ? dto.promoDiscountPct : dto.promo_discount_pct;
+    let normalizedPromoDiscountPct: number | null = null;
+    if (rawPromoDiscountPct !== undefined && rawPromoDiscountPct !== null) {
+      const pctNum = Number(rawPromoDiscountPct);
+      if (!Number.isFinite(pctNum) || pctNum < 0 || pctNum >= 100) {
+        throw new BadRequestException(`${linePrefix}el descuento promocional debe ser mayor a 0 y menor a 100%.`);
+      }
+      normalizedPromoDiscountPct = pctNum > 0 ? Math.round(pctNum * 100) / 100 : null;
+    }
+
+    const {
+      trackInventory: _ti,
+      attributes: _ignored,
+      wholesale_price: _wp,
+      wholesale_min_qty: _wmq,
+      allowDiscount: _ad,
+      allow_discount: _adSnake,
+      promoDiscountPct: _pdp,
+      promo_discount_pct: _pdpSnake,
+      initialLotNumber: _iln,
+      initialExpiryDate: _ied,
+      laboratorio: _lab,
+      laboratory: _labEn,
+      presentacion: _pres,
+      presentation: _presEn,
+      principio_activo: _pa,
+      activeIngredient: _ai,
+      active_ingredient: _aiSnake,
+      list_price: _lp,
+      min_stock: _ms,
+      supplier_id: _sid,
+      priceOverridden: rawPriceOverriddenCamel,
+      price_overridden: rawPriceOverriddenSnake,
+      pharmacyItemType: _rawPharmacyItemTypeCamel,
+      pharmacy_item_type: _rawPharmacyItemTypeSnake,
+      serviceKind: _rawServiceKind,
+      componentsPricing: _rawComponentsPricing,
+      comboPricingMode: _rawComboPricingMode,
+      laborPrice: _rawLaborPrice,
+      components: _rawComponents,
+      ...productData
+    } = dto as any;
+
+    productData.pharmacyItemType = isPharmacy && type === 'PRODUCT' ? resolvedPharmacyItemType : null;
+    if (dto.listPrice !== undefined) productData.listPrice = dto.listPrice;
+    if (dto.minStock !== undefined) productData.minStock = dto.minStock;
+    if (dto.supplierId !== undefined) productData.supplierId = dto.supplierId;
+
+    if (dto.warrantyEnabled !== undefined) {
+      productData.warrantyEnabled = dto.warrantyEnabled === null ? null : Boolean(dto.warrantyEnabled);
+    }
+    if (dto.warrantyDuration !== undefined) {
+      productData.warrantyDuration = dto.warrantyDuration === null ? null : Number(dto.warrantyDuration);
+    }
+    if (dto.warrantyUnit !== undefined) {
+      productData.warrantyUnit = normalizeWarrantyUnit(dto.warrantyUnit);
+    }
+    if (dto.warrantyTerms !== undefined) {
+      productData.warrantyTerms = normalizeWarrantyTerms(dto.warrantyTerms);
+    }
+    if (dto.warrantyRequiresSerial !== undefined) {
+      productData.warrantyRequiresSerial =
+        dto.warrantyRequiresSerial === null ? null : Boolean(dto.warrantyRequiresSerial);
+    }
+    if (
+      dto.warrantyEnabled !== undefined ||
+      dto.warrantyDuration !== undefined ||
+      dto.warrantyUnit !== undefined
+    ) {
+      const candidateResolved = resolveEffectiveWarranty(
+        {
+          warrantyEnabled: productData.warrantyEnabled ?? null,
+          warrantyDuration: productData.warrantyDuration ?? null,
+          warrantyUnit: productData.warrantyUnit ?? null,
+          warrantyTerms: productData.warrantyTerms ?? null,
+          warrantyRequiresSerial: productData.warrantyRequiresSerial ?? null,
+        },
+        category,
+      );
+      const rawWarrantyEnabled =
+        productData.warrantyEnabled !== undefined && productData.warrantyEnabled !== null
+          ? Boolean(productData.warrantyEnabled)
+          : Boolean((category as any)?.warrantyEnabled);
+      validateWarrantyConfig(
+        {
+          enabled: rawWarrantyEnabled,
+          duration: rawWarrantyEnabled
+            ? candidateResolved.duration
+            : (productData.warrantyDuration ?? null),
+          unit: rawWarrantyEnabled
+            ? candidateResolved.unit
+            : (productData.warrantyUnit ?? null),
+        },
+        `${linePrefix}la garantía del producto`,
+      );
+    }
+
+    const requestedPriceOverridden =
+      rawPriceOverriddenCamel !== undefined
+        ? Boolean(rawPriceOverriddenCamel)
+        : rawPriceOverriddenSnake !== undefined
+          ? Boolean(rawPriceOverriddenSnake)
+          : false;
+
+    const created = await tx.product.create({
+      data: {
+        ...productData,
+        stock: 0,
+        price: resolvedPrice,
+        ...(resolvedCostOverride !== undefined ? { cost: resolvedCostOverride } : {}),
+        ...(resolvedMarkupOverride !== undefined ? { markupPct: resolvedMarkupOverride } : {}),
+        priceOverridden: requestedPriceOverridden,
+        wholesalePrice: rawWholesalePrice != null ? new Prisma.Decimal(rawWholesalePrice) : null,
+        wholesaleMinQty: rawWholesaleMinQty != null ? new Prisma.Decimal(rawWholesaleMinQty) : null,
+        allowDiscount: rawAllowDiscount !== undefined ? Boolean(rawAllowDiscount) : true,
+        promoDiscountPct: normalizedPromoDiscountPct,
+        unit,
+        ...(dto.baseUnitName !== undefined && {
+          baseUnitName: dto.baseUnitName ? dto.baseUnitName.trim() : null,
+        }),
+        type,
+        serviceKind: resolvedServiceKind,
+        componentsPricing: resolvedComponentsPricing,
+        comboPricingMode: resolvedComboPricingMode,
+        laborPrice: resolvedLaborPrice !== null ? new Prisma.Decimal(resolvedLaborPrice) : null,
+        isRecipe: validatedCreateComponents.length > 0,
+        trackStock,
+        attributes: validatedAttributes,
+        businessId,
+      },
+    });
+
+    if (validatedCreateComponents.length > 0) {
+      await tx.productComponent.createMany({
+        data: validatedCreateComponents.map((c) => ({
+          businessId,
+          parentProductId: created.id,
+          componentProductId: c.componentProductId,
+          quantity: c.quantity,
+        })),
+      });
+    }
+
+    return created;
+  }
+
   async create(dto: CreateProductDto, businessId: string, userId?: string) {
     this.logger.log(`[create] producto="${dto.name}" businessId=${businessId}`);
 

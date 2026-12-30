@@ -250,6 +250,8 @@ import { assertNotVariantParent } from '../products/variant.utils';
 
 import { BatchesService } from '../batches/batches.service';
 import { WarehousesService } from '../warehouses/warehouses.service';
+import { ProductsService } from '../products/products.service';
+import { ResolvedUserPermissionsContext } from '../../../common/utils/user-permissions.util';
 import { recalculateDependentParentsForComponents } from '../../../common/utils/service-combo.util';
 
 @Injectable()
@@ -264,13 +266,19 @@ export class PurchasesService {
     private readonly batchesService: BatchesService,
     private readonly sharedCatalogService: SharedCatalogService,
     private readonly warehousesService: WarehousesService,
+    private readonly productsService: ProductsService,
   ) {}
 
   async create(
     dto: CreatePurchaseDto,
     businessId: string,
     userId: string,
-    clientInfo?: { deviceId?: string; clientPlatform?: string },
+    clientInfo?: {
+      deviceId?: string;
+      clientPlatform?: string;
+      userRole?: UserRole;
+      userPermissions?: ResolvedUserPermissionsContext;
+    },
   ) {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException({
@@ -282,6 +290,112 @@ export class PurchasesService {
           message: 'La compra debe contener al menos un ítem.',
         },
       });
+    }
+
+    // 476a: Validar que cada línea tenga productId O newProduct (no ambos, no ninguno),
+    // permisos de creación en catálogo si hay productos nuevos, y duplicados entre líneas.
+    const hasNewProducts = dto.items.some((it) => Boolean(it.newProduct));
+    if (hasNewProducts) {
+      const perms = clientInfo?.userPermissions;
+      if (perms?.enabled) {
+        if (perms.effective.modules.catalog !== 'EDIT') {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'Forbidden',
+            code: 'CATALOG_CREATE_PERMISSION_REQUIRED',
+            message: 'No tenés permiso para crear productos en el catálogo.',
+          });
+        }
+      } else if (
+        clientInfo?.userRole &&
+        clientInfo.userRole !== UserRole.ENCARGADO &&
+        clientInfo.userRole !== UserRole.SUPERADMIN
+      ) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: 'Forbidden',
+          code: 'CATALOG_CREATE_PERMISSION_REQUIRED',
+          message: 'No tenés permiso para crear productos en el catálogo.',
+        });
+      }
+    }
+
+    const seenNewBarcodes = new Map<string, number>();
+    const seenNewSkus = new Map<string, number>();
+    for (let idx = 0; idx < dto.items.length; idx++) {
+      const item = dto.items[idx];
+      const lineNum = idx + 1;
+      const hasId = Boolean(item.productId && item.productId.trim());
+      const hasNew = Boolean(item.newProduct);
+      if (!hasId && !hasNew) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'PURCHASE_ITEM_PRODUCT_REQUIRED',
+          lineNumber: lineNum,
+          message: `Línea ${lineNum}: debés indicar un producto existente o los datos del producto nuevo.`,
+        });
+      }
+      if (hasId && hasNew) {
+        throw new BadRequestException({
+          statusCode: 400,
+          error: 'Bad Request',
+          code: 'PURCHASE_ITEM_PRODUCT_CONFLICT',
+          lineNumber: lineNum,
+          message: `Línea ${lineNum}: no podés enviar productId y newProduct al mismo tiempo.`,
+        });
+      }
+      if (hasNew && item.newProduct) {
+        const bc = item.newProduct.barcode ? String(item.newProduct.barcode).trim() : '';
+        if (bc) {
+          const prevLine = seenNewBarcodes.get(bc);
+          if (prevLine !== undefined) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'DUPLICATE_BARCODE_IN_PURCHASE',
+              lineNumber: lineNum,
+              duplicateOfLine: prevLine,
+              message: `Línea ${lineNum}: el código de barras "${bc}" está repetido con la línea ${prevLine}.`,
+            });
+          }
+          seenNewBarcodes.set(bc, lineNum);
+        }
+        const sku = item.newProduct.sku ? String(item.newProduct.sku).trim() : '';
+        if (sku) {
+          const prevLine = seenNewSkus.get(sku);
+          if (prevLine !== undefined) {
+            throw new ConflictException({
+              statusCode: 409,
+              error: 'Conflict',
+              code: 'DUPLICATE_SKU_IN_PURCHASE',
+              lineNumber: lineNum,
+              duplicateOfLine: prevLine,
+              message: `Línea ${lineNum}: el SKU "${sku}" está repetido con la línea ${prevLine}.`,
+            });
+          }
+          seenNewSkus.set(sku, lineNum);
+        }
+      }
+      if (Array.isArray(item.packagingLevels)) {
+        for (const lvl of item.packagingLevels) {
+          const lvlBc = lvl?.barcode ? String(lvl.barcode).trim() : '';
+          if (lvlBc) {
+            const prevLine = seenNewBarcodes.get(lvlBc);
+            if (prevLine !== undefined) {
+              throw new ConflictException({
+                statusCode: 409,
+                error: 'Conflict',
+                code: 'DUPLICATE_BARCODE_IN_PURCHASE',
+                lineNumber: lineNum,
+                duplicateOfLine: prevLine,
+                message: `Línea ${lineNum}: el código de barras "${lvlBc}" está repetido con la línea ${prevLine}.`,
+              });
+            }
+            seenNewBarcodes.set(lvlBc, lineNum);
+          }
+        }
+      }
     }
 
     const parsedPurchaseDate = parseAndValidateDateInRange(dto.purchaseDate, {
@@ -484,9 +598,47 @@ export class PurchasesService {
         select: { id: true, tracksBatches: true, autoUpdatePriceOnPurchase: true, defaultMarkupPct: true },
       });
 
+      // 476a: Crear los productos nuevos (con stock = 0) dentro de la misma transacción
+      const resolvedProductIds: string[] = new Array(dto.items.length);
+      const createdProductsInTx: Array<{
+        lineIndex: number;
+        id: string;
+        name: string;
+        sku: string | null;
+        barcode: string | null;
+        unit: string;
+      }> = [];
+
+      for (let itemIdx = 0; itemIdx < dto.items.length; itemIdx++) {
+        const item = dto.items[itemIdx];
+        if (item.newProduct) {
+          const createdProd = await this.productsService.createFromPurchaseInTx(
+            tx,
+            item.newProduct,
+            businessId,
+            {
+              lineNumber: itemIdx + 1,
+              defaultSupplierId: dto.supplierId || null,
+              defaultCost: Number(financials.items[itemIdx].effectiveUnitCostDec),
+            },
+          );
+          resolvedProductIds[itemIdx] = createdProd.id;
+          createdProductsInTx.push({
+            lineIndex: itemIdx,
+            id: createdProd.id,
+            name: createdProd.name,
+            sku: createdProd.sku ?? null,
+            barcode: createdProd.barcode ?? null,
+            unit: createdProd.unit || 'UND',
+          });
+        } else {
+          resolvedProductIds[itemIdx] = item.productId!.trim();
+        }
+      }
+
       // 468b: Bloquear todos los productos en orden ascendente antes de saldos de bodega
       const orderedPurchaseProdIds = Array.from(
-        new Set(dto.items.map((it) => it.productId).filter(Boolean)),
+        new Set(resolvedProductIds.filter(Boolean)),
       ).sort();
       if (orderedPurchaseProdIds.length > 0) {
         await tx.$executeRaw`
@@ -538,8 +690,9 @@ export class PurchasesService {
 
       for (let itemIdx = 0; itemIdx < dto.items.length; itemIdx++) {
         const item = dto.items[itemIdx];
+        const targetProductId = resolvedProductIds[itemIdx];
         const product = await tx.product.findFirst({
-          where: { id: item.productId, businessId },
+          where: { id: targetProductId, businessId },
         });
 
         if (!product) {
@@ -549,7 +702,7 @@ export class PurchasesService {
             code: 'PRODUCT_NOT_FOUND',
             message: {
               code: 'PRODUCT_NOT_FOUND',
-              message: `Producto con ID "${item.productId}" no encontrado.`,
+              message: `Producto con ID "${targetProductId}" no encontrado.`,
             },
           });
         }
@@ -1114,7 +1267,7 @@ export class PurchasesService {
 
       // 380a: Recalcular padres SERVICE/CHARGED y COMBO/SUM afectados por cambios de costo/precio en la compra
       const touchedProductIds = Array.from(
-        new Set(dto.items.map((it) => it.productId).filter((pid): pid is string => Boolean(pid))),
+        new Set(resolvedProductIds.filter((pid): pid is string => Boolean(pid))),
       );
       if (touchedProductIds.length > 0) {
         await recalculateDependentParentsForComponents(tx, businessId, touchedProductIds);
@@ -1345,15 +1498,41 @@ export class PurchasesService {
         },
       });
 
-      return { savedPurchase, savedPresentations, oldPresentationCostById };
+      return {
+        savedPurchase,
+        savedPresentations,
+        oldPresentationCostById,
+        createdProductsInTx,
+        resolvedProductIds,
+      };
     });
 
     const result = txOutput.savedPurchase;
     const savedPresentations = txOutput.savedPresentations;
     const oldPresentationCostById = txOutput.oldPresentationCostById;
+    const createdProducts = txOutput.createdProductsInTx;
+    const resolvedProductIds = txOutput.resolvedProductIds;
 
-    // 390c: Replicar presentaciones creadas/actualizadas al catálogo compartido tras el commit
+    // 476a + 390c: Replicar productos nuevos y presentaciones al catálogo compartido tras el commit
     const sharedCatalogWarnings: any[] = [];
+    if (createdProducts.length > 0) {
+      for (const cp of createdProducts) {
+        try {
+          const repProd = await this.sharedCatalogService.replicateProductCreate(
+            businessId,
+            cp.id,
+            { userId },
+          );
+          if (repProd.warnings.length > 0) {
+            sharedCatalogWarnings.push(...repProd.warnings);
+          }
+        } catch (repErr: any) {
+          this.logger.warn(
+            `[create] No se pudo replicar producto nuevo ${cp.id} al catálogo compartido: ${repErr?.message || repErr}`,
+          );
+        }
+      }
+    }
     if (savedPresentations.length > 0) {
       for (const sp of savedPresentations) {
         try {
@@ -1376,11 +1555,22 @@ export class PurchasesService {
     this.logger.log(`[create] Compra registrada: id=${result.id} factura=${trimmedInvoice} total=${calculatedTotalDec.toFixed(2)}`);
 
     // 386b + 390c: Calcular precios sugeridos por cambio de costo y presentaciones nuevas DESPUÉS del commit
+    const dtoWithResolvedIds: CreatePurchaseDto =
+      createdProducts.length > 0
+        ? {
+            ...dto,
+            items: dto.items.map((it, idx) => ({
+              ...it,
+              productId: resolvedProductIds[idx],
+            })),
+          }
+        : dto;
+
     let priceSuggestions: PurchasePriceSuggestions | undefined;
     try {
       priceSuggestions = await this.buildPurchasePriceSuggestions({
         purchase: result,
-        dto,
+        dto: dtoWithResolvedIds,
         businessId,
         oldPresentationCostById,
         createdPresentationIds: new Set(
@@ -1398,6 +1588,7 @@ export class PurchasesService {
     const formatted = this.formatPurchase(result);
     return {
       ...formatted,
+      ...(createdProducts.length > 0 ? { createdProducts } : {}),
       ...(duplicateInvoiceWarning ? { duplicateInvoiceWarning } : {}),
       ...(priceSuggestions ? { priceSuggestions } : {}),
       ...(savedPresentations.length > 0 ? { savedPresentations } : {}),
