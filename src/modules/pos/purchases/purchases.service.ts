@@ -3091,7 +3091,7 @@ export class PurchasesService {
         const purchaseWhRecord = purchaseWhId
           ? await tx.posWarehouse.findFirst({
               where: { id: purchaseWhId, businessId },
-              select: { id: true, name: true, isMain: true },
+              select: { id: true, name: true, isMain: true, isActive: true },
             })
           : null;
         const isSecondaryPurchaseWh = Boolean(purchaseWhRecord && !purchaseWhRecord.isMain);
@@ -3796,6 +3796,21 @@ export class PurchasesService {
         }
 
         if (isSecondaryPurchaseWh) {
+          // 468c: Si la corrección devolvería/agregaría existencia a una bodega desactivada, rechazar
+          if (purchaseWhRecord && !purchaseWhRecord.isActive) {
+            const wouldAddToInactiveWh = Array.from(nonBatchDeltaByProduct.values()).some(
+              (delta) => delta > 0,
+            );
+            if (wouldAddToInactiveWh) {
+              throw new UnprocessableEntityException({
+                statusCode: 422,
+                error: 'Unprocessable Entity',
+                code: 'WAREHOUSE_INACTIVE',
+                message: `Activá primero la bodega ${purchaseWhRecord.name}.`,
+              });
+            }
+          }
+
           for (const line of incomingLines) {
             this.warehousesService.assertProductEligibleForSecondaryWarehouse(line.product);
             if (line.isTracked) {

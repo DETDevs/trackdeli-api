@@ -1865,6 +1865,38 @@ export class ProductsService {
       }
     }
 
+    if (dto.isActive === false && product.isActive === true) {
+      // 468c: No desactivar producto (o padre de variantes) con existencia en otra bodega
+      const productIdsToCheck = product.isVariantParent
+        ? [
+            product.id,
+            ...(
+              await this.prisma.product.findMany({
+                where: { businessId, parentProductId: product.id },
+                select: { id: true },
+              })
+            ).map((v) => v.id),
+          ]
+        : [product.id];
+      const otherWhStock = await this.prisma.posWarehouseStock.findFirst({
+        where: {
+          businessId,
+          productId: { in: productIdsToCheck },
+          quantity: { gt: 0 },
+          warehouse: { isMain: false },
+        },
+        include: { warehouse: { select: { name: true } } },
+      });
+      if (otherWhStock) {
+        throw new ConflictException({
+          statusCode: 409,
+          error: 'Conflict',
+          code: 'PRODUCT_HAS_WAREHOUSE_STOCK',
+          message: `No podés desactivar el producto porque tiene existencia en "${otherWhStock.warehouse.name}". Traspasá primero a la bodega principal.`,
+        });
+      }
+    }
+
     if (dto.tracksBatches !== undefined) {
       if (dto.tracksBatches === true && !product.tracksBatches) {
         // 468b: No activar lotes si el producto tiene existencia en otra bodega

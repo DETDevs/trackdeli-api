@@ -1455,6 +1455,29 @@ export class SharedCatalogService {
             }
           }
 
+          // 468c: No cambiar a SERVICE en una sucursal si la réplica tiene existencia en bodegas secundarias
+          let effectivePeerType = source.type;
+          if (source.type === 'SERVICE' && peerProd.type !== 'SERVICE') {
+            const peerWhStock = await tx.posWarehouseStock.findFirst({
+              where: {
+                businessId: peer.id,
+                productId: peerProd.id,
+                quantity: { gt: 0 },
+                warehouse: { isMain: false },
+              },
+              include: { warehouse: { select: { name: true } } },
+            });
+            if (peerWhStock) {
+              effectivePeerType = peerProd.type;
+              warnings.push({
+                businessId: peer.id,
+                businessName: peer.name,
+                code: 'PRODUCT_HAS_WAREHOUSE_STOCK',
+                message: `No se cambió "${source.name}" a servicio en ${peer.name} porque tiene existencia en "${peerWhStock.warehouse.name}".`,
+              });
+            }
+          }
+
           const targetCategoryId = await this.ensurePeerCategoryId(tx, peer.id, source.category);
           const updateData: Prisma.ProductUncheckedUpdateInput = {
             name: source.name,
@@ -1465,7 +1488,7 @@ export class SharedCatalogService {
             imageUrl: source.imageUrl,
             unit: source.unit,
             baseUnitName: source.baseUnitName,
-            type: source.type,
+            type: effectivePeerType,
             sendToKitchen: source.sendToKitchen,
             taxIncluded: source.taxIncluded,
             taxable: source.taxable,
@@ -1820,6 +1843,28 @@ export class SharedCatalogService {
               componentProductId: peerComp.id,
               quantity: comp.quantity,
             });
+          }
+
+          if (peerRows.length > 0) {
+            // 468c: No convertir en receta si la réplica tiene existencia en bodegas secundarias
+            const peerWhStock = await tx.posWarehouseStock.findFirst({
+              where: {
+                businessId: peer.id,
+                productId: peerProd.id,
+                quantity: { gt: 0 },
+                warehouse: { isMain: false },
+              },
+              include: { warehouse: { select: { name: true } } },
+            });
+            if (peerWhStock) {
+              warnings.push({
+                businessId: peer.id,
+                businessName: peer.name,
+                code: 'PRODUCT_HAS_WAREHOUSE_STOCK',
+                message: `No se replicó la receta de "${source.name}" en ${peer.name} porque tiene existencia en "${peerWhStock.warehouse.name}".`,
+              });
+              return;
+            }
           }
 
           await tx.productComponent.deleteMany({

@@ -1397,6 +1397,24 @@ export class WarehousesService {
       const revFromWh = transfer.toWarehouse;
       const revToWh = transfer.fromWarehouse;
 
+      // 468c: No permitir que la existencia regrese a una bodega desactivada
+      if (!revToWh.isActive) {
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'WAREHOUSE_INACTIVE',
+          message: `Activá primero la bodega ${revToWh.name}.`,
+        });
+      }
+      if (!revFromWh.isActive) {
+        throw new UnprocessableEntityException({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          code: 'WAREHOUSE_INACTIVE',
+          message: `Activá primero la bodega ${revFromWh.name}.`,
+        });
+      }
+
       const uniqueProdIds = Array.from(
         new Set(transfer.items.map((it) => it.productId)),
       ).sort();

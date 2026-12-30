@@ -11482,19 +11482,6 @@ WHERE a."customerId" = c."id"
         `);
 
         await tx.$executeRawUnsafe(`
-          DO $$
-          BEGIN
-            IF NOT EXISTS (
-              SELECT 1 FROM pg_constraint WHERE conname = 'pos_stock_movements_warehouseId_fkey'
-            ) THEN
-              ALTER TABLE "pos_stock_movements"
-                ADD CONSTRAINT "pos_stock_movements_warehouseId_fkey"
-                FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE SET NULL ON UPDATE CASCADE;
-            END IF;
-          END $$;
-        `);
-
-        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_stock_movements_businessId_warehouseId_createdAt_idx"
             ON "pos_stock_movements"("businessId", "warehouseId", "createdAt");
         `);
@@ -11502,19 +11489,6 @@ WHERE a."customerId" = c."id"
         await tx.$executeRawUnsafe(`
           ALTER TABLE "pos_purchases"
             ADD COLUMN IF NOT EXISTS "warehouseId" TEXT;
-        `);
-
-        await tx.$executeRawUnsafe(`
-          DO $$
-          BEGIN
-            IF NOT EXISTS (
-              SELECT 1 FROM pg_constraint WHERE conname = 'pos_purchases_warehouseId_fkey'
-            ) THEN
-              ALTER TABLE "pos_purchases"
-                ADD CONSTRAINT "pos_purchases_warehouseId_fkey"
-                FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE SET NULL ON UPDATE CASCADE;
-            END IF;
-          END $$;
         `);
 
         await tx.$executeRawUnsafe(`
@@ -11528,22 +11502,60 @@ WHERE a."customerId" = c."id"
         `);
 
         await tx.$executeRawUnsafe(`
-          DO $$
-          BEGIN
-            IF NOT EXISTS (
-              SELECT 1 FROM pg_constraint WHERE conname = 'pos_inventory_adjustments_warehouseId_fkey'
-            ) THEN
-              ALTER TABLE "pos_inventory_adjustments"
-                ADD CONSTRAINT "pos_inventory_adjustments_warehouseId_fkey"
-                FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE SET NULL ON UPDATE CASCADE;
-            END IF;
-          END $$;
-        `);
-
-        await tx.$executeRawUnsafe(`
           CREATE INDEX IF NOT EXISTS "pos_inventory_adjustments_businessId_warehouseId_createdAt_idx"
             ON "pos_inventory_adjustments"("businessId", "warehouseId", "createdAt");
         `);
+
+        // 468c: Asegurar llaves foráneas a pos_warehouses con ON DELETE NO ACTION (sin duplicados).
+        // Si existía una llave vieja con ON DELETE SET NULL (confdeltype = 'n'), se reemplaza por NO ACTION ('a').
+        const warehouseFkSpecs = [
+          {
+            table: 'pos_stock_movements',
+            constraint: 'pos_stock_movements_warehouseId_fkey',
+          },
+          {
+            table: 'pos_purchases',
+            constraint: 'pos_purchases_warehouseId_fkey',
+          },
+          {
+            table: 'pos_inventory_adjustments',
+            constraint: 'pos_inventory_adjustments_warehouseId_fkey',
+          },
+        ];
+
+        for (const spec of warehouseFkSpecs) {
+          const existingFks = await tx.$queryRawUnsafe<
+            Array<{ conname: string; confdeltype: string }>
+          >(
+            `SELECT c.conname, c.confdeltype::text AS confdeltype
+             FROM pg_constraint c
+             JOIN pg_class rel ON rel.oid = c.conrelid
+             JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+             JOIN pg_attribute att ON att.attrelid = rel.oid AND att.attnum = ANY(c.conkey)
+             WHERE nsp.nspname = 'public'
+               AND rel.relname = $1
+               AND c.contype = 'f'
+               AND att.attname = 'warehouseId'`,
+            spec.table,
+          );
+
+          let hasValidNoActionFk = false;
+          for (const fk of existingFks) {
+            if (fk.conname === spec.constraint && fk.confdeltype === 'a') {
+              hasValidNoActionFk = true;
+            } else {
+              await tx.$executeRawUnsafe(
+                `ALTER TABLE "${spec.table}" DROP CONSTRAINT IF EXISTS "${fk.conname}";`,
+              );
+            }
+          }
+
+          if (!hasValidNoActionFk) {
+            await tx.$executeRawUnsafe(
+              `ALTER TABLE "${spec.table}" ADD CONSTRAINT "${spec.constraint}" FOREIGN KEY ("warehouseId") REFERENCES "pos_warehouses"("id") ON DELETE NO ACTION ON UPDATE CASCADE;`,
+            );
+          }
+        }
 
         this.logger.log(
           '[PrismaService] ✓ 468b - Tablas de bodegas, saldos, traspasos y columnas warehouseId sincronizadas.',

@@ -543,7 +543,7 @@ export class ProductsImportService {
       this.getTargets(businessId, { includeHidden: true }),
       this.prisma.business.findUnique({
         where: { id: businessId },
-        select: { id: true, wholesaleEnabled: true, tracksBatches: true, useListPrice: true, industry: { select: { code: true } } },
+        select: { id: true, wholesaleEnabled: true, tracksBatches: true, useListPrice: true, warehousesEnabled: true, industry: { select: { code: true } } },
       }),
     ]);
     const targetMap = new Map(targets.map(t => [t.id, t]));
@@ -578,11 +578,38 @@ export class ProductsImportService {
     const productBySku = new Map<string, any>();
     const productByName = new Map<string, any>();
     const productByBarcode = new Map<string, any>();
+    const variantParentById = new Map<string, string>();
     for (const p of existingProducts) {
       if (p.sku) productBySku.set(this.normalizeStr(p.sku), p);
       productByName.set(this.normalizeStr(p.name), p);
       if (p.barcode && String(p.barcode).trim()) {
         productByBarcode.set(String(p.barcode).trim(), p);
+      }
+      if (p.parentProductId) {
+        variantParentById.set(p.id, p.parentProductId);
+      }
+    }
+
+    // 468c: Mapa de existencias en bodegas secundarias para impedir activar lotes, quitar trackStock o desactivar
+    const otherWhStockByProduct = new Map<string, number>();
+    const parentWithVariantWhStock = new Set<string>();
+    if ((business as any)?.warehousesEnabled) {
+      const secStocks = await this.prisma.posWarehouseStock.groupBy({
+        by: ['productId'],
+        where: {
+          businessId,
+          quantity: { gt: 0 },
+          warehouse: { isMain: false },
+        },
+        _sum: { quantity: true },
+      });
+      for (const s of secStocks) {
+        const qty = Math.round(Number(s._sum.quantity || 0) * 1000) / 1000;
+        if (qty > 0) {
+          otherWhStockByProduct.set(s.productId, qty);
+          const parentId = variantParentById.get(s.productId);
+          if (parentId) parentWithVariantWhStock.add(parentId);
+        }
       }
     }
 
@@ -1100,6 +1127,53 @@ export class ProductsImportService {
             column: 'lotNumber',
             message: 'Producto con existencias sin lote especificado: se asignará al lote INICIAL.',
           });
+        }
+      }
+
+      // 468c: Proteger productos con existencia en bodegas secundarias contra activar lotes, quitar control de inventario o desactivar
+      if (existing && (business as any)?.warehousesEnabled) {
+        const otherWhQty = otherWhStockByProduct.get(existing.id) || 0;
+        if (otherWhQty > 0) {
+          if (payload.core.tracksBatches === true && !existing.tracksBatches) {
+            result.errors.push({
+              row: rowNum,
+              column: 'lotNumber',
+              message: `No podés activar control de lotes en '${existing.name}' porque tiene ${otherWhQty} unidades en otras bodegas. Traspasá primero a la bodega principal.`,
+            });
+            continue;
+          }
+          if (
+            payload.core.trackStock === false ||
+            (payload.core.type && String(payload.core.type).trim().toUpperCase() === 'SERVICE')
+          ) {
+            result.errors.push({
+              row: rowNum,
+              column: 'trackStock',
+              message: `No podés quitar el control de inventario en '${existing.name}' porque tiene ${otherWhQty} unidades en otras bodegas. Traspasá primero a la bodega principal.`,
+            });
+            continue;
+          }
+          if (payload.core.isActive === false && existing.isActive === true) {
+            result.errors.push({
+              row: rowNum,
+              column: 'isActive',
+              message: `No podés desactivar '${existing.name}' porque tiene ${otherWhQty} unidades en otras bodegas. Traspasá primero a la bodega principal.`,
+            });
+            continue;
+          }
+        }
+        if (
+          existing.isVariantParent &&
+          parentWithVariantWhStock.has(existing.id) &&
+          payload.core.isActive === false &&
+          existing.isActive === true
+        ) {
+          result.errors.push({
+            row: rowNum,
+            column: 'isActive',
+            message: `No podés desactivar '${existing.name}' porque alguna de sus variantes tiene existencia en otras bodegas. Traspasá primero a la bodega principal.`,
+          });
+          continue;
         }
       }
 

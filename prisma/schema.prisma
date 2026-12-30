@@ -2094,7 +2094,7 @@ model Purchase {
   businessId    String
   business      Business       @relation(fields: [businessId], references: [id])
   warehouseId   String?
-  warehouse     PosWarehouse?  @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  warehouse     PosWarehouse?  @relation(fields: [warehouseId], references: [id], onDelete: NoAction)
   supplierId    String?
   supplier      Supplier?      @relation(fields: [supplierId], references: [id])
   invoiceNumber String?        @db.VarChar(100)
@@ -2305,7 +2305,7 @@ model InventoryAdjustment {
   businessId  String
   business    Business                @relation(fields: [businessId], references: [id])
   warehouseId String?
-  warehouse   PosWarehouse?           @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  warehouse   PosWarehouse?           @relation(fields: [warehouseId], references: [id], onDelete: NoAction)
   productId   String
   product     Product                 @relation(fields: [productId], references: [id])
   type        InventoryAdjustmentType
@@ -2343,7 +2343,7 @@ model StockMovement {
   batchId     String?
   batch       ProductBatch?     @relation(fields: [batchId], references: [id], onDelete: SetNull)
   warehouseId String?
-  warehouse   PosWarehouse?     @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  warehouse   PosWarehouse?     @relation(fields: [warehouseId], references: [id], onDelete: NoAction)
 
   createdAt   DateTime          @default(now())
 

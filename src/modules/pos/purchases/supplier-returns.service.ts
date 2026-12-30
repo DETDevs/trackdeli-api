@@ -1354,7 +1354,7 @@ export class SupplierReturnsService {
             select: {
               id: true,
               warehouseId: true,
-              warehouse: { select: { id: true, name: true, isMain: true } },
+              warehouse: { select: { id: true, name: true, isMain: true, isActive: true } },
             },
           },
           items: { include: { product: true } },
@@ -1515,6 +1515,21 @@ export class SupplierReturnsService {
         sr.purchase?.warehouse && !sr.purchase.warehouse.isMain
           ? sr.purchase.warehouse
           : null;
+
+      // 468c: No devolver existencia a una bodega desactivada al anular la devolución
+      if (voidReturnWh && !voidReturnWh.isActive) {
+        const hasTrackedReturnQty = sr.items.some(
+          (item) => item.product?.trackStock && round3(Number(item.baseQuantity)) > 0,
+        );
+        if (hasTrackedReturnQty) {
+          throw new UnprocessableEntityException({
+            statusCode: 422,
+            error: 'Unprocessable Entity',
+            code: 'WAREHOUSE_INACTIVE',
+            message: `Activá primero la bodega ${voidReturnWh.name}.`,
+          });
+        }
+      }
       const lockedVoidReturnWhStocks = voidReturnWh
         ? await this.warehousesService.ensureAndLockWarehouseStocksInTx(
             tx,
