@@ -383,6 +383,12 @@ export function sanitizeDescriptionForPackaging(
     ' ',
   );
 
+  // 8b. 477a: Separar medidas pegadas al conteo de piezas/unidades (ej. "112GR30PZ", "500ML24PZ", "12OZ36PZS")
+  s = s.replace(
+    /(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:mg|mcg|grs?|gr|g|kgs?|kg|lbs?|lb|oz|onzas?|ml|cc|lts?|lt|litros?|l|gal|mm|cm)(?=\d+\s*(?:pzs?|pzas?|piezas?|pcs|unds?|unids?|unidades?)(?![a-z0-9]))/gi,
+    ' ',
+  );
+
   // 9. Códigos de modelo alfanuméricos (KY715R, E27, T8, IP65, CR2032, WD40, 10W30, 6203-2RS)
   //    conservando tokens legítimos de empaque (x100, 4x10, 100tab, 30caps, 100und, 6pcs)
   s = s
@@ -654,10 +660,10 @@ export function parsePackagingFromText(
     }
   }
 
-  // 5. Patrón de 2 niveles por conteo explícito con sustantivo de unidad: "100 TAB", "30 CAPS", "(100UND)", "50 PCS"
+  // 5. Patrón de 2 niveles por conteo explícito con sustantivo de unidad: "100 TAB", "30 CAPS", "(100UND)", "50 PCS", "24PZ", "36 PZ"
   //    (los conteos "JUEGO/SET/KIT ... N PCS/PZS/PIEZAS" ya fueron eliminados en descForPack)
   const countUnitRe =
-    /(?:^|[^a-z0-9/])(\d{1,5})\s*(tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|sobres?|pcs|pzas?|piezas?|unds?|unids?|unidades?)(?![a-z0-9/])/i;
+    /(?:^|[^a-z0-9/])(\d{1,5})\s*(tabs?|tabletas?|caps?|capsulas?|comp(?:rimidos?)?|pastillas?|grageas?|ampollas?|sobres?|pcs|pzs?|pzas?|piezas?|unds?|unids?|unidades?)(?![a-z0-9/])/i;
   const mCount = descForPack.match(countUnitRe);
   if (mCount) {
     const qty = Number(mCount[1]);
@@ -722,6 +728,84 @@ export function parsePackagingFromText(
     hasOuterUnitCue: false,
     sourceKind: 'NONE',
   };
+}
+
+/**
+ * 477a — Detecta unidades por caja sugeridas a partir del nombre del producto
+ * (ej. "24PZ", "36 PZ", "112GR30PZ", "CAJA X 24") sin alterar cantidad ni costo.
+ * No confunde con gramos, onzas, litros, fracciones ("1/2 LT"), promos ("2X1") ni sets/juegos.
+ */
+export function extractUnitsPerBoxSuggested(
+  description?: string | null,
+  unitText?: string | null,
+): number | null {
+  if (!description) return null;
+
+  const raw = stripPackagingDiacritics(description)
+    .toLowerCase()
+    .replace(/[“”″]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw) return null;
+
+  const hasSetKit = SET_KIT_CUE_RE.test(raw);
+  const hasExplicitBox =
+    EXPLICIT_OUTER_CONTAINER_RE.test(raw) ||
+    (unitText ? EXPLICIT_OUTER_CONTAINER_RE.test(stripPackagingDiacritics(unitText)) : false);
+
+  // Si es JUEGO/SET/KIT sin mención explícita de caja/display, "6 PCS" es el contenido del juego, no una caja
+  if (hasSetKit && !hasExplicitBox) {
+    return null;
+  }
+
+  // 1. Quitar promociones tipo "2X1", "3X2", "4X3"
+  let cleaned = raw.replace(/\b([2-9])\s*[x×]\s*([1-8])\b/gi, (m, a, b) =>
+    Number(b) < Number(a) ? ' ' : m,
+  );
+
+  // 2. Quitar fracciones (ej. "1/2 LT", "3/4") y rangos (ej. "3-16MM", "M3-M10")
+  cleaned = cleaned
+    .replace(/\b\d+\s*\/\s*\d+\b/g, ' ')
+    .replace(/\b[a-z]?\d+(?:[.,]\d+)?\s*-\s*[a-z]?\d+(?:[.,]\d+)?(?:\s*[a-z]{1,4})?\b/gi, ' ');
+
+  // 3. Quitar medidas de peso/volumen/longitud/electricidad, incluso si vienen pegadas al conteo
+  //    (ej. "112GR30PZ" -> " 30PZ", "500ML24PZ" -> " 24PZ", "12 OZ" -> " ", "1/2 LT" -> " ")
+  cleaned = cleaned.replace(
+    /(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:mcg|mg|grs?|gr|kgs?|kg|kilos?|lbs?|lb|libras?|onzas?|oz|ml|cc|litros?|lts?|lt|galones?|gal|mm|cm|metros?|mts?|mt|pulgadas?|pulg|plg|watts?|volts?|amps?)(?![a-z])/gi,
+    ' ',
+  );
+  // Unidades de 1 letra (g, l, m, w, v, a) cuando NO van pegadas a otra letra
+  cleaned = cleaned.replace(
+    /(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:g|l|m|w|v|a)(?![a-z])/gi,
+    ' ',
+  );
+
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+
+  // 4. Conteo explícito de piezas: "24PZ", "36 PZ", "30PZS", "24 PZA", "12 PZAS", "24 PIEZAS", "24 PCS"
+  const pzMatch = cleaned.match(
+    /(?<![a-z0-9/])(\d{1,4})\s*(?:pzs?|pzas?|piezas?|pcs)(?![a-z0-9/])/i,
+  );
+  if (pzMatch) {
+    const qty = Number(pzMatch[1]);
+    if (Number.isInteger(qty) && qty >= 2 && qty <= 1000) {
+      return qty;
+    }
+  }
+
+  // 5. Envase explícito + cantidad: "CAJA X 24", "CJA 30", "CAJA DE 24", "BOX 12", "X24 UND"
+  const boxMatch = cleaned.match(
+    /(?:\b(?:cajas?|cja|cj|caj|box|display|disp|fardos?|fdo|paquetes?|paq|pqt)\s*(?:x|×|de|con)?\s*(\d{1,4})(?:\s*(?:unds?|unids?|unidades?|pzs?|pzas?|piezas?|pcs))?|\b[x×]\s*(\d{1,4})\s*(?:unds?|unids?|unidades?|pzs?|pzas?|piezas?|pcs))(?![a-z0-9/])/i,
+  );
+  if (boxMatch) {
+    const qty = Number(boxMatch[1] || boxMatch[2]);
+    if (Number.isInteger(qty) && qty >= 2 && qty <= 1000) {
+      return qty;
+    }
+  }
+
+  return null;
 }
 
 /**

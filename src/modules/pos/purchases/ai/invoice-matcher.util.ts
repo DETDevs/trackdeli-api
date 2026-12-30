@@ -4,6 +4,7 @@ import {
   RawDetectedPackaging,
 } from './invoice-reader.interface';
 import {
+  extractUnitsPerBoxSuggested,
   normalizeStoredPackagingLevels,
   PackagingAlert,
   PackagingMemoryEntry,
@@ -11,6 +12,10 @@ import {
   resolvePackagingProposalAndAlert,
   StoredPackagingLevel,
 } from './invoice-packaging.util';
+import {
+  InvoiceBarcodeCheck,
+  validateInvoiceBarcode,
+} from './invoice-barcode.util';
 import { InvoiceLineCheck } from './invoice-line-check.util';
 import { distributeAmountLargestRemainder } from '../purchase-financials.util';
 
@@ -97,7 +102,9 @@ export type InvoiceLineReviewAlertCode =
   | 'MEASURE_MISMATCH'
   | 'UNIT_MISMATCH'
   | 'NAME_VERY_DIFFERENT'
-  | 'COST_CHANGE_HIGH';
+  | 'COST_CHANGE_HIGH'
+  | 'BARCODE_CHECK_DIGIT_INVALID'
+  | 'LINE_TOTAL_MISMATCH';
 
 export interface InvoiceLineReviewAlert {
   code: InvoiceLineReviewAlertCode;
@@ -191,6 +198,12 @@ export interface MatchedInvoiceLine {
   packagingAlert: PackagingAlert;
   /** 392a: Revisión por línea (importe impreso vs calculado y outlier contra último costo base) */
   lineCheck?: InvoiceLineCheck;
+  /** 477a: Validación GS1 del código de barras leído (EAN-8, UPC-A 12, EAN-13) */
+  barcodeCheck?: InvoiceBarcodeCheck;
+  /** 477a: true cuando el dígito de control del código de barras no coincide ("código por revisar") */
+  barcodeNeedsReview?: boolean;
+  /** 477a: Unidades por caja sugeridas detectadas en el nombre (sin alterar cantidad ni costo) */
+  unitsPerBoxSuggested?: number | null;
 }
 
 export interface MatchInvoiceLinesResult {
@@ -2368,6 +2381,10 @@ export function matchInvoiceLinesWithCatalog(params: {
     const cost = lineCosts[index];
     const normSupplierCode = normalizeSupplierCode(line.supplierCode);
     const normBarcode = line.barcode?.trim().toUpperCase() || null;
+    const barcodeCheck = validateInvoiceBarcode(line.barcode);
+    const barcodeNeedsReview = barcodeCheck.needsReview;
+    const supplierCodeBarcodeCheck = validateInvoiceBarcode(line.supplierCode);
+    const unitsPerBoxSuggested = extractUnitsPerBoxSuggested(line.description, line.unit);
     const rawDesc = line.description || '';
     const descMeasures = extractMeasures(rawDesc);
 
@@ -2431,11 +2448,12 @@ export function matchInvoiceLinesWithCatalog(params: {
       }
     }
 
-    // 2. Código de barras idéntico (presentación o producto; funciona incluso sin proveedor, pero respeta medida C.4)
+    // 2. Código de barras válido e idéntico (477a: si el dígito de control falla, NO emparejar por ese código)
     if (!matchedProduct) {
-      const barcodeCandidates = [normBarcode, normSupplierCode].filter(
-        (v): v is string => Boolean(v),
-      );
+      const barcodeCandidates = [
+        !barcodeNeedsReview ? normBarcode : null,
+        !supplierCodeBarcodeCheck.needsReview ? normSupplierCode : null,
+      ].filter((v): v is string => Boolean(v));
       for (const bc of barcodeCandidates) {
         const hitPres = barcodeToPres.get(bc);
         if (hitPres) {
@@ -2474,12 +2492,42 @@ export function matchInvoiceLinesWithCatalog(params: {
       }
     }
 
-    // 3. Código interno o SKU (presentación o producto; en supplierScoped solo si hay proveedor y pertenece a él)
+    // 3. Código interno o SKU (presentación o producto)
+    //    477a: si el código de barras no cuadra pero el código del proveedor coincide con un SKU,
+    //    proponer el producto existente (SUGGESTED) para confirmación en pantalla.
+    let proposedBySkuWithInvalidBarcode = false;
+    if (!matchedProduct && barcodeNeedsReview && normSupplierCode) {
+      const skuHitPres = skuToPres.get(normSupplierCode);
+      const skuHitProd = skuHitPres ? skuHitPres.product : skuToProd.get(normSupplierCode) || null;
+      if (skuHitProd) {
+        const conflictDetail = checkMeasureConflictForAutoMatch(skuHitProd);
+        if (!conflictDetail) {
+          matchStatus = 'SUGGESTED';
+          matchSource = 'SKU';
+          proposedBySkuWithInvalidBarcode = true;
+          candidates = [
+            {
+              productId: skuHitProd.id,
+              name: skuHitProd.name,
+              sku: skuHitProd.sku,
+              barcode: skuHitProd.barcode,
+              score: 0.99,
+              measureCheck: 'OK',
+              note: 'Coincide el SKU; revisá el código de barras leído',
+              quickConfirmAllowed: true,
+              matchReason: 'Coincide el SKU del producto (código de barras por revisar)',
+            },
+          ];
+        }
+      }
+    }
+
     const allowSkuAutoMatch = !supplierScoped || Boolean(effectiveSupplierId);
-    if (!matchedProduct && allowSkuAutoMatch) {
-      const skuCandidates = [normSupplierCode, normBarcode].filter(
-        (v): v is string => Boolean(v),
-      );
+    if (!matchedProduct && !proposedBySkuWithInvalidBarcode && allowSkuAutoMatch) {
+      const skuCandidates = [
+        normSupplierCode,
+        !barcodeNeedsReview ? normBarcode : null,
+      ].filter((v): v is string => Boolean(v));
       for (const sk of skuCandidates) {
         const hitPres = skuToPres.get(sk);
         if (hitPres) {
@@ -2544,6 +2592,7 @@ export function matchInvoiceLinesWithCatalog(params: {
     // Decisión 7: con supplierScoped=true y sin proveedor elegido, NO sugerir por nombre.
     const shouldRunNameSuggestions =
       !matchedProduct &&
+      !proposedBySkuWithInvalidBarcode &&
       indexedProducts.length > 0 &&
       (!supplierScoped || Boolean(effectiveSupplierId));
 
@@ -2857,6 +2906,18 @@ export function matchInvoiceLinesWithCatalog(params: {
       currencySymbol: currencySymbol ?? 'C$',
     });
 
+    if (barcodeNeedsReview) {
+      reviewAlerts.unshift({
+        code: 'BARCODE_CHECK_DIGIT_INVALID',
+        severity: 'WARNING',
+        message: barcodeCheck.message || 'Código por revisar: el dígito de control no coincide.',
+        details: {
+          barcode: line.barcode,
+          format: barcodeCheck.format,
+        },
+      });
+    }
+
     // Decisión 8: sin proveedor primero, luego otro proveedor
     const otherSuppliersCandidates = [
       ...noSupplierCandidates,
@@ -2868,6 +2929,9 @@ export function matchInvoiceLinesWithCatalog(params: {
       lineNumber: index + 1,
       supplierCode: line.supplierCode,
       barcode: line.barcode,
+      barcodeCheck,
+      barcodeNeedsReview,
+      unitsPerBoxSuggested,
       description: line.description,
       quantity: line.quantity,
       unit: line.unit,
