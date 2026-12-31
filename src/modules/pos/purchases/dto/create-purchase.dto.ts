@@ -22,6 +22,7 @@ import {
   IsValidDateInRange,
   ValidatePurchaseItemsExpiry,
 } from '../../../../common/utils/expiry-date.util';
+import { CreateProductDto } from '../../products/dto/create-product.dto';
 
 export class PackagingLevelInputDto {
   @SanitizeText()
@@ -63,8 +64,16 @@ export class PackagingLevelInputDto {
 }
 
 export class PurchaseItemDto {
-  @IsString()
-  productId: string;
+  @ValidateIf((o) => !o.newProduct)
+  @IsString({ message: 'Indicá el producto existente (productId) o los datos del producto nuevo (newProduct).' })
+  @IsNotEmpty({ message: 'Indicá el producto existente (productId) o los datos del producto nuevo (newProduct).' })
+  productId?: string;
+
+  /** 476a: Producto nuevo a crear atómicamente al confirmar la compra (con stock inicial 0) */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => CreateProductDto)
+  newProduct?: CreateProductDto;
 
   @IsOptional()
   @IsString()

@@ -611,8 +611,25 @@ export class InvoiceScanService {
         lastBaseUnitCost: l.packagingProposal?.lastBaseUnitCost ?? null,
         currencySymbol,
       });
+      const reviewAlerts = Array.isArray(l.reviewAlerts) ? [...l.reviewAlerts] : [];
+      if (
+        lineCheck.status === 'LINE_TOTAL_MISMATCH' &&
+        lineCheck.message &&
+        !reviewAlerts.some((a) => a.code === 'LINE_TOTAL_MISMATCH')
+      ) {
+        reviewAlerts.push({
+          code: 'LINE_TOTAL_MISMATCH',
+          severity: 'WARNING',
+          message: lineCheck.message,
+          details: {
+            expected: lineCheck.expected,
+            computed: lineCheck.computed,
+          },
+        });
+      }
       return {
         ...l,
+        reviewAlerts,
         lineCheck,
       };
     });
@@ -667,6 +684,17 @@ export class InvoiceScanService {
     if (catalogTruncated) {
       warningsSet.add(
         `El catálogo supera los ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')} productos activos; las sugerencias por nombre se evaluaron sobre los primeros ${INVOICE_MATCH_MAX_PRODUCTS.toLocaleString('es-NI')}.`,
+      );
+    }
+
+    const invalidBarcodeLines = linesWithChecks
+      .filter((l) => l.barcodeNeedsReview)
+      .map((l) => l.lineNumber);
+    if (invalidBarcodeLines.length > 0) {
+      warningsSet.add(
+        invalidBarcodeLines.length === 1
+          ? `La línea ${invalidBarcodeLines[0]} tiene un código de barras por revisar (el dígito de control no coincide).`
+          : `Las líneas ${invalidBarcodeLines.join(', ')} tienen códigos de barras por revisar (el dígito de control no coincide).`,
       );
     }
 
@@ -826,17 +854,61 @@ export class InvoiceScanService {
       currencySymbol,
     });
 
-    // Preservar lineNumber enviado por el cliente si vino explícito
-    const normalizedLines = lines.map((l, idx) => ({
-      ...l,
-      lineNumber: dto.lines[idx]?.lineNumber ?? l.lineNumber,
-    }));
+    // Preservar lineNumber enviado por el cliente si vino explícito y evaluar lineCheck (477a)
+    const normalizedLines = lines.map((l, idx) => {
+      const lineNumber = dto.lines[idx]?.lineNumber ?? l.lineNumber;
+      const effectiveFactor =
+        l.packagingProposal?.conversionFactor ?? l.conversionFactor ?? 1;
+      const lineCheck = checkInvoiceLine({
+        quantity: l.quantity,
+        unitCost: l.unitCost,
+        unitCostWithoutTax: dto.lines[idx]?.unitCostWithoutTax ?? null,
+        lineTotal: l.lineTotal,
+        conversionFactor: effectiveFactor,
+        lastBaseUnitCost: l.packagingProposal?.lastBaseUnitCost ?? null,
+        currencySymbol,
+      });
+      const reviewAlerts = Array.isArray(l.reviewAlerts) ? [...l.reviewAlerts] : [];
+      if (
+        lineCheck.status === 'LINE_TOTAL_MISMATCH' &&
+        lineCheck.message &&
+        !reviewAlerts.some((a) => a.code === 'LINE_TOTAL_MISMATCH')
+      ) {
+        reviewAlerts.push({
+          code: 'LINE_TOTAL_MISMATCH',
+          severity: 'WARNING',
+          message: lineCheck.message,
+          details: {
+            expected: lineCheck.expected,
+            computed: lineCheck.computed,
+          },
+        });
+      }
+      return {
+        ...l,
+        lineNumber,
+        reviewAlerts,
+        lineCheck,
+      };
+    });
+
+    const warningsSet = new Set<string>(warnings);
+    const invalidBarcodeLines = normalizedLines
+      .filter((l) => l.barcodeNeedsReview)
+      .map((l) => l.lineNumber);
+    if (invalidBarcodeLines.length > 0) {
+      warningsSet.add(
+        invalidBarcodeLines.length === 1
+          ? `La línea ${invalidBarcodeLines[0]} tiene un código de barras por revisar (el dígito de control no coincide).`
+          : `Las líneas ${invalidBarcodeLines.join(', ')} tienen códigos de barras por revisar (el dígito de control no coincide).`,
+      );
+    }
 
     return {
       matchedSupplier,
       duplicateInvoiceWarning: duplicateInvoice,
       lines: normalizedLines,
-      warnings,
+      warnings: Array.from(warningsSet),
     };
   }
 

@@ -9,6 +9,7 @@ import {
   Post,
   Put,
   Query,
+  Req,
   UploadedFiles,
   UseGuards,
   UseInterceptors,
@@ -146,6 +147,7 @@ export class PurchasesController {
   create(
     @Body() dto: CreatePurchaseDto,
     @CurrentUser() user: JwtPayload,
+    @Req() req?: any,
     @Query('businessId') qBid?: string,
     @Headers('x-device-id') deviceId?: string,
     @Headers('x-client-platform') clientPlatform?: string,
@@ -153,6 +155,8 @@ export class PurchasesController {
     return this.service.create(dto, resolveBusinessId(user, qBid), user.sub, {
       deviceId,
       clientPlatform,
+      userRole: user?.role,
+      userPermissions: req?.userPermissions,
     });
   }
 

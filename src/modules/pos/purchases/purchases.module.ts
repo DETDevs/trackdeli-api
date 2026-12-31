@@ -11,6 +11,7 @@ import { BusinessProductsModule } from '../../business-products/business-product
 import { BatchesModule } from '../batches/batches.module';
 import { SharedCatalogModule } from '../shared-catalog/shared-catalog.module';
 import { WarehousesModule } from '../warehouses/warehouses.module';
+import { ProductsModule } from '../products/products.module';
 import { InvoiceScanService } from './ai/invoice-scan.service';
 import { GeminiInvoiceReader } from './ai/gemini-invoice.reader';
 import { ClaudeInvoiceReader } from './ai/claude-invoice.reader';
@@ -25,6 +26,7 @@ import { ClaudeInvoiceReader } from './ai/claude-invoice.reader';
     BatchesModule,
     SharedCatalogModule,
     WarehousesModule,
+    ProductsModule,
   ],
   controllers: [PurchasesController, SupplierReturnsController],
   providers: [
