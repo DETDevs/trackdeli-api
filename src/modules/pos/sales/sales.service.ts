@@ -70,19 +70,38 @@ export class SalesService {
   ) {
     if (!sale) return null;
     const hideCost = !canUserViewCosts(userPermissions, userRole);
-    const totalNum =
+    const totalDec =
       sale.total != null
-        ? Number(new Prisma.Decimal(sale.total.toString()).toDecimalPlaces(2))
-        : 0;
+        ? new Prisma.Decimal(sale.total.toString()).toDecimalPlaces(2)
+        : new Prisma.Decimal(0);
+    const totalNum = Number(totalDec);
     const formattedReturns = (sale.returns || []).map((r: any) => ({
       ...r,
       refundAmount: r.refundAmount != null ? Number(new Prisma.Decimal(r.refundAmount.toString()).toDecimalPlaces(2)) : 0,
       taxRefunded: r.taxRefunded != null ? Number(new Prisma.Decimal(r.taxRefunded.toString()).toDecimalPlaces(2)) : 0,
     }));
-    const refundTotal = Number(
-      formattedReturns.reduce((acc: number, r: any) => acc + Number(r.refundAmount || 0), 0).toFixed(2),
+    const returnedDec = formattedReturns
+      .reduce(
+        (acc: Prisma.Decimal, r: any) =>
+          acc.plus(new Prisma.Decimal((r.refundAmount ?? 0).toString()).toDecimalPlaces(2)),
+        new Prisma.Decimal(0),
+      )
+      .toDecimalPlaces(2);
+    const refundTotal = Number(returnedDec);
+    const returnedTotal = refundTotal;
+    const netTotal = Number(
+      Prisma.Decimal.max(0, totalDec.minus(returnedDec)).toDecimalPlaces(2),
     );
-    const netTotal = Math.max(0, Number((totalNum - refundTotal).toFixed(2)));
+    const returnStatus: 'none' | 'partial' | 'full' =
+      sale.status === 'RETURNED' || sale.status === 'REFUNDED'
+        ? 'full'
+        : sale.status === 'PARTIALLY_RETURNED'
+          ? 'partial'
+          : returnedDec.gt(0)
+            ? returnedDec.gte(totalDec)
+              ? 'full'
+              : 'partial'
+            : 'none';
     const formattedItems = (sale.items || []).map((i: any) => {
       const returnedQtyNum =
         i.returnedQty != null
@@ -132,9 +151,21 @@ export class SalesService {
     });
     const promoDiscountTotal = Number(
       formattedItems
-        .reduce((acc: number, it: any) => acc + Number(it.promoDiscount || 0), 0)
-        .toFixed(2),
+        .reduce(
+          (acc: Prisma.Decimal, it: any) =>
+            acc.plus(new Prisma.Decimal((it.promoDiscount ?? 0).toString()).toDecimalPlaces(2)),
+          new Prisma.Decimal(0),
+        )
+        .toDecimalPlaces(2),
     );
+    const itemsCount = round3(
+      formattedItems.reduce((acc: number, it: any) => acc + Number(it.quantity || 0), 0),
+    );
+    const hasPromotion =
+      promoDiscountTotal > 0 ||
+      formattedItems.some(
+        (it: any) => Boolean(it.promotionId) || Number(it.promoDiscount || 0) > 0,
+      );
     return {
       ...sale,
       sellerId: sale.sellerId || null,
@@ -142,7 +173,11 @@ export class SalesService {
       sellerChangedAt: sale.sellerChangedAt ?? null,
       cashierName: sale.cashier?.name || null,
       refundTotal,
+      returnedTotal,
+      returnStatus,
       netTotal,
+      itemsCount,
+      hasPromotion,
       promoDiscountTotal,
       subtotal: sale.subtotal != null ? Number(new Prisma.Decimal(sale.subtotal.toString()).toDecimalPlaces(2)) : 0,
       total: totalNum,
@@ -3235,86 +3270,382 @@ export class SalesService {
       limit?: number;
       pedidosYaPaymentMode?: string;
       pedidosYaSettlementStatus?: string;
+      sortBy?: string;
+      sortDir?: string;
+      minTotal?: string | number;
+      maxTotal?: string | number;
+      hasPromotion?: string | boolean;
+      includeSummary?: string | boolean;
     },
     userRole?: string,
     userPermissions?: ResolvedUserPermissionsContext,
   ) {
-    const where: any = { businessId };
-    if (filters?.status) {
-      if (filters.status === 'CANCELLED' || filters.status === 'VOIDED') {
-        where.status = { in: ['CANCELLED', 'VOIDED'] };
+    const conditions: Prisma.Sql[] = [Prisma.sql`s."businessId" = ${businessId}`];
+
+    // 478a: Filtro de estado (acepta alias en minúscula y valores enum previos)
+    if (filters?.status && String(filters.status).trim()) {
+      const rawStatus = String(filters.status).trim();
+      const lowerStatus = rawStatus.toLowerCase();
+      if (lowerStatus === 'completed') {
+        conditions.push(
+          Prisma.sql`s."status" = 'COMPLETED'::"SaleStatus" AND NOT EXISTS (SELECT 1 FROM "pos_sale_returns" sr WHERE sr."saleId" = s."id")`,
+        );
+      } else if (lowerStatus === 'returned') {
+        conditions.push(
+          Prisma.sql`(s."status" IN ('PARTIALLY_RETURNED'::"SaleStatus", 'RETURNED'::"SaleStatus", 'REFUNDED'::"SaleStatus") OR EXISTS (SELECT 1 FROM "pos_sale_returns" sr WHERE sr."saleId" = s."id"))`,
+        );
+      } else if (rawStatus === 'PARTIALLY_RETURNED') {
+        conditions.push(Prisma.sql`s."status" = 'PARTIALLY_RETURNED'::"SaleStatus"`);
+      } else if (rawStatus === 'REFUNDED') {
+        conditions.push(Prisma.sql`s."status" = 'REFUNDED'::"SaleStatus"`);
+      } else if (lowerStatus === 'voided' || lowerStatus === 'cancelled') {
+        conditions.push(
+          Prisma.sql`s."status" IN ('VOIDED'::"SaleStatus", 'CANCELLED'::"SaleStatus")`,
+        );
       } else {
-        where.status = filters.status;
+        throw new BadRequestException(
+          'Estado de venta inválido. Usá completed, returned o voided.',
+        );
       }
     }
-    if (filters?.paymentMethod) where.paymentMethod = filters.paymentMethod;
-    if (filters?.cashRegisterId) where.cashRegisterId = filters.cashRegisterId;
-    if (filters?.bankId) {
-      where.payments = { some: { bankId: filters.bankId } };
+
+    if (filters?.paymentMethod && String(filters.paymentMethod).trim()) {
+      const pm = String(filters.paymentMethod).trim().toUpperCase();
+      const validMethods = Object.values(PosPaymentMethod) as string[];
+      if (!validMethods.includes(pm)) {
+        throw new BadRequestException(
+          `Método de pago inválido: ${filters.paymentMethod}.`,
+        );
+      }
+      conditions.push(Prisma.sql`s."paymentMethod" = ${pm}::"PosPaymentMethod"`);
     }
-    if (filters?.channel) where.channel = filters.channel.toUpperCase();
-    if (filters?.sellerId) {
-      const trimmedSeller = filters.sellerId.trim();
+
+    if (filters?.cashRegisterId && String(filters.cashRegisterId).trim()) {
+      conditions.push(Prisma.sql`s."cashRegisterId" = ${String(filters.cashRegisterId).trim()}`);
+    }
+
+    if (filters?.bankId && String(filters.bankId).trim()) {
+      const bankId = String(filters.bankId).trim();
+      conditions.push(
+        Prisma.sql`EXISTS (SELECT 1 FROM "pos_payments" pp WHERE pp."saleId" = s."id" AND pp."bankId" = ${bankId})`,
+      );
+    }
+
+    if (filters?.channel && String(filters.channel).trim()) {
+      conditions.push(Prisma.sql`s."channel" = ${String(filters.channel).trim().toUpperCase()}`);
+    }
+
+    if (filters?.sellerId && String(filters.sellerId).trim()) {
+      const trimmedSeller = String(filters.sellerId).trim();
       if (trimmedSeller.toLowerCase() === 'none') {
-        where.sellerId = null;
+        conditions.push(Prisma.sql`s."sellerId" IS NULL`);
       } else {
-        where.sellerId = trimmedSeller;
+        conditions.push(Prisma.sql`s."sellerId" = ${trimmedSeller}`);
       }
     }
-    if (filters?.staffId) {
-      where.AND = [
-        ...(where.AND || []),
-        { OR: [{ sellerId: filters.staffId }, { sellerId: null, cashierId: filters.staffId }] },
-      ];
+
+    if (filters?.staffId && String(filters.staffId).trim()) {
+      const staffId = String(filters.staffId).trim();
+      conditions.push(
+        Prisma.sql`(s."sellerId" = ${staffId} OR (s."sellerId" IS NULL AND s."cashierId" = ${staffId}))`,
+      );
     }
-    if (filters?.pedidosYaPaymentMode) where.pedidosYaPaymentMode = filters.pedidosYaPaymentMode.toUpperCase();
-    if (filters?.pedidosYaSettlementStatus) where.pedidosYaSettlementStatus = filters.pedidosYaSettlementStatus.toUpperCase();
+
+    if (filters?.pedidosYaPaymentMode && String(filters.pedidosYaPaymentMode).trim()) {
+      conditions.push(
+        Prisma.sql`s."pedidosYaPaymentMode" = ${String(filters.pedidosYaPaymentMode).trim().toUpperCase()}`,
+      );
+    }
+
+    if (filters?.pedidosYaSettlementStatus && String(filters.pedidosYaSettlementStatus).trim()) {
+      conditions.push(
+        Prisma.sql`s."pedidosYaSettlementStatus" = ${String(filters.pedidosYaSettlementStatus).trim().toUpperCase()}`,
+      );
+    }
+
     if (filters?.from || filters?.to) {
-      where.createdAt = buildBusinessDateRange(filters.from, filters.to);
+      const dateRange = buildBusinessDateRange(filters.from, filters.to);
+      if (dateRange.gte) {
+        conditions.push(Prisma.sql`s."createdAt" >= ${dateRange.gte}`);
+      }
+      if (dateRange.lte) {
+        conditions.push(Prisma.sql`s."createdAt" <= ${dateRange.lte}`);
+      }
     }
 
-    const take = filters?.limit && filters.limit > 0 ? Math.min(filters.limit, 200) : 200;
-    const skip = filters?.page && filters.page > 1 ? (filters.page - 1) * take : undefined;
+    // 478a: Rango de monto (minTotal / maxTotal) en Decimal(12,2)
+    let minTotalDec: Prisma.Decimal | null = null;
+    if (filters?.minTotal !== undefined && filters.minTotal !== null && String(filters.minTotal).trim() !== '') {
+      const rawMin = String(filters.minTotal).trim();
+      const parsedMin = Number(rawMin);
+      if (!Number.isFinite(parsedMin) || parsedMin < 0) {
+        throw new BadRequestException('minTotal debe ser un número mayor o igual a 0.');
+      }
+      minTotalDec = new Prisma.Decimal(rawMin).toDecimalPlaces(2);
+      conditions.push(Prisma.sql`ROUND(s."total"::numeric, 2) >= ${minTotalDec.toFixed(2)}::numeric`);
+    }
 
-    const sales = await this.prisma.sale.findMany({
-      where,
-      include: {
-        items: {
-          include: {
-            product: {
-              select: {
-                id: true,
-                unit: true,
+    let maxTotalDec: Prisma.Decimal | null = null;
+    if (filters?.maxTotal !== undefined && filters.maxTotal !== null && String(filters.maxTotal).trim() !== '') {
+      const rawMax = String(filters.maxTotal).trim();
+      const parsedMax = Number(rawMax);
+      if (!Number.isFinite(parsedMax) || parsedMax < 0) {
+        throw new BadRequestException('maxTotal debe ser un número mayor o igual a 0.');
+      }
+      maxTotalDec = new Prisma.Decimal(rawMax).toDecimalPlaces(2);
+      conditions.push(Prisma.sql`ROUND(s."total"::numeric, 2) <= ${maxTotalDec.toFixed(2)}::numeric`);
+    }
+
+    if (minTotalDec && maxTotalDec && minTotalDec.gt(maxTotalDec)) {
+      throw new BadRequestException('minTotal no puede ser mayor que maxTotal.');
+    }
+
+    // 478a: Filtro por promoción aplicada
+    if (filters?.hasPromotion !== undefined && filters.hasPromotion !== null && String(filters.hasPromotion).trim() !== '') {
+      const hpRaw = String(filters.hasPromotion).trim().toLowerCase();
+      if (hpRaw === 'true' || hpRaw === '1') {
+        conditions.push(
+          Prisma.sql`EXISTS (SELECT 1 FROM "pos_sale_items" si WHERE si."saleId" = s."id" AND (si."promotionId" IS NOT NULL OR COALESCE(si."promoDiscount", 0) > 0))`,
+        );
+      } else if (hpRaw === 'false' || hpRaw === '0') {
+        conditions.push(
+          Prisma.sql`NOT EXISTS (SELECT 1 FROM "pos_sale_items" si WHERE si."saleId" = s."id" AND (si."promotionId" IS NOT NULL OR COALESCE(si."promoDiscount", 0) > 0))`,
+        );
+      } else {
+        throw new BadRequestException('hasPromotion debe ser true o false.');
+      }
+    }
+
+    // 478a: Ordenamiento determinista con desempate por fecha e id
+    const sortBy = (filters?.sortBy ? String(filters.sortBy).trim().toLowerCase() : 'date') as
+      | 'date'
+      | 'total'
+      | 'items';
+    if (!['date', 'total', 'items'].includes(sortBy)) {
+      throw new BadRequestException('sortBy inválido. Usá date, total o items.');
+    }
+
+    const sortDir = (filters?.sortDir ? String(filters.sortDir).trim().toLowerCase() : 'desc') as
+      | 'asc'
+      | 'desc';
+    if (!['asc', 'desc'].includes(sortDir)) {
+      throw new BadRequestException('sortDir inválido. Usá asc o desc.');
+    }
+
+    const includeSummaryRaw =
+      filters?.includeSummary !== undefined && filters.includeSummary !== null
+        ? String(filters.includeSummary).trim().toLowerCase()
+        : '';
+    const includeSummary = includeSummaryRaw === 'true' || includeSummaryRaw === '1';
+
+    const take =
+      filters?.limit && Number.isFinite(filters.limit) && filters.limit > 0
+        ? Math.min(Math.floor(filters.limit), 200)
+        : 200;
+    const pageNum =
+      filters?.page && Number.isFinite(filters.page) && filters.page > 0
+        ? Math.floor(filters.page)
+        : 1;
+    const offset = (pageNum - 1) * take;
+
+    const whereSql = Prisma.join(conditions, ' AND ');
+
+    let orderBySql: Prisma.Sql;
+    if (sortBy === 'date') {
+      orderBySql =
+        sortDir === 'asc'
+          ? Prisma.sql`s."createdAt" ASC, s."id" ASC`
+          : Prisma.sql`s."createdAt" DESC, s."id" DESC`;
+    } else if (sortBy === 'total') {
+      orderBySql =
+        sortDir === 'asc'
+          ? Prisma.sql`ROUND(s."total"::numeric, 2) ASC, s."createdAt" DESC, s."id" DESC`
+          : Prisma.sql`ROUND(s."total"::numeric, 2) DESC, s."createdAt" DESC, s."id" DESC`;
+    } else {
+      orderBySql =
+        sortDir === 'asc'
+          ? Prisma.sql`COALESCE(ic.items_count, 0) ASC, s."createdAt" DESC, s."id" DESC`
+          : Prisma.sql`COALESCE(ic.items_count, 0) DESC, s."createdAt" DESC, s."id" DESC`;
+    }
+
+    const idsQuery =
+      sortBy === 'items'
+        ? this.prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+            SELECT s."id"
+            FROM "pos_sales" s
+            LEFT JOIN LATERAL (
+              SELECT COALESCE(SUM(si."quantity"), 0)::numeric AS items_count
+              FROM "pos_sale_items" si
+              WHERE si."saleId" = s."id"
+            ) ic ON TRUE
+            WHERE ${whereSql}
+            ORDER BY ${orderBySql}
+            LIMIT ${take} OFFSET ${offset}
+          `)
+        : this.prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+            SELECT s."id"
+            FROM "pos_sales" s
+            WHERE ${whereSql}
+            ORDER BY ${orderBySql}
+            LIMIT ${take} OFFSET ${offset}
+          `);
+
+    const summaryQuery = includeSummary
+      ? this.prisma.$queryRaw<
+          Array<{
+            total_count: number;
+            completed_count: number;
+            returned_count: number;
+            full_returned_count: number;
+            voided_count: number;
+            gross_total: Prisma.Decimal | string | number;
+            returned_total: Prisma.Decimal | string | number;
+            voided_total: Prisma.Decimal | string | number;
+          }>
+        >(Prisma.sql`
+          SELECT
+            COUNT(*)::int AS total_count,
+            COUNT(*) FILTER (
+              WHERE s."status" = 'COMPLETED'::"SaleStatus"
+                AND COALESCE(ret.returned_total, 0) = 0
+            )::int AS completed_count,
+            COUNT(*) FILTER (
+              WHERE s."status" NOT IN ('VOIDED'::"SaleStatus", 'CANCELLED'::"SaleStatus")
+                AND (
+                  s."status" IN ('PARTIALLY_RETURNED'::"SaleStatus", 'RETURNED'::"SaleStatus", 'REFUNDED'::"SaleStatus")
+                  OR COALESCE(ret.returned_total, 0) > 0
+                )
+            )::int AS returned_count,
+            COUNT(*) FILTER (
+              WHERE s."status" NOT IN ('VOIDED'::"SaleStatus", 'CANCELLED'::"SaleStatus")
+                AND (
+                  s."status" IN ('RETURNED'::"SaleStatus", 'REFUNDED'::"SaleStatus")
+                  OR (COALESCE(ret.returned_total, 0) > 0 AND COALESCE(ret.returned_total, 0) >= ROUND(s."total"::numeric, 2))
+                )
+            )::int AS full_returned_count,
+            COUNT(*) FILTER (
+              WHERE s."status" IN ('VOIDED'::"SaleStatus", 'CANCELLED'::"SaleStatus")
+            )::int AS voided_count,
+            COALESCE(SUM(
+              CASE
+                WHEN s."status" NOT IN ('VOIDED'::"SaleStatus", 'CANCELLED'::"SaleStatus")
+                THEN ROUND(s."total"::numeric, 2)
+                ELSE 0
+              END
+            ), 0)::numeric(14, 2) AS gross_total,
+            COALESCE(SUM(
+              CASE
+                WHEN s."status" NOT IN ('VOIDED'::"SaleStatus", 'CANCELLED'::"SaleStatus")
+                THEN LEAST(ROUND(COALESCE(ret.returned_total, 0)::numeric, 2), ROUND(s."total"::numeric, 2))
+                ELSE 0
+              END
+            ), 0)::numeric(14, 2) AS returned_total,
+            COALESCE(SUM(
+              CASE
+                WHEN s."status" IN ('VOIDED'::"SaleStatus", 'CANCELLED'::"SaleStatus")
+                THEN ROUND(s."total"::numeric, 2)
+                ELSE 0
+              END
+            ), 0)::numeric(14, 2) AS voided_total
+          FROM "pos_sales" s
+          LEFT JOIN LATERAL (
+            SELECT COALESCE(SUM(ROUND(sr."refundAmount"::numeric, 2)), 0)::numeric AS returned_total
+            FROM "pos_sale_returns" sr
+            WHERE sr."saleId" = s."id"
+          ) ret ON TRUE
+          WHERE ${whereSql}
+        `)
+      : Promise.resolve(null);
+
+    const [idRows, summaryRows] = await Promise.all([idsQuery, summaryQuery]);
+    const orderedIds = idRows.map((r) => r.id);
+
+    let formattedSales: any[] = [];
+    if (orderedIds.length > 0) {
+      const sales = await this.prisma.sale.findMany({
+        where: { id: { in: orderedIds }, businessId },
+        include: {
+          items: {
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  unit: true,
+                },
               },
             },
           },
-        },
-        cashier: { select: { id: true, name: true } },
-        seller: { select: { id: true, name: true, email: true } },
-        cashRegister: { select: { id: true, openedAt: true } },
-        payments: true,
-        tip: true,
-        creditAccount: {
-          include: {
-            installments: { orderBy: { installmentNumber: 'asc' } },
+          cashier: { select: { id: true, name: true } },
+          seller: { select: { id: true, name: true, email: true } },
+          cashRegister: { select: { id: true, openedAt: true } },
+          payments: true,
+          tip: true,
+          creditAccount: {
+            include: {
+              installments: { orderBy: { installmentNumber: 'asc' } },
+            },
+          },
+          returns: {
+            include: { items: true },
+            orderBy: { createdAt: 'desc' },
           },
         },
-        returns: {
-          include: { items: true },
-          orderBy: { createdAt: 'desc' },
-        },
+      });
+
+      const byId = new Map(sales.map((s) => [s.id, s]));
+      formattedSales = orderedIds
+        .map((id) => byId.get(id))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s))
+        .map((s) => {
+          const formatted = this.formatSale(s, userRole, userPermissions);
+          return {
+            ...formatted,
+            linesCount: s.items ? s.items.length : 0,
+          };
+        });
+    }
+
+    if (!includeSummary) {
+      return formattedSales;
+    }
+
+    const agg = summaryRows?.[0];
+    const totalCount = Number(agg?.total_count ?? 0);
+    const completedCount = Number(agg?.completed_count ?? 0);
+    const returnedCount = Number(agg?.returned_count ?? 0);
+    const fullReturnedCount = Number(agg?.full_returned_count ?? 0);
+    const partialReturnedCount = Math.max(0, returnedCount - fullReturnedCount);
+    const voidedCount = Number(agg?.voided_count ?? 0);
+
+    const grossDec = new Prisma.Decimal((agg?.gross_total ?? 0).toString()).toDecimalPlaces(2);
+    const returnedDec = new Prisma.Decimal((agg?.returned_total ?? 0).toString()).toDecimalPlaces(2);
+    const netDec = Prisma.Decimal.max(0, grossDec.minus(returnedDec)).toDecimalPlaces(2);
+    const voidedDec = new Prisma.Decimal((agg?.voided_total ?? 0).toString()).toDecimalPlaces(2);
+
+    const totalPages = totalCount > 0 ? Math.ceil(totalCount / take) : 0;
+
+    return {
+      items: formattedSales,
+      pagination: {
+        page: pageNum,
+        limit: take,
+        total: totalCount,
+        totalPages,
+        hasMore: pageNum * take < totalCount,
       },
-      orderBy: { createdAt: "desc" },
-      take,
-      skip,
-    });
-    return sales.map(s => {
-      const formatted = this.formatSale(s, userRole, userPermissions);
-      return {
-        ...formatted,
-        linesCount: s.items ? s.items.length : 0,
-      };
-    });
+      summary: {
+        grossTotal: Number(grossDec),
+        returnedTotal: Number(returnedDec),
+        netTotal: Number(netDec),
+        voidedTotal: Number(voidedDec),
+        totalCount,
+        completedCount,
+        returnedCount,
+        partialReturnedCount,
+        fullReturnedCount,
+        voidedCount,
+      },
+    };
   }
 
   async findOne(
